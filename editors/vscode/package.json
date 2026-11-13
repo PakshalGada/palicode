@@ -1,0 +1,86 @@
+{
+  "name": "palicode-vscode",
+  "displayName": "palicode",
+  "description": "Chat with palicode and review its inline diffs from VS Code.",
+  "version": "0.1.0",
+  "publisher": "palicode",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/palicode/palicode.git",
+    "directory": "editors/vscode"
+  },
+  "homepage": "https://github.com/palicode/palicode",
+  "bugs": {
+    "url": "https://github.com/palicode/palicode/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["AI", "Programming Languages", "Other"],
+  "keywords": ["agent", "coding", "ai", "palicode"],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onCommand:palicode.chat",
+    "onCommand:palicode.startServer",
+    "onCommand:palicode.stopServer",
+    "onCommand:palicode.reviewDiffs",
+    "onCommand:palicode.askSelection"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "palicode.chat",
+        "title": "palicode: Chat"
+      },
+      {
+        "command": "palicode.askSelection",
+        "title": "palicode: Ask About Selection"
+      },
+      {
+        "command": "palicode.reviewDiffs",
+        "title": "palicode: Review Last Diffs"
+      },
+      {
+        "command": "palicode.startServer",
+        "title": "palicode: Start Server"
+      },
+      {
+        "command": "palicode.stopServer",
+        "title": "palicode: Stop Server"
+      }
+    ],
+    "configuration": {
+      "title": "palicode",
+      "properties": {
+        "palicode.binary": {
+          "type": "string",
+          "default": "palicode",
+          "description": "Path to the palicode binary used to launch `palicode serve`."
+        },
+        "palicode.serverUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Connect to an existing palicode server instead of launching one (for example http://127.0.0.1:8787)."
+        },
+        "palicode.token": {
+          "type": "string",
+          "default": "",
+          "description": "Bearer token for an existing server. When launching a server, a random token is generated unless set."
+        },
+        "palicode.autoOpenDiffs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open changed files in the diff editor after a turn that produced file edits."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "node --check extension.js && node --check lib/client.js && node --check lib/diff.js",
+    "test": "node --test test/*.test.js",
+    "package": "npx --yes @vscode/vsce package",
+    "publish:marketplace": "npx --yes @vscode/vsce publish",
+    "publish:openvsx": "npx --yes ovsx publish"
+  }
+}

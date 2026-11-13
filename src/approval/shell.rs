@@ -53,13 +53,6 @@ impl ShellAnalysis {
             refusal,
         }
     }
-
-    pub fn commands(&self) -> Vec<String> {
-        self.segments
-            .iter()
-            .map(|segment| segment.command.clone())
-            .collect()
-    }
 }
 
 /// Split on `&&`, `||`, `;`, `|`, `&`, and newlines while respecting quotes.
@@ -162,7 +155,8 @@ pub fn strip_wrappers(raw: &str) -> String {
             "timeout" => {
                 let mut index = 0;
                 while index < rest.len() && rest[index].starts_with('-') {
-                    let needs_arg = matches!(rest[index], "-s" | "-k" | "--signal" | "--kill-after");
+                    let needs_arg =
+                        matches!(rest[index], "-s" | "-k" | "--signal" | "--kill-after");
                     index += 1;
                     if needs_arg && index < rest.len() {
                         index += 1;
@@ -223,7 +217,9 @@ fn refusal_for(command: &str) -> Option<String> {
     let base = words.first().copied().unwrap_or("");
 
     if base == "find" {
-        for flag in ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf"] {
+        for flag in [
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf",
+        ] {
             if words.contains(&flag) {
                 return Some(format!(
                     "built-in safety rule: refusing 'find {flag}' (it can execute or delete files)"
@@ -231,9 +227,27 @@ fn refusal_for(command: &str) -> Option<String> {
             }
         }
     }
-    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish")
-        && words.iter().any(|word| *word == "-c")
+    let mutating = matches!(
+        base,
+        "rm" | "mv"
+            | "cp"
+            | "chmod"
+            | "chown"
+            | "truncate"
+            | "tee"
+            | "sed"
+            | "dd"
+            | "ln"
+            | "install"
+    );
+    if (mutating || has_output_redirect(command))
+        && words.iter().any(|word| mentions_protected_path(word))
     {
+        return Some(
+            "built-in safety rule: refusing to modify .git or .palicode metadata".to_string(),
+        );
+    }
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish") && words.contains(&"-c") {
         // Nested shells are not read-only, but only refuse obviously
         // destructive payloads here; approval still applies.
         if lower.contains("rm -rf /") || lower.contains("mkfs.") {
@@ -259,29 +273,53 @@ fn refusal_for(command: &str) -> Option<String> {
         let recursive = words.iter().any(|word| {
             *word == "-r" || *word == "-rf" || *word == "-fr" || *word == "--recursive"
         });
-        let root = words.iter().any(|word| {
-            matches!(*word, "/" | "/*" | "~" | "~/*" | "--no-preserve-root")
-        });
+        let root = words
+            .iter()
+            .any(|word| matches!(*word, "/" | "/*" | "~" | "~/*" | "--no-preserve-root"));
         if recursive && root {
             return Some(format!(
                 "built-in safety rule: refusing to recursively delete '{command}'"
             ));
         }
     }
-    if lower.starts_with("rm -rf /")
-        || lower.starts_with("rm -fr /")
-        || lower.starts_with("rm -rf ~")
-        || lower.starts_with("rm -fr ~")
-    {
-        return Some(format!(
-            "built-in safety rule: refusing to run '{command}'"
-        ));
+    if matches!(
+        lower.as_str(),
+        "rm -rf /" | "rm -fr /" | "rm -rf /*" | "rm -fr /*" | "rm -rf ~" | "rm -rf ~/*"
+    ) {
+        return Some(format!("built-in safety rule: refusing to run '{command}'"));
     }
     None
 }
 
+/// True when a command contains command/process substitution or a backtick.
+/// These constructs are opaque to the static analyzer, so allow rules cannot
+/// safely bless the whole command.
+pub fn has_dynamic(command: &str) -> bool {
+    command.contains("$(")
+        || command.contains('`')
+        || command.contains("<(")
+        || command.contains(">(")
+}
+
+fn mentions_protected_path(token: &str) -> bool {
+    let token = token.trim_matches(['"', '\'', ';', ',']);
+    if token == ".git"
+        || token.starts_with(".git/")
+        || token == ".palicode"
+        || token.starts_with(".palicode/")
+    {
+        return true;
+    }
+    std::path::Path::new(token).components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name) if name == ".git" || name == ".palicode"
+        )
+    })
+}
+
 fn is_read_only(command: &str) -> bool {
-    if command.contains("$(") || command.contains('`') {
+    if has_dynamic(command) {
         return false;
     }
     if has_output_redirect(command) {
@@ -295,11 +333,11 @@ fn is_read_only(command: &str) -> bool {
     match base {
         "git" => git_read_only(&words[1..]),
         "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" | "ls" | "cat" | "head" | "tail"
-        | "wc" | "pwd" | "echo" | "printf" | "stat" | "file" | "which" | "whereis"
-        | "whoami" | "id" | "date" | "uname" | "df" | "du" | "tree" | "fd" | "sort" | "uniq"
-        | "cut" | "tr" | "basename" | "dirname" | "realpath" | "readlink" | "test" | "true"
-        | "false" | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum" | "xxd" | "hexdump"
-        | "jq" | "column" | "comm" | "join" | "paste" | "nl" | "od" | "strings" | "type" => true,
+        | "wc" | "pwd" | "echo" | "printf" | "stat" | "file" | "which" | "whereis" | "whoami"
+        | "id" | "date" | "uname" | "df" | "du" | "tree" | "fd" | "sort" | "uniq" | "cut"
+        | "tr" | "basename" | "dirname" | "realpath" | "readlink" | "test" | "true" | "false"
+        | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum" | "xxd" | "hexdump" | "jq"
+        | "column" | "comm" | "join" | "paste" | "nl" | "od" | "strings" | "type" => true,
         "find" => !words.iter().any(|word| {
             matches!(
                 *word,
@@ -308,9 +346,9 @@ fn is_read_only(command: &str) -> bool {
         }),
         "sed" => {
             words.iter().any(|word| *word == "-n" || *word == "--quiet")
-                && !words.iter().any(|word| {
-                    *word == "-i" || word.starts_with("-i") || *word == "--in-place"
-                })
+                && !words
+                    .iter()
+                    .any(|word| *word == "-i" || word.starts_with("-i") || *word == "--in-place")
         }
         "awk" | "gawk" => false,
         "xargs" => false,
@@ -366,12 +404,18 @@ fn git_read_only(args: &[&str]) -> bool {
             .iter()
             .any(|arg| matches!(*arg, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete")),
         "tag" => args.iter().all(|arg| {
-            matches!(*arg, "-l" | "--list" | "-n" | "--contains" | "--no-contains")
-                || arg.starts_with("--")
+            matches!(
+                *arg,
+                "-l" | "--list" | "-n" | "--contains" | "--no-contains"
+            ) || arg.starts_with("--")
                 || !arg.starts_with('-')
         }),
-        "remote" => args.iter().all(|arg| !matches!(*arg, "add" | "remove" | "rm" | "set-url")),
-        "config" => args.iter().any(|arg| matches!(*arg, "--get" | "--get-all" | "--list" | "-l")),
+        "remote" => args
+            .iter()
+            .all(|arg| !matches!(*arg, "add" | "remove" | "rm" | "set-url")),
+        "config" => args
+            .iter()
+            .any(|arg| matches!(*arg, "--get" | "--get-all" | "--list" | "-l")),
         "stash" => args.iter().any(|arg| matches!(*arg, "list" | "show")),
         "worktree" => args.iter().any(|arg| matches!(*arg, "list")),
         _ => false,
@@ -430,14 +474,21 @@ mod tests {
 
     #[test]
     fn refuses_destructive_find_and_rm() {
-        assert!(ShellAnalysis::analyze("find . -delete")
-            .refusal
-            .is_some());
-        assert!(ShellAnalysis::analyze("find . -exec rm {} \\;")
-            .refusal
-            .is_some());
+        assert!(ShellAnalysis::analyze("find . -delete").refusal.is_some());
+        assert!(
+            ShellAnalysis::analyze("find . -exec rm {} \\;")
+                .refusal
+                .is_some()
+        );
         assert!(ShellAnalysis::analyze("rm -rf /").refusal.is_some());
         assert!(ShellAnalysis::analyze("rm -rf ./target").refusal.is_none());
+        assert!(ShellAnalysis::analyze("rm -rf .git").refusal.is_some());
+        assert!(
+            ShellAnalysis::analyze("echo x > .palicode/config.toml")
+                .refusal
+                .is_some()
+        );
+        assert!(ShellAnalysis::analyze("git status").refusal.is_none());
     }
 
     #[test]

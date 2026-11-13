@@ -2,10 +2,19 @@
 name = "palicode"
 version = "0.6.3"
 edition = "2024"
+description = "Fast, provider-agnostic terminal coding agent with a multi-session dashboard"
+license = "MIT"
+repository = "https://github.com/PakshalGada/palicode"
+homepage = "https://github.com/PakshalGada/palicode"
+readme = "README.md"
+keywords = ["agent", "cli", "coding", "ai", "tui"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.92"
+axum = "0.8"
+base64 = "0.22"
 clap = { version = "4.6.7", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "7.0.0"
@@ -16,19 +25,25 @@ libc = "0.2.191"
 pulldown-cmark = "0.13.5"
 ratatui = "0.30.2"
 regex = "1.13.1"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "gzip", "http2"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "gzip", "http2", "form"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10"
 similar = "3.2.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 textwrap = "0.16.4"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "1.1.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-width = "0.2.3"
 uuid = { version = "1.29.0", features = ["v4"] }
 walkdir = "2.5.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

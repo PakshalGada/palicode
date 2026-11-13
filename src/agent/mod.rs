@@ -7,18 +7,24 @@
 pub mod executor;
 pub mod plan;
 pub mod subagent;
+pub mod worktree;
 
 use crate::approval::{
     ApprovalRequest, ApprovalResponse, Approver, Decision, NonInteractiveApprover,
     PermissionEngine, subjects_for,
 };
-use crate::config::{ApprovalMode, Config};
+use crate::commands::CommandRegistry;
+use crate::config::{ApprovalMode, Config, HookEvent};
 use crate::event::{Event, EventBus};
+use crate::hooks::{HookEngine, HookOutcome};
 use crate::memory::{self, ProjectMemory};
 use crate::provider::types::Role;
-use crate::provider::{ChatRequest, ChatResponse, Message, Provider, ToolCall, Usage};
+use crate::provider::{
+    ChatRequest, ChatResponse, ImageContent, Message, Provider, ToolCall, Usage,
+};
 use crate::token::{ContextUsage, estimate_json_tokens, estimate_tokens};
-use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
+use crate::tools::file_state::FileStateCache;
+use crate::tools::{SkillActivation, ToolContext, ToolOutput, ToolRegistry};
 use crate::util::text::truncate_middle;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -26,7 +32,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::debug;
 
 use self::subagent::SessionSubagentRunner;
@@ -52,6 +59,8 @@ pub enum AgentEvent {
         output: String,
         is_error: bool,
         duration_ms: u128,
+        /// Structured details (exit code, bytes, truncation, spill path).
+        metadata: crate::tools::OutputMetadata,
     },
     PermissionDenied {
         tool: String,
@@ -84,11 +93,52 @@ pub trait CheckpointSink: Send + Sync {
     fn checkpoint(&self, messages: &[Message], kind: &str);
 }
 
+/// One tool invocation from the current turn, for `--output-format json`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolRunRecord {
+    pub id: String,
+    pub name: String,
+    pub output: String,
+    pub is_error: bool,
+    pub duration_ms: u64,
+    pub metadata: crate::tools::OutputMetadata,
+}
+
+/// A tool call that passed pre-checks and is ready to execute.
+#[derive(Debug, Clone)]
+struct PreparedToolCall {
+    call: ToolCall,
+    args: Value,
+    started: Instant,
+    /// Set when authorization failed; the call still records a result.
+    pre_error: Option<String>,
+}
+
+impl PreparedToolCall {
+    fn is_pre_failed(&self) -> bool {
+        self.pre_error.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Prepared {
+    Ready(PreparedToolCall),
+    Finished {
+        call: ToolCall,
+        output: std::result::Result<ToolOutput, String>,
+        duration_ms: u128,
+    },
+}
+
 /// Per-turn options.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TurnOptions {
     /// 1-based plan step currently executing. Its approval gates mutations.
     pub plan_step: Option<usize>,
+    /// Tools pre-approved for this one turn (custom command `allowed-tools`).
+    pub allowed_tools: Vec<String>,
+    /// Optional model override for this turn (skill frontmatter).
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -101,6 +151,7 @@ pub struct TurnResult {
 pub struct AgentSession {
     provider: Arc<dyn Provider>,
     model: String,
+    effort: Option<String>,
     registry: ToolRegistry,
     ctx: ToolContext,
     messages: Vec<Message>,
@@ -123,6 +174,21 @@ pub struct AgentSession {
     pending_reminders: Vec<String>,
     file_state: HashMap<PathBuf, FileStamp>,
     memory_tokens: u64,
+    hooks: HookEngine,
+    started: bool,
+    stop_continuations: usize,
+    commands: CommandRegistry,
+    active_skill: Option<SkillActivation>,
+    interrupt: Arc<AtomicBool>,
+    total_prompt_tokens: u64,
+    total_completion_tokens: u64,
+    total_cache_read_tokens: u64,
+    total_cache_write_tokens: u64,
+    max_budget_usd: Option<f64>,
+    budget_exceeded: bool,
+    step_limit_reached: bool,
+    /// Tool invocations from the current turn (JSON output schema).
+    tool_results: Vec<ToolRunRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,13 +235,26 @@ impl AgentSession {
         bus: EventBus,
         depth: usize,
     ) -> Self {
-        let system_prompt = config
+        let mut base_system_prompt = config
             .general
             .system_prompt
             .clone()
             .unwrap_or_else(|| default_system_prompt(&ctx.cwd));
+        match config.output.style.trim().to_ascii_lowercase().as_str() {
+            "concise" => base_system_prompt.push_str(
+                "\n\nOutput style: concise. Lead with the outcome, keep explanations short, and avoid restating tool output.",
+            ),
+            "verbose" => base_system_prompt.push_str(
+                "\n\nOutput style: verbose. Explain decisions and tradeoffs, include relevant verification details, and summarize what changed.",
+            ),
+            _ => {}
+        }
+        let memory = ProjectMemory::load(&ctx.cwd, &config.memory, config.project_trusted);
+        let system_prompt = compose_system_prompt(&base_system_prompt, &memory, &ctx);
+        let memory_tokens = estimate_tokens(&memory.render_prompt());
         let messages = vec![Message::system(system_prompt.clone())];
-        let permissions = PermissionEngine::new(config.general.approval_mode, &config.permissions);
+        let permissions =
+            PermissionEngine::new(config.general.approval_mode, &config.permissions, &ctx.cwd);
         // Subagents and headless sessions cannot prompt; anything that still
         // needs approval is denied rather than silently allowed.
         let approver: Arc<dyn Approver> = Arc::new(NonInteractiveApprover::default());
@@ -183,14 +262,20 @@ impl AgentSession {
         let compact_keep_messages = config.general.compact_keep_messages;
         let verify_command = config.general.verify_command.clone();
         let verify_retries = config.general.verify_retries;
+        let loaded_rules = memory.always_rules().map(|rule| rule.id.clone()).collect();
 
+        let hooks = build_hook_engine(&config, &ctx.cwd, &ctx.shell);
+        let commands = CommandRegistry::load(&ctx.cwd, config.project_trusted);
+        let effort = config.general.reasoning_effort.clone();
         let mut session = Self {
             provider,
             model,
+            effort,
             registry,
             ctx,
             messages,
             max_steps: config.general.max_steps.max(1),
+            base_system_prompt,
             system_prompt,
             permissions,
             approver,
@@ -202,6 +287,25 @@ impl AgentSession {
             compact_keep_messages,
             verify_command,
             verify_retries,
+            memory,
+            loaded_rules,
+            pending_reminders: Vec::new(),
+            file_state: HashMap::new(),
+            memory_tokens,
+            hooks,
+            started: false,
+            stop_continuations: 0,
+            commands,
+            active_skill: None,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            max_budget_usd: None,
+            budget_exceeded: false,
+            step_limit_reached: false,
+            tool_results: Vec::new(),
         };
         session.install_subagent();
         session
@@ -214,6 +318,7 @@ impl AgentSession {
             let runner = SessionSubagentRunner::new(
                 Arc::clone(&self.provider),
                 self.model.clone(),
+                self.effort.clone(),
                 self.registry.clone(),
                 self.ctx.clone(),
                 Arc::clone(&self.config),
@@ -237,6 +342,14 @@ impl AgentSession {
         self.install_subagent();
     }
 
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
+    pub fn set_effort(&mut self, effort: Option<String>) {
+        self.effort = effort;
+    }
+
     pub fn set_checkpoint_sink(&mut self, sink: Arc<dyn CheckpointSink>) {
         self.checkpoint_sink = Some(sink);
         self.checkpoint("attach");
@@ -258,6 +371,17 @@ impl AgentSession {
 
     /// Summarize older history once it grows beyond the configured threshold.
     pub async fn maybe_compact(&mut self) -> Result<bool> {
+        self.compact(false, None).await
+    }
+
+    /// Force a compaction, optionally focusing the summary on `instructions`.
+    /// Used by `/compact` and by reactive recovery when the provider reports
+    /// that the context window is full.
+    pub async fn force_compact(&mut self, instructions: Option<&str>) -> Result<bool> {
+        self.compact(true, instructions).await
+    }
+
+    async fn compact(&mut self, force: bool, instructions: Option<&str>) -> Result<bool> {
         let chars: usize = self
             .messages
             .iter()
@@ -270,8 +394,12 @@ impl AgentSession {
                         .sum::<usize>()
             })
             .sum();
-        if chars < self.compact_after_chars || self.messages.len() <= self.compact_keep_messages + 2
-        {
+        let usage = self.context_usage();
+        let near_window = usage.window > 0 && usage.total() * 10 >= usage.window * 8;
+        if !force && chars < self.compact_after_chars && !near_window {
+            return Ok(false);
+        }
+        if !force && self.messages.len() <= self.compact_keep_messages + 2 {
             return Ok(false);
         }
 
@@ -283,17 +411,52 @@ impl AgentSession {
         if keep_start >= self.messages.len() {
             keep_start = self.messages.len().saturating_sub(keep);
         }
+        if keep_start <= 1
+            && let Some(last_user) = self
+                .messages
+                .iter()
+                .rposition(|message| message.role == Role::User)
+            && last_user > 1
+        {
+            keep_start = last_user;
+        }
         if keep_start <= 1 {
             return Ok(false);
         }
 
+        let precompact = self
+            .run_hook(
+                HookEvent::PreCompact,
+                None,
+                serde_json::json!({
+                    "message_count": self.messages.len(),
+                    "instructions": instructions,
+                }),
+            )
+            .await;
+        if precompact.blocked && !force {
+            bail!(
+                "compaction blocked by PreCompact hook: {}",
+                precompact
+                    .reason
+                    .unwrap_or_else(|| "no reason given".to_string())
+            );
+        }
+
         let transcript = render_transcript(&self.messages[1..keep_start]);
+        let mut prompt = COMPACTOR_PROMPT.to_string();
+        if let Some(instructions) = instructions.map(str::trim).filter(|text| !text.is_empty()) {
+            prompt.push_str("\n\nAdditional user instructions for this summary:\n");
+            prompt.push_str(instructions);
+        }
         let request = ChatRequest {
             model: self.model.clone(),
-            messages: vec![Message::system(COMPACTOR_PROMPT), Message::user(transcript)],
+            messages: vec![Message::system(prompt), Message::user(transcript)],
             tools: Vec::new(),
             temperature: Some(0.1),
             max_tokens: Some(1_500),
+            effort: None,
+            prompt_cache: false,
         };
         let response = self
             .provider
@@ -313,8 +476,7 @@ impl AgentSession {
         let mut compacted = Vec::with_capacity(2 + self.messages.len() - keep_start);
         compacted.push(system);
         compacted.push(Message::system(format!(
-            "[context summary of earlier work]
-{summary}"
+            "[context summary of earlier work]\n{summary}"
         )));
         compacted.extend_from_slice(&self.messages[keep_start..]);
         self.messages = compacted;
@@ -382,8 +544,225 @@ impl AgentSession {
     }
 
     pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
-        self.system_prompt = prompt.into();
+        self.base_system_prompt = prompt.into();
+        self.system_prompt =
+            compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
+        self.memory_tokens = estimate_tokens(&self.memory.render_prompt());
         self.reset();
+    }
+
+    /// Re-read instruction files and project rules after `/init` or an edit.
+    pub fn reload_memory(&mut self) {
+        self.memory = ProjectMemory::load(
+            &self.ctx.cwd,
+            &self.config.memory,
+            self.config.project_trusted,
+        );
+        self.loaded_rules = self
+            .memory
+            .always_rules()
+            .map(|rule| rule.id.clone())
+            .collect();
+        self.memory_tokens = estimate_tokens(&self.memory.render_prompt());
+        self.system_prompt =
+            compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
+        if let Some(system) = self.messages.first_mut() {
+            system.content = Some(self.system_prompt.clone());
+        }
+    }
+
+    pub fn memory(&self) -> &ProjectMemory {
+        &self.memory
+    }
+
+    pub fn permissions_summary(&self) -> String {
+        self.permissions.rules_summary().join("\n")
+    }
+
+    pub fn hooks_summary(&self) -> String {
+        self.hooks.summary()
+    }
+
+    pub fn commands_summary(&self) -> String {
+        self.commands.summary()
+    }
+
+    pub fn commands(&self) -> &CommandRegistry {
+        &self.commands
+    }
+
+    pub fn reload_commands(&mut self) {
+        self.commands = CommandRegistry::load(&self.ctx.cwd, self.config.project_trusted);
+    }
+
+    pub fn reload_hooks(&mut self) {
+        self.hooks = build_hook_engine(&self.config, &self.ctx.cwd, &self.ctx.shell);
+    }
+
+    pub fn reload_skills(&mut self) {
+        if let Ok(mut skills) = self.ctx.skills.lock() {
+            *skills =
+                crate::skills::SkillRegistry::load(&self.ctx.cwd, self.config.project_trusted);
+        }
+        self.recompose_system_prompt();
+    }
+
+    pub fn reload_agents(&mut self) {
+        if let Ok(mut agents) = self.ctx.agents.lock() {
+            *agents =
+                crate::agents::AgentRegistry::load(&self.ctx.cwd, self.config.project_trusted);
+        }
+        self.recompose_system_prompt();
+    }
+
+    pub fn skills_summary(&self) -> String {
+        self.ctx
+            .skills
+            .lock()
+            .map(|skills| skills.summary())
+            .unwrap_or_else(|_| "Skills unavailable.".to_string())
+    }
+
+    pub fn lookup_skill(&self, input: &str) -> Option<(crate::skills::Skill, String)> {
+        self.ctx.skills.lock().ok().and_then(|skills| {
+            skills
+                .lookup(input)
+                .map(|(skill, args)| (skill.clone(), args))
+        })
+    }
+
+    pub fn render_skill(&self, skill: &crate::skills::Skill, arguments: &str) -> String {
+        self.ctx
+            .skills
+            .lock()
+            .map(|skills| skills.render(skill, arguments))
+            .unwrap_or_default()
+    }
+
+    pub fn agents_summary(&self) -> String {
+        self.ctx
+            .agents
+            .lock()
+            .map(|agents| agents.summary())
+            .unwrap_or_else(|_| "Agents unavailable.".to_string())
+    }
+
+    fn recompose_system_prompt(&mut self) {
+        self.system_prompt =
+            compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
+        if let Some(system) = self.messages.first_mut() {
+            system.content = Some(self.system_prompt.clone());
+        }
+    }
+
+    /// Fire SessionEnd. Called by front-ends when the session closes.
+    pub async fn finish(&mut self) {
+        let outcome = self
+            .hooks
+            .run(
+                HookEvent::SessionEnd,
+                None,
+                serde_json::json!({"cwd": self.ctx.cwd.display().to_string()}),
+            )
+            .await;
+        if let Some(message) = outcome.summary() {
+            self.bus.publish(Event::Status(message));
+        }
+    }
+
+    async fn run_hook(
+        &mut self,
+        event: HookEvent,
+        subject: Option<&str>,
+        payload: Value,
+    ) -> HookOutcome {
+        let outcome = self.hooks.run(event, subject, payload).await;
+        if let Some(message) = outcome.summary() {
+            self.pending_reminders.push(message);
+        }
+        outcome
+    }
+
+    /// Estimated context usage broken down by category.
+    pub fn context_usage(&self) -> ContextUsage {
+        let conversation = self
+            .messages
+            .iter()
+            .skip(1)
+            .map(|message| {
+                message
+                    .content
+                    .as_ref()
+                    .map_or(0, |content| estimate_tokens(content))
+                    + message
+                        .tool_calls
+                        .iter()
+                        .map(|call| estimate_tokens(&call.name) + estimate_tokens(&call.arguments))
+                        .sum::<u64>()
+            })
+            .sum();
+        let tools = self
+            .registry
+            .specs()
+            .iter()
+            .map(|spec| {
+                estimate_tokens(&spec.function.name)
+                    + estimate_tokens(&spec.function.description)
+                    + estimate_json_tokens(&spec.function.parameters)
+            })
+            .sum();
+        ContextUsage {
+            window: crate::token::context_window_with_override(
+                &self.model,
+                self.config.general.context_window,
+            ),
+            system: estimate_tokens(&self.base_system_prompt),
+            memory: self.memory_tokens,
+            tools,
+            conversation,
+        }
+    }
+
+    /// Human-readable `/context` report.
+    pub fn context_report(&self) -> String {
+        let usage = self.context_usage();
+        let rows = [
+            ("system prompt", usage.system),
+            ("project memory", usage.memory),
+            ("tool schemas", usage.tools),
+            ("conversation", usage.conversation),
+        ];
+        let width = 24usize;
+        let filled = (usage.fraction() * width as f64).round() as usize;
+        let bar = format!(
+            "[{}{}] {}",
+            "█".repeat(filled.min(width)),
+            "·".repeat(width.saturating_sub(filled)),
+            crate::token::format_meter(&usage)
+        );
+        let mut lines = vec![bar, format!("model: {}", self.model)];
+        let max_output = crate::model_catalog::max_output(&self.model);
+        let source = if self.config.general.context_window > 0 {
+            "config override"
+        } else if crate::model_catalog::lookup(&self.model).is_some() {
+            "catalog"
+        } else {
+            "fallback"
+        };
+        lines.push(format!(
+            "  context: {} ({source}){}",
+            crate::token::format_tokens(usage.window),
+            max_output
+                .map(|tokens| format!(" · max output {}", crate::token::format_tokens(tokens)))
+                .unwrap_or_default()
+        ));
+        for (label, tokens) in rows {
+            lines.push(format!(
+                "  {label:<16} {:>8} tokens",
+                crate::token::format_tokens(tokens)
+            ));
+        }
+        lines.join("\n")
     }
 
     pub fn bus(&self) -> &EventBus {
@@ -403,17 +782,219 @@ impl AgentSession {
     }
 
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        let previous = self.permissions.mode();
         self.permissions.set_mode(mode);
+        if previous != mode {
+            self.pending_reminders.push(format!(
+                "The approval mode changed from {previous} to {mode}. Follow the new mode's restrictions."
+            ));
+            self.bus
+                .publish(Event::Status(format!("approval mode: {mode}")));
+        }
     }
 
     pub fn set_approver(&mut self, approver: Arc<dyn Approver>) {
         self.approver = approver;
     }
 
+    /// Install the interactive `ask_user` question channel.
+    pub fn set_asker(&mut self, asker: Arc<dyn crate::approval::Asker>) {
+        self.ctx.asker = Some(asker);
+    }
+
+    /// Tool invocations recorded during the current turn.
+    pub fn tool_results(&self) -> &[ToolRunRecord] {
+        &self.tool_results
+    }
+
+    /// Undo the most recent turn's file mutations (the `/rewind` handler).
+    /// Returns a summary line, or `None` when there is nothing to undo.
+    pub fn rewind_files(&mut self) -> Result<Option<String>> {
+        self.undo_files(1)
+    }
+
+    /// Undo up to `count` turns of file mutations.
+    pub fn undo_files(&mut self, count: usize) -> Result<Option<String>> {
+        let Some(paths) = crate::tools::file_history::undo_files(&self.ctx.history, count)? else {
+            return Ok(None);
+        };
+        self.finish_restore(&paths)
+    }
+
+    /// Redo the most recently undone turn.
+    pub fn redo_files(&mut self) -> Result<Option<String>> {
+        let Some(paths) = crate::tools::file_history::redo_files(&self.ctx.history)? else {
+            return Ok(None);
+        };
+        self.finish_restore(&paths)
+    }
+
+    fn finish_restore(&mut self, paths: &[std::path::PathBuf]) -> Result<Option<String>> {
+        // Drop read-cache entries for restored files so a follow-up edit
+        // requires a fresh read (same rule as any stale edit).
+        {
+            let mut files = self
+                .ctx
+                .files
+                .lock()
+                .map_err(|_| anyhow::anyhow!("file state lock poisoned"))?;
+            for path in paths {
+                FileStateCache::remove(&mut files, path);
+            }
+        }
+        let summary = paths
+            .iter()
+            .map(|path| self.ctx.display(path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Some(summary))
+    }
+
+    pub fn set_interrupt_token(&mut self, token: Arc<AtomicBool>) {
+        self.interrupt = token;
+    }
+
+    pub fn set_max_budget(&mut self, budget: Option<f64>) {
+        self.max_budget_usd = budget;
+    }
+
+    pub fn budget_exceeded(&self) -> bool {
+        self.budget_exceeded
+    }
+
+    pub fn step_limit_reached(&self) -> bool {
+        self.step_limit_reached
+    }
+
+    pub fn total_prompt_tokens(&self) -> u64 {
+        self.total_prompt_tokens
+    }
+
+    pub fn total_completion_tokens(&self) -> u64 {
+        self.total_completion_tokens
+    }
+
+    pub fn total_cache_read_tokens(&self) -> u64 {
+        self.total_cache_read_tokens
+    }
+
+    pub fn total_cache_write_tokens(&self) -> u64 {
+        self.total_cache_write_tokens
+    }
+
+    pub fn cost_usd(&self) -> f64 {
+        let usage = crate::model_catalog::TokenUsage {
+            input: self.total_prompt_tokens,
+            output: self.total_completion_tokens,
+            cache_read: self.total_cache_read_tokens,
+            cache_write: self.total_cache_write_tokens,
+        };
+        let mut cost = crate::model_catalog::estimate_cost(
+            &self.model,
+            usage,
+            self.config.general.input_cost_per_mtok,
+            self.config.general.output_cost_per_mtok,
+        );
+        if cost == 0.0 && self.max_budget_usd.is_some() {
+            // A budget without configured pricing still needs a conservative
+            // estimate so the cap is meaningful.
+            cost = self.total_prompt_tokens as f64 / 1_000_000.0 * 3.0
+                + self.total_completion_tokens as f64 / 1_000_000.0 * 15.0;
+        }
+        cost
+    }
+
+    /// `$3.00/M in · $15.00/M out · $0.30/M cache read` for `/cost`.
+    pub fn pricing_summary(&self) -> String {
+        crate::model_catalog::format_pricing(
+            &self.model,
+            self.config.general.input_cost_per_mtok,
+            self.config.general.output_cost_per_mtok,
+        )
+    }
+
+    fn record_usage(&mut self, usage: Usage) {
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(usage.prompt_tokens);
+        self.total_completion_tokens = self
+            .total_completion_tokens
+            .saturating_add(usage.completion_tokens);
+        self.total_cache_read_tokens = self
+            .total_cache_read_tokens
+            .saturating_add(usage.cache_read_tokens);
+        self.total_cache_write_tokens = self
+            .total_cache_write_tokens
+            .saturating_add(usage.cache_write_tokens);
+        if let Some(budget) = self.max_budget_usd
+            && budget > 0.0
+            && self.cost_usd() >= budget
+        {
+            self.budget_exceeded = true;
+        }
+    }
+
+    pub fn set_session_id(&mut self, id: impl Into<String>) {
+        self.ctx.set_session_id(id);
+    }
+
     /// Clear conversation history but keep the current system prompt.
     pub fn reset(&mut self) {
         self.messages = vec![Message::system(self.system_prompt.clone())];
         self.checkpoint("reset");
+    }
+
+    /// Run a skill either inline (with its one-turn tool/model policy) or in a
+    /// forked subagent.
+    pub async fn run_skill(
+        &mut self,
+        skill: crate::skills::Skill,
+        arguments: &str,
+        emit: EventSink<'_>,
+    ) -> Result<TurnResult> {
+        let prompt = self.render_skill(&skill, arguments);
+        if skill.context == crate::skills::SkillContext::Fork {
+            let runner = self
+                .ctx
+                .subagent
+                .as_ref()
+                .context("fork skills need subagents, which are unavailable")?
+                .clone();
+            let prompt_for_history = prompt.clone();
+            let output = runner
+                .run(crate::tools::task::SubagentRequest {
+                    description: format!("skill:{}", skill.name),
+                    prompt,
+                    model: skill.model.clone(),
+                    allowed_tools: skill.allowed_tools.clone(),
+                    system_prompt: Some(
+                        "You are a focused subagent executing a reusable skill. Follow the skill instructions exactly. Work only in the workspace, verify changes, and return a concise report.".to_string(),
+                    ),
+                    ..Default::default()
+                })
+                .await?;
+            self.messages.push(Message::user(prompt_for_history));
+            self.messages
+                .push(Message::assistant(Some(output.summary.clone()), Vec::new()));
+            dispatch(
+                &self.bus,
+                &mut *emit,
+                AgentEvent::TextDelta(output.summary.clone()),
+            );
+            return Ok(TurnResult {
+                text: output.summary,
+                steps: output.steps,
+                tool_calls: output.tool_calls,
+            });
+        }
+        self.run_turn_with(
+            &prompt,
+            TurnOptions {
+                allowed_tools: skill.allowed_tools,
+                model: skill.model,
+                ..TurnOptions::default()
+            },
+            emit,
+        )
+        .await
     }
 
     /// Run one user turn with default options.
@@ -429,32 +1010,111 @@ impl AgentSession {
         options: TurnOptions,
         emit: EventSink<'_>,
     ) -> Result<TurnResult> {
+        self.stop_continuations = 0;
+        self.active_skill = None;
+        self.step_limit_reached = false;
+        self.budget_exceeded = false;
+        self.interrupt.store(false, Ordering::SeqCst);
+        self.tool_results.clear();
+        // Begin a file-history turn so /rewind can restore mutations.
+        if let Ok(mut history) = self.ctx.history.lock() {
+            history.begin_turn();
+        }
+        if !self.started {
+            self.started = true;
+            let _ = self
+                .run_hook(
+                    HookEvent::SessionStart,
+                    None,
+                    serde_json::json!({"cwd": self.ctx.cwd.display().to_string()}),
+                )
+                .await;
+        }
+        let submit = self
+            .run_hook(
+                HookEvent::UserPromptSubmit,
+                None,
+                serde_json::json!({"prompt": input}),
+            )
+            .await;
+        if submit.blocked {
+            bail!(
+                "blocked by UserPromptSubmit hook: {}",
+                submit
+                    .reason
+                    .unwrap_or_else(|| "no reason given".to_string())
+            );
+        }
+        if let Some(step) = options.plan_step {
+            self.pending_reminders.push(format!(
+                "Plan step {step} is active. Complete only this step, then report the result."
+            ));
+        }
         self.messages.push(Message::user(input));
         self.checkpoint("turn_start");
         self.bus.publish(Event::Status("thinking".to_string()));
 
         let mut result = TurnResult::default();
-        for step in 0..self.max_steps {
+        let mut compacted_this_turn = false;
+        'turn: for step in 0..self.max_steps {
             result.steps = step + 1;
-            let request = ChatRequest {
-                model: self.model.clone(),
-                messages: self.messages.clone(),
-                tools: self.registry.specs(),
-                temperature: None,
-                max_tokens: None,
-            };
-
             let response_started = Instant::now();
-            let (response, text_streamed) = match self.stream_response(request, emit).await {
-                Ok(value) => value,
-                Err(err) => {
-                    self.bus.publish(Event::Error(format!("{err:#}")));
-                    return Err(err);
+            let (response, text_streamed) = loop {
+                if self.interrupt.load(Ordering::SeqCst) {
+                    self.bus.publish(Event::Status("interrupted".to_string()));
+                    bail!("interrupted by user");
+                }
+                self.inject_reminders();
+                let model = self
+                    .active_skill
+                    .as_ref()
+                    .and_then(|skill| skill.model.clone())
+                    .or_else(|| options.model.clone())
+                    .unwrap_or_else(|| self.model.clone());
+                let request = ChatRequest {
+                    model,
+                    messages: self.messages.clone(),
+                    tools: self.registry.specs(),
+                    temperature: None,
+                    max_tokens: None,
+                    effort: self.effort.clone(),
+                    prompt_cache: self.config.general.prompt_cache,
+                };
+                match self.stream_response(request, emit).await {
+                    Ok(value) => break value,
+                    Err(err) if !compacted_this_turn && is_context_overflow(&err) => {
+                        compacted_this_turn = true;
+                        self.bus
+                            .publish(Event::Status("context window full; compacting".to_string()));
+                        if let Err(compact_err) = self
+                            .force_compact(Some(
+                                "The provider reported that the context window was exhausted. Keep the active task, decisions, files touched, and next steps.",
+                            ))
+                            .await
+                        {
+                            self.bus
+                                .publish(Event::Error(format!("{compact_err:#}")));
+                            return Err(err);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        self.bus.publish(Event::Error(format!("{err:#}")));
+                        return Err(err);
+                    }
                 }
             };
             let duration_ms = response_started.elapsed().as_millis();
             if let Some(usage) = response.usage {
+                self.record_usage(usage);
                 dispatch(&self.bus, &mut *emit, AgentEvent::Usage(usage));
+                if self.budget_exceeded {
+                    bail!(
+                        "budget cap reached (${:.4} >= ${:.4})",
+                        self.cost_usd(),
+                        self.max_budget_usd.unwrap_or(0.0)
+                    );
+                }
             }
 
             if !response.content.is_empty() {
@@ -506,22 +1166,126 @@ impl AgentSession {
             self.checkpoint("assistant");
 
             if calls.is_empty() {
+                let stop = self
+                    .run_hook(
+                        HookEvent::Stop,
+                        None,
+                        serde_json::json!({"last_message": result.text}),
+                    )
+                    .await;
+                if stop.blocked && self.stop_continuations < 2 {
+                    self.stop_continuations += 1;
+                    let reason = stop
+                        .reason
+                        .unwrap_or_else(|| "Stop hook requested continuation".to_string());
+                    self.messages.push(Message::user(format!(
+                        "<system-reminder>\nA Stop hook requested another pass: {reason}\n</system-reminder>"
+                    )));
+                    continue 'turn;
+                }
                 self.checkpoint("turn_end");
                 self.bus.publish(Event::Status("idle".to_string()));
                 return Ok(result);
             }
 
+            // Two-phase execution: authorize and hook every call in order
+            // (interactive prompts stay sequential), then run adjacent
+            // concurrency-safe reads in parallel and record results in order.
+            let mut prepared_calls: Vec<Prepared> = Vec::with_capacity(calls.len());
             for call in calls {
+                if self.interrupt.load(Ordering::SeqCst) {
+                    self.bus.publish(Event::Status("interrupted".to_string()));
+                    bail!("interrupted by user");
+                }
                 result.tool_calls += 1;
-                let observation = self
-                    .execute_tool_call(call, options.plan_step, &mut *emit)
-                    .await;
-                self.messages
-                    .push(Message::tool_result(&observation.id, observation.output));
-                self.checkpoint("tool_result");
+                prepared_calls.push(
+                    self.prepare_tool_call(
+                        call,
+                        options.plan_step,
+                        &options.allowed_tools,
+                        &mut *emit,
+                    )
+                    .await,
+                );
+            }
+
+            let mut index = 0;
+            while index < prepared_calls.len() {
+                match prepared_calls[index].clone() {
+                    Prepared::Finished {
+                        call,
+                        output,
+                        duration_ms,
+                    } => {
+                        let observation =
+                            self.finish_observation(call, output, duration_ms, &mut *emit);
+                        self.record_observation(observation);
+                        index += 1;
+                    }
+                    Prepared::Ready(ready) => {
+                        if ready.is_pre_failed() || !self.tool_is_concurrency_safe(&ready.call.name)
+                        {
+                            let result = if let Some(error) = ready.pre_error.clone() {
+                                Err(error)
+                            } else {
+                                let name = ready.call.name.clone();
+                                let args = ready.args.clone();
+                                self.registry
+                                    .execute(&name, args, &self.ctx)
+                                    .await
+                                    .map_err(|err| format!("{err:#}"))
+                            };
+                            let observation = self.finish_ready(ready, result, &mut *emit).await;
+                            self.record_observation(observation);
+                            index += 1;
+                            continue;
+                        }
+
+                        // Gather the longest run of safe, ready calls.
+                        let mut end = index;
+                        while end < prepared_calls.len() {
+                            match &prepared_calls[end] {
+                                Prepared::Ready(ready)
+                                    if !ready.is_pre_failed()
+                                        && self.tool_is_concurrency_safe(&ready.call.name) =>
+                                {
+                                    end += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let batch: Vec<PreparedToolCall> = prepared_calls[index..end]
+                            .iter()
+                            .filter_map(|prepared| match prepared {
+                                Prepared::Ready(ready) => Some(ready.clone()),
+                                Prepared::Finished { .. } => None,
+                            })
+                            .collect();
+
+                        let registry = &self.registry;
+                        let ctx = &self.ctx;
+                        let futures = batch.iter().map(|ready| {
+                            let name = ready.call.name.clone();
+                            let args = ready.args.clone();
+                            async move {
+                                registry
+                                    .execute(&name, args, ctx)
+                                    .await
+                                    .map_err(|err| format!("{err:#}"))
+                            }
+                        });
+                        let results = futures_util::future::join_all(futures).await;
+                        for (ready, result) in batch.into_iter().zip(results) {
+                            let observation = self.finish_ready(ready, result, &mut *emit).await;
+                            self.record_observation(observation);
+                        }
+                        index = end;
+                    }
+                }
             }
         }
 
+        self.step_limit_reached = true;
         let message = format!(
             "step limit reached ({} steps); the task may need a narrower prompt",
             self.max_steps
@@ -538,6 +1302,110 @@ impl AgentSession {
         bail!(message)
     }
 
+    /// Append pending system reminders to the next user turn. Reminders never
+    /// rewrite earlier messages, keeping provider cache prefixes stable.
+    fn inject_reminders(&mut self) {
+        self.check_file_changes();
+        for completion in self.ctx.processes.take_completions() {
+            self.pending_reminders.push(format!(
+                "{completion}. Use process_output to read the result."
+            ));
+        }
+        if let Some(runner) = &self.ctx.subagent {
+            for notification in runner.take_notifications() {
+                self.pending_reminders.push(notification);
+            }
+        }
+        if self.pending_reminders.is_empty() {
+            return;
+        }
+        let text = format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            self.pending_reminders.join("\n")
+        );
+        self.pending_reminders.clear();
+        if let Some(last) = self.messages.last_mut()
+            && last.role == Role::User
+            && last.tool_calls.is_empty()
+        {
+            let content = last.content.get_or_insert_default();
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&text);
+            return;
+        }
+        self.messages.push(Message::user(text));
+    }
+
+    fn check_file_changes(&mut self) {
+        let mut changed = Vec::new();
+        for (path, stamp) in &self.file_state {
+            let Some(current) = FileStamp::capture(path) else {
+                continue;
+            };
+            if current != *stamp {
+                changed.push(path.clone());
+            }
+        }
+        for path in changed {
+            if let Some(stamp) = FileStamp::capture(&path) {
+                self.file_state.insert(path.clone(), stamp);
+            }
+            self.pending_reminders.push(format!(
+                "{} changed on disk since it was read. Re-read it before editing.",
+                self.ctx.display(&path)
+            ));
+        }
+    }
+
+    fn observe_tool(&mut self, name: &str, args: &Value) {
+        let paths = memory::paths_for_tool(name, args, &self.ctx.cwd);
+        if paths.is_empty() {
+            return;
+        }
+
+        // Lazily inject path-scoped rules the first time a matching file is
+        // touched.
+        let matching = self.memory.matching_rules(&paths);
+        let mut newly_loaded = Vec::new();
+        for index in matching {
+            let rule = &self.memory.rules[index];
+            if self.loaded_rules.insert(rule.id.clone()) {
+                newly_loaded.push(rule.body.trim().to_string());
+            }
+        }
+        if !newly_loaded.is_empty() {
+            self.pending_reminders.push(format!(
+                "Path-scoped project rule(s) loaded for the files just touched:\n{}",
+                newly_loaded.join("\n\n")
+            ));
+        }
+
+        match name {
+            "read_file" => {
+                for path in paths {
+                    if let Some(stamp) = FileStamp::capture(&path) {
+                        self.file_state.insert(path, stamp);
+                    }
+                }
+            }
+            "write_file" | "edit_file" | "apply_patch" => {
+                for path in paths {
+                    match FileStamp::capture(&path) {
+                        Some(stamp) => {
+                            self.file_state.insert(path, stamp);
+                        }
+                        None => {
+                            self.file_state.remove(&path);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn stream_response(
         &self,
         request: ChatRequest,
@@ -551,7 +1419,19 @@ impl AgentSession {
 
         let mut response: Option<ChatResponse> = None;
         let mut text_streamed = false;
-        while let Some(event) = stream.next().await {
+        loop {
+            let event = tokio::select! {
+                event = stream.next() => event,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if self.interrupt.load(Ordering::SeqCst) {
+                        bail!("interrupted by user");
+                    }
+                    continue;
+                }
+            };
+            let Some(event) = event else {
+                break;
+            };
             match event? {
                 crate::provider::StreamEvent::TextDelta(delta) => {
                     text_streamed = true;
@@ -576,14 +1456,36 @@ impl AgentSession {
         args: &Value,
         read_only: bool,
         plan_step: Option<usize>,
+        allowed_tools: &[String],
         emit: EventSink<'_>,
     ) -> std::result::Result<(), String> {
         let decision = self
             .permissions
             .check(name, args, read_only, plan_step.is_some());
+        if matches!(&decision, Decision::Ask(_))
+            && allowed_tools
+                .iter()
+                .chain(
+                    self.active_skill
+                        .as_ref()
+                        .map(|skill| skill.allowed_tools.iter())
+                        .into_iter()
+                        .flatten(),
+                )
+                .any(|allowed| tool_name_matches(allowed, name))
+        {
+            return Ok(());
+        }
         match decision {
             Decision::Allow => Ok(()),
             Decision::Deny(reason) => {
+                let _ = self
+                    .run_hook(
+                        HookEvent::Notification,
+                        Some(name),
+                        serde_json::json!({"message": reason, "kind": "permission_denied"}),
+                    )
+                    .await;
                 dispatch(
                     &self.bus,
                     &mut *emit,
@@ -608,7 +1510,41 @@ impl AgentSession {
                         self.permissions.allow_tool_for_session(name);
                         Ok(())
                     }
+                    Ok(ApprovalResponse::AllowProject) => {
+                        let rules = crate::approval::suggested_rules(name, args);
+                        let mut saved = None;
+                        for rule in rules {
+                            match Config::add_project_rule(&self.ctx.cwd, &rule) {
+                                Ok(path) => {
+                                    self.permissions.add_rule(rule);
+                                    saved = Some(path);
+                                }
+                                Err(err) => {
+                                    return Err(format!("cannot save project rule: {err:#}"));
+                                }
+                            }
+                        }
+                        if let Some(path) = saved {
+                            let trust_note = if self.config.project_trusted {
+                                ""
+                            } else {
+                                " The workspace is not trusted yet; run `palicode trust` so project rules load."
+                            };
+                            self.pending_reminders.push(format!(
+                                "A project allow rule was saved to {}.{trust_note}",
+                                path.display()
+                            ));
+                        }
+                        Ok(())
+                    }
                     Ok(ApprovalResponse::Deny { reason }) => {
+                        let _ = self
+                            .run_hook(
+                                HookEvent::Notification,
+                                Some(name),
+                                serde_json::json!({"message": reason, "kind": "permission_denied"}),
+                            )
+                            .await;
                         dispatch(
                             &self.bus,
                             &mut *emit,
@@ -625,12 +1561,14 @@ impl AgentSession {
         }
     }
 
-    async fn execute_tool_call(
+    /// Run pre-checks (parse, PreToolUse hook, authorization) for one call.
+    async fn prepare_tool_call(
         &mut self,
         call: ToolCall,
         plan_step: Option<usize>,
+        allowed_tools: &[String],
         emit: EventSink<'_>,
-    ) -> Observation {
+    ) -> Prepared {
         dispatch(
             &self.bus,
             &mut *emit,
@@ -642,68 +1580,209 @@ impl AgentSession {
         );
 
         let started = Instant::now();
+        let finished = |call: ToolCall, error: String, started: Instant| Prepared::Finished {
+            call,
+            output: Err(error),
+            duration_ms: started.elapsed().as_millis(),
+        };
+
         let parsed = if call.arguments.trim().is_empty() {
             Ok(serde_json::json!({}))
         } else {
             serde_json::from_str::<Value>(&call.arguments)
                 .with_context(|| "tool arguments are not valid JSON")
         };
-
-        let output: std::result::Result<ToolOutput, String> = match parsed {
-            Ok(args) if args.is_object() => {
-                let Some(tool) = self.registry.get(&call.name) else {
-                    let error = format!("unknown tool '{}'", call.name);
-                    let duration_ms = started.elapsed().as_millis();
-                    return self.finish_observation(call, Err(error), duration_ms, &mut *emit);
-                };
-
-                match self
-                    .authorize(&call.name, &args, tool.read_only(), plan_step, &mut *emit)
-                    .await
-                {
-                    Ok(()) => match self.registry.execute(&call.name, args, &self.ctx).await {
-                        Ok(output) => {
-                            if let Some(diff) = &output.diff {
-                                dispatch(
-                                    &self.bus,
-                                    &mut *emit,
-                                    AgentEvent::Diff {
-                                        tool: call.name.clone(),
-                                        diff: truncate_middle(diff, 200_000),
-                                    },
-                                );
-                            }
-                            Ok(output)
-                        }
-                        Err(err) => Err(format!("{err:#}")),
-                    },
-                    Err(error) => Err(error),
-                }
+        let args = match parsed {
+            Ok(args) if args.is_object() => args,
+            Ok(_) => {
+                return finished(
+                    call,
+                    "tool arguments must be a JSON object".to_string(),
+                    started,
+                );
             }
-            Ok(_) => Err("tool arguments must be a JSON object".to_string()),
-            Err(err) => Err(format!("{err:#}")),
+            Err(err) => return finished(call, format!("{err:#}"), started),
         };
 
-        let duration_ms = started.elapsed().as_millis();
+        let pre = self
+            .run_hook(
+                HookEvent::PreToolUse,
+                Some(&call.name),
+                serde_json::json!({
+                    "tool_name": call.name.clone(),
+                    "tool_input": args.clone(),
+                    "plan_step": plan_step,
+                }),
+            )
+            .await;
+        if pre.blocked {
+            let reason = pre
+                .reason
+                .unwrap_or_else(|| "blocked by PreToolUse hook".to_string());
+            let error = format!("blocked by PreToolUse hook: {reason}");
+            return finished(call, error, started);
+        }
+
+        let Some(tool) = self.registry.get(&call.name) else {
+            let error = format!("unknown tool '{}'", call.name);
+            return finished(call, error, started);
+        };
+
+        let pre_error = self
+            .authorize(
+                &call.name,
+                &args,
+                tool.read_only(),
+                plan_step,
+                allowed_tools,
+                &mut *emit,
+            )
+            .await
+            .err();
+        Prepared::Ready(PreparedToolCall {
+            call,
+            args,
+            started,
+            pre_error,
+        })
+    }
+
+    fn tool_is_concurrency_safe(&self, name: &str) -> bool {
+        self.registry
+            .get(name)
+            .map(|tool| tool.concurrency_safe())
+            .unwrap_or(false)
+    }
+
+    /// Post-execution phase: PostToolUse hook, diffs, skill activation, result
+    /// event, and message bookkeeping all happen in call order.
+    async fn finish_ready(
+        &mut self,
+        ready: PreparedToolCall,
+        output: std::result::Result<ToolOutput, String>,
+        emit: EventSink<'_>,
+    ) -> Observation {
+        let duration_ms = ready.started.elapsed().as_millis();
+        let PreparedToolCall {
+            call,
+            args,
+            pre_error,
+            ..
+        } = ready;
+        let output = match pre_error {
+            Some(error) => Err(error),
+            None => match output {
+                Ok(tool_output) => {
+                    self.observe_tool(&call.name, &args);
+                    if let Some(diff) = &tool_output.diff {
+                        dispatch(
+                            &self.bus,
+                            &mut *emit,
+                            AgentEvent::Diff {
+                                tool: call.name.clone(),
+                                diff: truncate_middle(diff, 200_000),
+                            },
+                        );
+                    }
+                    let response = tool_output.content.clone();
+                    let post = self
+                        .run_hook(
+                            HookEvent::PostToolUse,
+                            Some(&call.name),
+                            serde_json::json!({
+                                "tool_name": call.name.clone(),
+                                "tool_response": response,
+                                "is_error": false,
+                            }),
+                        )
+                        .await;
+                    if post.blocked {
+                        Err(format!(
+                            "blocked by PostToolUse hook: {}",
+                            post.reason.unwrap_or_else(|| "no reason given".to_string())
+                        ))
+                    } else {
+                        Ok(tool_output)
+                    }
+                }
+                Err(error) => {
+                    let post = self
+                        .run_hook(
+                            HookEvent::PostToolUse,
+                            Some(&call.name),
+                            serde_json::json!({
+                                "tool_name": call.name.clone(),
+                                "tool_response": error,
+                                "is_error": true,
+                            }),
+                        )
+                        .await;
+                    if post.blocked {
+                        Err(format!(
+                            "blocked by PostToolUse hook: {}",
+                            post.reason.unwrap_or_else(|| "no reason given".to_string())
+                        ))
+                    } else {
+                        Err(error)
+                    }
+                }
+            },
+        };
+
+        if let Ok(tool_output) = &output
+            && let Some(activation) = &tool_output.activation
+        {
+            self.active_skill = Some(activation.clone());
+        }
         self.finish_observation(call, output, duration_ms, &mut *emit)
     }
 
+    fn record_observation(&mut self, observation: Observation) {
+        self.messages
+            .push(Message::tool_result(&observation.id, observation.output));
+        if !observation.images.is_empty() {
+            self.messages.push(Message::user_with_images(
+                "The tool returned the following image attachment(s).",
+                observation.images,
+            ));
+        }
+        self.checkpoint("tool_result");
+    }
+
     fn finish_observation(
-        &self,
+        &mut self,
         call: ToolCall,
         output: std::result::Result<ToolOutput, String>,
         duration_ms: u128,
         emit: EventSink<'_>,
     ) -> Observation {
-        let (content, is_error) = match output {
-            Ok(ToolOutput { content, .. }) => (content, false),
+        let (content, images, is_error, metadata) = match output {
+            Ok(ToolOutput {
+                content,
+                attachments,
+                metadata,
+                ..
+            }) => (
+                content,
+                attachments
+                    .into_iter()
+                    .map(|image| ImageContent {
+                        mime: image.mime,
+                        data_base64: image.data_base64,
+                    })
+                    .collect(),
+                false,
+                metadata,
+            ),
             Err(error) => (
                 format!(
                     "ERROR: {error}\n\
                      [reflection] The tool call failed. Diagnose the cause before proceeding; \
                      do not repeat the same call unchanged."
                 ),
+                Vec::new(),
                 true,
+                crate::tools::OutputMetadata::default(),
             ),
         };
         let content = truncate_middle(&content, self.ctx.max_output_bytes);
@@ -722,13 +1801,23 @@ impl AgentSession {
                 output: content.clone(),
                 is_error,
                 duration_ms,
+                metadata: metadata.clone(),
             },
         );
+        self.tool_results.push(ToolRunRecord {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            output: content.clone(),
+            is_error,
+            duration_ms: u64::try_from(duration_ms).unwrap_or(u64::MAX),
+            metadata,
+        });
         self.bus.publish(Event::Status("thinking".to_string()));
 
         Observation {
             id: call.id,
             output: content,
+            images,
         }
     }
 }
@@ -741,10 +1830,7 @@ fn dispatch(bus: &EventBus, emit: &mut (dyn FnMut(AgentEvent) + Send), event: Ag
 struct Observation {
     id: String,
     output: String,
-}
-
-fn estimate_tokens(text: &str) -> u64 {
-    (text.chars().count() as u64).div_ceil(4).max(1)
+    images: Vec<ImageContent>,
 }
 
 const COMPACTOR_PROMPT: &str = "You are compacting a coding-agent conversation for long-horizon continuation. \n\
@@ -781,6 +1867,78 @@ fn render_transcript(messages: &[Message]) -> String {
     truncate_middle(&output, 120_000)
 }
 
+pub(crate) fn build_hook_engine(config: &Config, cwd: &Path, shell: &str) -> HookEngine {
+    let mut hooks = config.hooks.clone();
+    if config.project_trusted {
+        hooks.rules.extend(crate::plugins::hook_rules(cwd, true));
+    }
+    HookEngine::new(&hooks, cwd, shell)
+}
+
+fn compose_system_prompt(base: &str, memory: &ProjectMemory, ctx: &ToolContext) -> String {
+    let mut prompt = base.to_string();
+    let memory = memory.render_prompt();
+    if !memory.trim().is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&memory);
+    }
+    let skills = ctx
+        .skills
+        .lock()
+        .map(|skills| skills.prompt_index())
+        .unwrap_or_default();
+    if !skills.trim().is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&skills);
+    }
+    let agents = ctx
+        .agents
+        .lock()
+        .map(|agents| agents.prompt_index())
+        .unwrap_or_default();
+    if !agents.trim().is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&agents);
+    }
+    prompt
+}
+
+fn tool_name_matches(allowed: &str, name: &str) -> bool {
+    let allowed = allowed.trim();
+    if allowed == "*" {
+        return true;
+    }
+    let base = allowed.split('(').next().unwrap_or(allowed);
+    let lower = base.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "bash" | "shell" => "run_shell",
+        "read" => "read_file",
+        "write" => "write_file",
+        "edit" => "edit_file",
+        "multiedit" => "multi_edit",
+        "patch" => "apply_patch",
+        other => other,
+    };
+    canonical == name
+}
+
+fn is_context_overflow(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    [
+        "context length",
+        "context window",
+        "context too long",
+        "too many tokens",
+        "maximum context",
+        "input is too long",
+        "exceeds the context",
+        "token limit",
+        "prompt is too long",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 pub fn default_system_prompt(cwd: &Path) -> String {
     format!(
         "You are palicode, a terminal coding agent working in {cwd}.\n\
@@ -789,6 +1947,7 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          - Read a file before editing it. Use grep/glob to locate code instead of guessing paths.\n\
          - Use edit_file for one localized change; use apply_patch for multi-file or multi-hunk changes.\n\
          - Use the task tool for read-only research that would otherwise flood the conversation.\n\
+         - For work with three or more steps, call todo_write and keep exactly one item in_progress.\n\
          - All paths are relative to the working directory and confined to the sandbox.\n\
          - Verify your work with run_shell (tests, build, git diff) before claiming success.\n\
          - Never invent file contents or command output. If something fails, report it and fix it.\n\
@@ -1086,6 +2245,471 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_context_categories() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("PALICODE.md"), "Use tabs.\n").unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let provider = ScriptedProvider::new(vec![]);
+        let session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let report = session.context_report();
+        assert!(report.contains("project memory"));
+        assert!(report.contains("tool schemas"));
+        assert!(report.contains("conversation"));
+        let usage = session.context_usage();
+        assert!(usage.window >= 128_000);
+        assert!(usage.memory > 0);
+    }
+
+    #[tokio::test]
+    async fn loads_instructions_and_lazily_injects_path_scoped_rules() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("PALICODE.md"),
+            "PROJECT-RULE-ALPHA: use tabs.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/rules")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/rules/rust.md"),
+            "---\ndescription: Rust only\npaths:\n  - src/**/*.rs\n---\nRUST-ONLY-RULE: prefer small functions.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                tool_calls: vec![ToolCall {
+                    id: "read_1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "src/main.rs"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert!(session.system_prompt().contains("PROJECT-RULE-ALPHA"));
+        assert!(!session.system_prompt().contains("RUST-ONLY-RULE"));
+
+        session.run_turn("inspect", &mut |_| {}).await.unwrap();
+        let all = session
+            .messages()
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("RUST-ONLY-RULE"));
+        assert!(all.contains("Path-scoped project rule"));
+    }
+
+    #[tokio::test]
+    async fn forced_compaction_keeps_the_current_task_alive() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let provider = ScriptedProvider::new(vec![ChatResponse {
+            content: "STRUCTURED SUMMARY".to_string(),
+            ..ChatResponse::default()
+        }]);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.import_messages(vec![
+            Message::system("system"),
+            Message::user("old task ".repeat(500)),
+            Message::assistant(Some("old answer".to_string()), Vec::new()),
+            Message::user("CURRENT TASK keep me"),
+        ]);
+
+        assert!(
+            session
+                .force_compact(Some("focus on the API contract"))
+                .await
+                .unwrap()
+        );
+        let messages = session.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.as_deref() == Some("CURRENT TASK keep me"))
+        );
+        assert!(messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("STRUCTURED SUMMARY")
+        }));
+    }
+
+    #[tokio::test]
+    async fn reactive_compaction_retries_an_overflow_turn() {
+        struct OverflowProvider {
+            responses: Mutex<VecDeque<std::result::Result<ChatResponse, String>>>,
+        }
+
+        #[async_trait]
+        impl Provider for OverflowProvider {
+            fn name(&self) -> &str {
+                "overflow"
+            }
+
+            fn base_url(&self) -> &str {
+                "http://localhost"
+            }
+
+            async fn chat_stream(&self, _request: ChatRequest) -> Result<ProviderStream> {
+                let result = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        Ok(ChatResponse {
+                            content: "done".to_string(),
+                            ..ChatResponse::default()
+                        })
+                    });
+                match result {
+                    Ok(response) => {
+                        let (tx, stream) = ProviderStream::channel(4);
+                        tx.send(Ok(StreamEvent::Finished(response))).await.unwrap();
+                        drop(tx);
+                        Ok(stream)
+                    }
+                    Err(error) => Err(anyhow::anyhow!(error)),
+                }
+            }
+
+            async fn list_models(&self) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let provider = Arc::new(OverflowProvider {
+            responses: Mutex::new(
+                vec![
+                    Err("400: context length exceeded the maximum context window".to_string()),
+                    Ok(ChatResponse {
+                        content: "SUMMARY AFTER OVERFLOW".to_string(),
+                        ..ChatResponse::default()
+                    }),
+                    Ok(ChatResponse {
+                        content: "recovered".to_string(),
+                        ..ChatResponse::default()
+                    }),
+                ]
+                .into(),
+            ),
+        });
+        let mut session = AgentSession::new(
+            provider,
+            "overflow".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.import_messages(vec![
+            Message::system("system"),
+            Message::user("old ".repeat(2_000)),
+            Message::assistant(Some("old".to_string()), Vec::new()),
+            Message::user("finish the task"),
+        ]);
+        let result = session.run_turn("continue", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "recovered");
+        assert!(session.messages().iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("SUMMARY AFTER OVERFLOW")
+        }));
+    }
+
+    #[tokio::test]
+    async fn injects_plan_and_mode_reminders() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "step done".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "mode done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session
+            .run_turn_with(
+                "do step",
+                TurnOptions {
+                    plan_step: Some(1),
+                    ..TurnOptions::default()
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        session.set_approval_mode(ApprovalMode::Plan);
+        session.run_turn("switch mode", &mut |_| {}).await.unwrap();
+        let all = session
+            .messages()
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("Plan step 1"));
+        assert!(all.contains("approval mode changed"));
+    }
+
+    #[tokio::test]
+    async fn reminds_when_a_read_file_changed_on_disk() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                tool_calls: vec![ToolCall {
+                    id: "read_1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "a.txt"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "read it".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "checked".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("read", &mut |_| {}).await.unwrap();
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        session.run_turn("check again", &mut |_| {}).await.unwrap();
+        let all = session
+            .messages()
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("changed on disk since it was read"));
+    }
+
+    #[tokio::test]
+    async fn pretooluse_hook_blocks_dotenv_edits() {
+        let dir = tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                tool_calls: vec![ToolCall {
+                    id: "w1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": ".env", "content": "SECRET=x"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "stopped".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.hooks = crate::config::HooksConfig {
+            enabled: true,
+            rules: vec![crate::config::HookRule {
+                event: HookEvent::PreToolUse,
+                matcher: Some("write_file".to_string()),
+                command:
+                    "read line; case \"$line\" in *.env*) echo 'refusing .env edits'; exit 2;; esac"
+                        .to_string(),
+                timeout_secs: 5,
+            }],
+        };
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("write env", &mut |_| {}).await.unwrap();
+        assert!(!dir.path().join(".env").exists());
+        let all = session
+            .messages()
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("blocked by PreToolUse hook"));
+        assert!(all.contains("refusing .env edits"));
+    }
+
+    #[tokio::test]
+    async fn stop_hook_can_force_continuation_with_a_loop_cap() {
+        let dir = tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "first".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "second".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "third".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.hooks = crate::config::HooksConfig {
+            enabled: true,
+            rules: vec![crate::config::HookRule {
+                event: HookEvent::Stop,
+                matcher: None,
+                command: "echo 'tests still failing'; exit 2".to_string(),
+                timeout_secs: 5,
+            }],
+        };
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("finish", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "third");
+        assert_eq!(result.steps, 3);
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_hook_can_block_a_turn() {
+        let dir = tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![]);
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.hooks = crate::config::HooksConfig {
+            enabled: true,
+            rules: vec![crate::config::HookRule {
+                event: HookEvent::UserPromptSubmit,
+                matcher: None,
+                command: "echo 'prompt blocked'; exit 2".to_string(),
+                timeout_secs: 5,
+            }],
+        };
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let error = session.run_turn("hello", &mut |_| {}).await.unwrap_err();
+        assert!(format!("{error:#}").contains("prompt blocked"));
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_a_streaming_turn() {
+        struct SlowProvider;
+
+        #[async_trait]
+        impl Provider for SlowProvider {
+            fn name(&self) -> &str {
+                "slow"
+            }
+
+            fn base_url(&self) -> &str {
+                "http://localhost"
+            }
+
+            async fn chat_stream(&self, _request: ChatRequest) -> Result<ProviderStream> {
+                let (tx, stream) = ProviderStream::channel(8);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(StreamEvent::TextDelta("partial".to_string())))
+                        .await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let _ = tx
+                        .send(Ok(StreamEvent::Finished(ChatResponse::default())))
+                        .await;
+                });
+                Ok(stream)
+            }
+
+            async fn list_models(&self) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            Arc::new(SlowProvider),
+            "slow".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let token = Arc::clone(&session.interrupt);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            token.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = session.run_turn("stream", &mut |_| {}).await.unwrap_err();
+        assert!(format!("{error:#}").contains("interrupted"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
     async fn suggest_mode_denies_mutations_without_an_approver() {
         let provider = ScriptedProvider::new(write_then_finish());
         let dir = tempdir().unwrap();
@@ -1147,6 +2771,64 @@ mod tests {
         );
     }
 
+    fn two_reads_then_finish() -> Vec<ChatResponse> {
+        vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "read_1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: json!({"path": "a.txt"}).to_string(),
+                    },
+                    ToolCall {
+                        id: "read_2".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: json!({"path": "b.txt"}).to_string(),
+                    },
+                ],
+                usage: None,
+                finish_reason: Some("tool_calls".to_string()),
+            },
+            ChatResponse {
+                content: "finished".to_string(),
+                ..ChatResponse::default()
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn parallel_safe_reads_keep_order_and_record_metadata() {
+        let provider = ScriptedProvider::new(two_reads_then_finish());
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let mut events = Vec::new();
+        session
+            .run_turn("read both", &mut |event| events.push(event))
+            .await
+            .unwrap();
+
+        let results = session.tool_results();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, "read_1");
+        assert_eq!(results[1].id, "read_2");
+        assert!(results[0].output.contains("alpha"));
+        assert!(results[1].output.contains("beta"));
+        assert!(!results[0].is_error);
+        assert!(results[0].metadata.duration_ms.is_some());
+        assert!(results[0].metadata.bytes.unwrap_or(0) > 0);
+    }
+
     #[tokio::test]
     async fn plan_step_approval_gates_mutations() {
         let provider = ScriptedProvider::new(write_then_finish());
@@ -1164,7 +2846,10 @@ mod tests {
         let result = session
             .run_turn_with(
                 "execute plan step",
-                TurnOptions { plan_step: Some(1) },
+                TurnOptions {
+                    plan_step: Some(1),
+                    ..TurnOptions::default()
+                },
                 &mut |event| events.push(event),
             )
             .await;

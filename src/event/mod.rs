@@ -38,6 +38,11 @@ pub enum Event {
         state: SubagentState,
         message: Option<String>,
     },
+    SubagentTranscript {
+        description: String,
+        lines: Vec<String>,
+        path: Option<String>,
+    },
     Status(String),
     Error(String),
 }

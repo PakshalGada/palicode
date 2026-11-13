@@ -3,7 +3,9 @@
 use crate::agent::executor::{self, PlanOutcome};
 use crate::agent::plan::Plan;
 use crate::agent::{AgentEvent, AgentSession, CheckpointSink};
-use crate::approval::{ApprovalRequest, ApprovalResponse, Approver};
+use crate::approval::{
+    ApprovalRequest, ApprovalResponse, Approver, Asker, QuestionAnswer, QuestionRequest,
+};
 use crate::config::{ApprovalMode, Config};
 use crate::event::Event;
 use crate::provider::{self, Message};
@@ -18,6 +20,9 @@ use tracing::warn;
 #[derive(Debug)]
 pub enum AgentCommand {
     Submit(String),
+    RunCustom { name: String, arguments: String },
+    RunSkill { name: String, arguments: String },
+    LocalShell(String),
     GeneratePlan(String),
     ExecutePlan { plan: Plan, selected: Vec<usize> },
     SetModel(String),
@@ -25,7 +30,25 @@ pub enum AgentCommand {
     SetProviderModel { provider: String, model: String },
     ListAllModels,
     SetMode(ApprovalMode),
+    SetEffort(Option<String>),
     ClearHistory,
+    InitMemory { force: bool },
+    ShowMemory,
+    ShowContext,
+    ShowHooks,
+    ShowCommands,
+    ShowSkills,
+    ShowAgents,
+    ShowProcesses,
+    RefreshStatusLine,
+    Reload,
+    Shutdown,
+    Compact(Option<String>),
+    AddNote(String),
+    Rewind,
+    Undo(usize),
+    Redo,
+    Trust,
     NewSession(String),
     SwitchSession(String),
     DeleteSession(String),
@@ -46,6 +69,10 @@ pub enum UiMessage {
         request: ApprovalRequest,
         reply: oneshot::Sender<ApprovalResponse>,
     },
+    Question {
+        request: QuestionRequest,
+        reply: oneshot::Sender<QuestionAnswer>,
+    },
     ModelGroups {
         current_provider: String,
         current_model: String,
@@ -61,6 +88,7 @@ pub enum UiMessage {
     },
     ModeChanged(ApprovalMode),
     Status(String),
+    StatusLine(Option<String>),
     Error(String),
     TurnFinished,
     PlanFinished(PlanOutcome),
@@ -98,6 +126,7 @@ pub fn spawn(
     commands: mpsc::UnboundedReceiver<AgentCommand>,
     ui: mpsc::UnboundedSender<UiMessage>,
 ) -> tokio::task::JoinHandle<()> {
+    session.set_session_id(&initial_session);
     let session_id = Arc::new(Mutex::new(initial_session.clone()));
     if let Some(store) = &store {
         session.set_checkpoint_sink(Arc::new(StateCheckpointer {
@@ -106,6 +135,7 @@ pub fn spawn(
         }));
     }
     session.set_approver(Arc::new(TuiApprover { tx: ui.clone() }));
+    session.set_asker(Arc::new(TuiAsker { tx: ui.clone() }));
     tokio::spawn(async move {
         run(
             session,
@@ -137,6 +167,26 @@ impl Approver for TuiApprover {
         response
             .await
             .map_err(|_| anyhow!("UI closed while waiting for approval"))
+    }
+}
+
+struct TuiAsker {
+    tx: mpsc::UnboundedSender<UiMessage>,
+}
+
+#[async_trait]
+impl Asker for TuiAsker {
+    async fn ask(&self, request: &QuestionRequest) -> Result<QuestionAnswer> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(UiMessage::Question {
+                request: request.clone(),
+                reply,
+            })
+            .map_err(|_| anyhow!("UI closed"))?;
+        answer
+            .await
+            .map_err(|_| anyhow!("UI closed while waiting for the answer"))
     }
 }
 
@@ -173,21 +223,107 @@ async fn run(
     while let Some(command) = commands.recv().await {
         match command {
             AgentCommand::Submit(prompt) => {
-                if let Err(err) = run_turn(&mut session, &prompt, &ui).await {
-                    let _ = ui.send(UiMessage::Error(format!("{err:#}")));
-                } else {
-                    match session.maybe_compact().await {
-                        Ok(true) => {
-                            session
-                                .bus()
-                                .publish(Event::Status("context compacted".to_string()));
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            warn!(error = %err, "context compaction failed");
+                match run_turn(&mut session, &prompt, &ui).await {
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                    Ok(_result) => {
+                        capture_turn_memory(&store, &session, &session_id, &prompt);
+                        match session.maybe_compact().await {
+                            Ok(true) => {
+                                session
+                                    .bus()
+                                    .publish(Event::Status("context compacted".to_string()));
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                warn!(error = %err, "context compaction failed");
+                            }
                         }
                     }
                 }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::RunCustom { name, arguments } => {
+                let Some(command) = session.commands().get(&name).cloned() else {
+                    let _ = ui.send(UiMessage::Error(format!("unknown custom command /{name}")));
+                    let _ = ui.send(UiMessage::TurnFinished);
+                    continue;
+                };
+                let cwd = session.context().cwd.clone();
+                let shell = session.context().shell.clone();
+                match session
+                    .commands()
+                    .expand(&command, &arguments, &cwd, &shell)
+                    .await
+                {
+                    Ok(expanded) => {
+                        let tx = ui.clone();
+                        let mut sink = move |event: AgentEvent| {
+                            let _ = tx.send(UiMessage::Agent(event));
+                        };
+                        let options = crate::agent::TurnOptions {
+                            allowed_tools: expanded.allowed_tools,
+                            ..Default::default()
+                        };
+                        if let Err(err) = session
+                            .run_turn_with(&expanded.prompt, options, &mut sink)
+                            .await
+                        {
+                            let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                            let _ = ui.send(UiMessage::TurnFinished);
+                            continue;
+                        }
+                        if let Err(err) = session.maybe_compact().await {
+                            warn!(error = %err, "context compaction failed");
+                        }
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::RunSkill { name, arguments } => {
+                let Some((skill, _)) = session.lookup_skill(&name) else {
+                    let _ = ui.send(UiMessage::Error(format!("unknown skill /{name}")));
+                    let _ = ui.send(UiMessage::TurnFinished);
+                    continue;
+                };
+                let tx = ui.clone();
+                let mut sink = move |event: AgentEvent| {
+                    let _ = tx.send(UiMessage::Agent(event));
+                };
+                if let Err(err) = session.run_skill(skill, &arguments, &mut sink).await {
+                    let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                } else if let Err(err) = session.maybe_compact().await {
+                    warn!(error = %err, "context compaction failed");
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::LocalShell(command) => {
+                let output = crate::tools::shell_state::run_capture(
+                    &session.context().shell,
+                    &command,
+                    &session.context().cwd,
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
+                let message = match output {
+                    Ok((stdout, stderr, code)) => format!(
+                        "! {command}\n{}{}{}",
+                        stdout.trim_end(),
+                        if stderr.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n-- stderr --\n{}", stderr.trim_end())
+                        },
+                        code.map(|code| format!("\n[exit {code}]"))
+                            .unwrap_or_default()
+                    ),
+                    Err(err) => format!("! {command}\nERROR: {err:#}"),
+                };
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(message)));
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::GeneratePlan(task) => {
@@ -310,13 +446,243 @@ async fn run(
                 session.set_approval_mode(mode);
                 let _ = ui.send(UiMessage::ModeChanged(mode));
             }
+            AgentCommand::SetEffort(effort) => {
+                session.set_effort(effort.clone());
+                let _ = ui.send(UiMessage::Status(match effort {
+                    Some(effort) => format!("reasoning effort: {effort}"),
+                    None => "reasoning effort: provider default".to_string(),
+                }));
+            }
             AgentCommand::ClearHistory => {
                 session.reset();
                 let _ = ui.send(UiMessage::Status("history cleared".to_string()));
             }
+            AgentCommand::InitMemory { force } => {
+                let cwd = session.context().cwd.clone();
+                match crate::memory::init_memory(&cwd, force) {
+                    Ok(report) => {
+                        session.reload_memory();
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Wrote {} ({} bytes). Project memory reloaded.",
+                            report.path.display(),
+                            report.bytes
+                        ))));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ShowMemory => {
+                let cwd = session.context().cwd.display().to_string();
+                let mut text = session.memory().summary();
+                if let Some(store) = &store
+                    && let Ok(pending) = store.list_memory_candidates(&cwd, Some("pending"))
+                    && !pending.is_empty()
+                {
+                    text.push_str("\n\nPending memory candidates (/memory merge [id|all]):\n");
+                    for candidate in pending {
+                        text.push_str(&format!(
+                            "  [{}] ({}) {}\n",
+                            candidate.id, candidate.kind, candidate.content
+                        ));
+                    }
+                }
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(text)));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ShowContext => {
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    session.context_report(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ShowHooks => {
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    session.hooks_summary(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ShowCommands => {
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    session.commands_summary(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::RefreshStatusLine => {
+                let line = if let Some(command) = &config.output.status_line_command {
+                    crate::tools::shell_state::run_capture(
+                        &session.context().shell,
+                        command,
+                        &session.context().cwd,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    .ok()
+                    .map(|(stdout, _, _)| stdout.lines().next().unwrap_or("").trim().to_string())
+                    .filter(|line| !line.is_empty())
+                } else {
+                    None
+                };
+                let _ = ui.send(UiMessage::StatusLine(line));
+            }
+            AgentCommand::ShowSkills => {
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    session.skills_summary(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ShowAgents => {
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    session.agents_summary(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ShowProcesses => {
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    session.context().processes.summary(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Reload => {
+                session.reload_memory();
+                session.reload_commands();
+                session.reload_hooks();
+                session.reload_skills();
+                session.reload_agents();
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    "Reloaded memory, hooks, commands, skills, and agents.".to_string(),
+                )));
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Compact(instructions) => {
+                match session.force_compact(instructions.as_deref()).await {
+                    Ok(true) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                            "Context compacted.".to_string(),
+                        )));
+                    }
+                    Ok(false) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                            "Nothing to compact yet.".to_string(),
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("compaction failed: {err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::AddNote(note) => {
+                let cwd = session.context().cwd.clone();
+                let project = cwd.display().to_string();
+                let session_key = session_id.lock().map(|id| id.clone()).unwrap_or_default();
+                if let Some(store) = &store {
+                    match store.add_memory_candidate(&project, "note", &note, Some(&session_key)) {
+                        Ok(true) => {
+                            let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                                "Note queued for review: /memory merge all".to_string(),
+                            )));
+                        }
+                        Ok(false) => {
+                            let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                                "That note is already captured.".to_string(),
+                            )));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                        }
+                    }
+                } else {
+                    match crate::memory::append_note(&cwd, &note) {
+                        Ok(path) => {
+                            session.reload_memory();
+                            let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                                "Note saved to {}.",
+                                path.display()
+                            ))));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                        }
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Rewind => {
+                match session.rewind_files() {
+                    Ok(Some(summary)) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Rewound file changes from the last turn: {summary}"
+                        ))));
+                    }
+                    Ok(None) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                            "Nothing to rewind: no file history from recent turns".to_string(),
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Undo(count) => {
+                match session.undo_files(count) {
+                    Ok(Some(summary)) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Undid {count} turn(s): {summary}"
+                        ))));
+                    }
+                    Ok(None) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                            "Nothing to undo".to_string(),
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Redo => {
+                match session.redo_files() {
+                    Ok(Some(summary)) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Redid file changes: {summary}"
+                        ))));
+                    }
+                    Ok(None) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                            "Nothing to redo".to_string(),
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Trust => {
+                let cwd = session.context().cwd.clone();
+                match crate::trust::trust(&cwd) {
+                    Ok(path) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Workspace trusted (record: {}). Restart to load project config/rules.",
+                            path.display()
+                        ))));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
             AgentCommand::NewSession(id) => {
                 sessions.insert(current_session.clone(), session.export_messages());
                 set_session_id(&session_id, &id);
+                session.set_session_id(&id);
                 current_session = id;
                 session.reset();
                 let _ = ui.send(UiMessage::TurnFinished);
@@ -332,6 +698,7 @@ async fn run(
                             .filter(|messages| !messages.is_empty()),
                     };
                     set_session_id(&session_id, &id);
+                    session.set_session_id(&id);
                     current_session = id;
                     match messages {
                         Some(messages) => session.import_messages(messages),
@@ -350,9 +717,11 @@ async fn run(
                     }
                 }
             }
+            AgentCommand::Shutdown => break,
         }
     }
 
+    session.finish().await;
     bus_task.abort();
 }
 
@@ -360,13 +729,31 @@ async fn run_turn(
     session: &mut AgentSession,
     prompt: &str,
     ui: &mpsc::UnboundedSender<UiMessage>,
-) -> Result<()> {
+) -> Result<crate::agent::TurnResult> {
     let tx = ui.clone();
     let mut sink = move |event: AgentEvent| {
         let _ = tx.send(UiMessage::Agent(event));
     };
-    session.run_turn(prompt, &mut sink).await?;
-    Ok(())
+    session.run_turn(prompt, &mut sink).await
+}
+
+fn capture_turn_memory(
+    store: &Option<StateStore>,
+    session: &AgentSession,
+    session_id: &Arc<Mutex<String>>,
+    prompt: &str,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let project = session.context().cwd.display().to_string();
+    let session_id = session_id
+        .lock()
+        .map(|id| id.clone())
+        .unwrap_or_else(|_| "default".to_string());
+    for fact in crate::autolearn::extract_facts(prompt) {
+        let _ = store.add_memory_candidate(&project, fact.kind, &fact.content, Some(&session_id));
+    }
 }
 
 #[cfg(test)]

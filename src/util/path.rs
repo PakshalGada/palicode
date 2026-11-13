@@ -47,7 +47,7 @@ pub fn resolve_path(cwd: &Path, sandbox_root: Option<&Path>, raw: &str) -> Resul
 }
 
 fn expand_home(raw: &str) -> Result<PathBuf> {
-    if raw == "~" || raw.starts_with("~/") {
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
         let home = dirs::home_dir().context("cannot determine home directory")?;
         if raw == "~" {
             return Ok(home);
@@ -136,6 +136,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn relative_path_is_joined_to_cwd() {
         let p = resolve_path(Path::new("/tmp/work"), None, "src/main.rs").unwrap();
@@ -156,5 +157,19 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let p = resolve_path(&root, Some(&root), "new/dir/file.txt").unwrap();
         assert_eq!(p, root.join("new/dir/file.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_drive_relative_paths_and_home() {
+        assert_eq!(
+            normalize_lexical(Path::new(r"C:\repo\src\..\lib\main.rs")),
+            PathBuf::from(r"C:\repo\lib\main.rs")
+        );
+        let home = resolve_path(Path::new(r"C:\work"), None, r"~\notes.txt").unwrap();
+        assert!(home.ends_with("notes.txt"));
+        assert!(home.is_absolute());
+        let drive = resolve_path(Path::new(r"C:\work"), None, r"D:\data\a.txt").unwrap();
+        assert_eq!(drive, PathBuf::from(r"D:\data\a.txt"));
     }
 }

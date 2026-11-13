@@ -2,12 +2,15 @@
 # Location: ~/.config/palicode/config.toml (override with $PALICODE_CONFIG)
 
 [general]
-theme = "mono-dark"
-approval_mode = "suggest" # suggest | auto-edit | full-auto
+theme = "mono-dark" # mono-dark | mono-light | tokyo-night | catppuccin | gruvbox | dracula | solarized-dark | solarized-light | high-contrast | auto
+# suggest | auto-edit | full-auto | plan | dont-ask | bypass-permissions
+approval_mode = "suggest"
 log_level = "warn"        # error | warn | info | debug | trace
 # default_provider = "ollama"
 # default_model = "qwen3.5:9b"
 max_steps = 32
+# Force a context window instead of the model catalog (0 = catalog).
+context_window = 0
 # Compact older context once the transcript grows beyond this many characters.
 compact_after_chars = 120000
 compact_keep_messages = 12
@@ -16,9 +19,23 @@ compact_keep_messages = 12
 # verify_command = "cargo test"
 verify_retries = 1
 handoff_on_exit = true
+# Optional cost override (USD per million tokens); 0 uses the model catalog in
+# assets/models.json and hides the dollar value only when pricing is unknown.
+input_cost_per_mtok = 0.0
+output_cost_per_mtok = 0.0
+# Provider reasoning effort: low | medium | high | xhigh | max.
+# Sent to providers that support it; `--effort` overrides this.
+# reasoning_effort = "medium"
+# Add Anthropic prompt-cache breakpoints for system/tools/recent messages.
+prompt_cache = true
 # system_prompt = "You are palicode, a concise coding agent."
 
 [providers]
+# Built-in presets can be selected with `--provider <name>` without a block
+# here: anthropic, openai, xai, google, openrouter, groq, mistral, deepseek,
+# lmstudio, vllm. Store a key with `palicode auth set <name>` or set the
+# provider's environment variable, then run `palicode models` to confirm.
+#
 # OpenCode Console (pay-as-you-go gateway).
 # Set OPENCODE_API_KEY, or press F2 in the TUI and paste a key. Stored keys live
 # in ~/.config/palicode/credentials.toml with mode 0600 and are never written to
@@ -39,6 +56,15 @@ type = "openai_compatible"
 base_url = "http://localhost:11434/v1"
 default_model = "qwen3.5:9b"
 
+# Anthropic (native Messages API: streaming, tools, images, thinking).
+# Set ANTHROPIC_API_KEY or run `palicode auth set anthropic`.
+# [[providers.list]]
+# name = "anthropic"
+# type = "anthropic"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# default_model = "claude-sonnet-4-5"
+
 [tools]
 shell = "/bin/sh"
 shell_timeout_secs = 120
@@ -46,19 +72,177 @@ max_output_bytes = 60000
 max_read_lines = 2000
 path_sandbox = true
 # sandbox_root = "/home/you/projects" # defaults to the working directory
+# Source aliases/functions/PATH once per session and preserve `cd` between calls.
+shell_snapshot = true
+persistent_cwd = true
+# spill_dir = "/home/you/.local/share/palicode/tool-results"
+
+# Per-tool overrides: disable a tool, cap its output, or bound its runtime.
+# [tools.overrides.grep]
+# enabled = false
+# [tools.overrides.run_shell]
+# timeout_secs = 30
+# [tools.overrides.glob]
+# output_cap_bytes = 20000
+
+# Optional formatting after edit_file/write_file/multi_edit/apply_patch.
+# {file} is replaced with the shell-quoted absolute path.
+# [tools.formatters]
+# enabled = true
+# timeout_secs = 30
+# [[tools.formatters.rules]]
+# extensions = ["rs"]
+# command = "rustfmt --edition 2024 {file}"
+# [[tools.formatters.rules]]
+# extensions = ["js", "ts", "tsx", "json", "md"]
+# command = "prettier --write {file}"
+
+[memory]
+# Project memory is loaded from PALICODE.md > AGENTS.md > CLAUDE.md, plus
+# *.local.md, from the workspace root down to the current directory.
+enabled = true
+max_import_depth = 4
+exclude = [".git/**", "node_modules/**", "target/**", "*.lock"]
 
 [permissions]
-# Rules use globs for the tool name and an optional subject (command/path/prompt).
-# Built-in safety denies always apply. A matching deny wins; otherwise the first
-# matching allow/ask rule applies.
+# Rules use `Tool(specifier)` or legacy `tool` + `pattern` fields.
+# Precedence is deny -> ask -> allow, regardless of file order. Built-in safety
+# denies and protected paths (.git, .palicode) cannot be overridden.
 # [[permissions.rules]]
-# tool = "run_shell"
-# pattern = "git push*"
+# tool = "Bash(git push:*)"
 # action = "ask"        # allow | ask | deny
 # [[permissions.rules]]
-# tool = "write_file"
-# pattern = "**/.env*"
+# tool = "Bash(npm test *)"
+# action = "allow"
+# [[permissions.rules]]
+# tool = "Write(./.env*)"
 # action = "deny"
+#
+# Claude-style shorthand lists are also accepted:
+# allow = ["Bash(git status)", "Read(./src/**)"]
+# ask = ["Bash(git commit:*)"]
+# deny = ["Bash(rm -rf /*)"]
+
+[web]
+enabled = true
+# Empty allowed_domains means every domain not denied is allowed.
+allowed_domains = []
+denied_domains = []
+cache_ttl_secs = 900
+max_bytes = 2097152
+user_agent = "palicode"
+
+[web.search]
+# Web search is off by default. Providers: duckduckgo, searxng, tavily,
+# brave, exa, custom. DuckDuckGo and SearXNG need no API key.
+enabled = false
+provider = "duckduckgo"
+# endpoint = "https://searx.example/search"
+# API keys come from api_key_env (falling back to TAVILY_API_KEY,
+# BRAVE_API_KEY, or EXA_API_KEY for those providers).
+# api_key_env = "SEARCH_API_KEY"
+max_results = 8
+
+[mcp]
+# MCP servers over stdio or streamable HTTP. Resource/tool/prompt tools appear
+# automatically when at least one server is configured.
+# [mcp.servers.files]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/you/notes"]
+# timeout_secs = 30
+# env = { SOME_FLAG = "1" }
+#
+# HTTP transport (JSON or SSE responses). Set oauth=true and store a token with
+# `palicode auth mcp-set <server>`, or point token_env at an env var.
+# [mcp.servers.remote]
+# url = "https://mcp.example.com/mcp"
+# transport = "http"            # http | http_sse | streamable_http | sse (legacy GET endpoint)
+# oauth = true
+# oauth_token_url = "https://auth.example.com/oauth/token"
+# oauth_client_id = "palicode"
+# oauth_client_secret_env = "MCP_CLIENT_SECRET"
+# oauth_scope = "mcp.read mcp.write"
+# token_env = "MCP_REMOTE_TOKEN"
+# headers = { "X-Client" = "palicode" }
+# timeout_secs = 30
+
+[lsp]
+# LSP tools are enabled when [lsp] has a command or any [lsp.servers.*] entry.
+# Tools: lsp_diagnostics, lsp_definition, lsp_references,
+# lsp_document_symbols, lsp_workspace_symbols, lsp_rename.
+enabled = false
+# Legacy single-server form; prefer [lsp.servers.<name>] below.
+# command = "rust-analyzer"
+# args = []
+language_id = "rust"
+timeout_secs = 15
+#
+# [lsp.servers.rust]
+# command = "rust-analyzer"
+# extensions = ["rs"]
+# language_id = "rust"
+# root_markers = ["Cargo.toml"]
+# timeout_secs = 15
+#
+# [lsp.servers.python]
+# command = "pyright-langserver"
+# args = ["--stdio"]
+# extensions = ["py", "pyi"]
+# language_id = "python"
+# root_markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+#
+# [lsp.servers.typescript]
+# command = "typescript-language-server"
+# args = ["--stdio"]
+# extensions = ["ts", "tsx", "js", "jsx"]
+# language_id = "typescript"
+# root_markers = ["package.json", "tsconfig.json"]
+
+[output]
+# default | concise | verbose
+style = "default"
+# status_line_command = "git branch --show-current"
+
+[hooks]
+enabled = true
+# [[hooks.rules]]
+# event = "PreToolUse"       # SessionStart, SessionEnd, UserPromptSubmit, PreToolUse,
+#                            # PostToolUse, PreCompact, Stop, SubagentStart/Stop, Notification
+# matcher = "edit_file|write_file"
+# command = "path=$(jq -r '.tool_input.path // empty'); case \"$path\" in .env*) echo 'no .env edits'; exit 2;; esac"
+# timeout_secs = 10
+
+# Skills and custom agents are file-based:
+#   .palicode/skills/<name>/SKILL.md
+#   .palicode/agents/<name>.md
+#   ~/.config/palicode/skills/...
+#   ~/.config/palicode/agents/...
+# Custom commands: .palicode/commands/*.md or ~/.config/palicode/commands/*.md
+
+[sandbox]
+# Wrap shell commands with bubblewrap (Linux), sandbox-exec (macOS), or Windows
+# Job Object containment (process-tree kill). Windows file/network isolation is
+# intentionally out of scope; use WSL if you need bubblewrap semantics.
+enabled = false
+backend = "auto" # auto | bwrap | sandbox-exec | windows-job | none
+allow_network = true
+# Advisory; use allow_network=false to deny network entirely.
+network_allowlist = []
+
+[retention]
+days = 30
+# log_file = "/home/you/.local/share/palicode/debug.log"
+
+[keybindings]
+# Single characters or ctrl+<char>. Defaults shown.
+quit = "q"
+help = "?"
+new_session = "n"
+toggle_diff = "d"
+focus_chat = "c"
+focus_sessions = "s"
+focus_plan = "p"
+focus_agents = "a"
 
 [tui]
 mouse = true

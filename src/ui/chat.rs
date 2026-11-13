@@ -46,6 +46,14 @@ struct MarkdownCache {
     lines: Vec<Line<'static>>,
 }
 
+#[derive(Debug)]
+struct TranscriptCache {
+    width: u16,
+    mode: ThemeMode,
+    items: usize,
+    lines: Vec<Line<'static>>,
+}
+
 #[derive(Debug, Default)]
 pub struct ChatState {
     pub items: Vec<ChatItem>,
@@ -54,8 +62,11 @@ pub struct ChatState {
     pub auto_scroll: bool,
     pub line_count: usize,
     pub viewport_height: u16,
+    pub thinking_expanded: bool,
     assistant_stats: HashMap<usize, ReplyStats>,
+    reasoning: HashMap<usize, String>,
     markdown_cache: HashMap<usize, MarkdownCache>,
+    transcript_cache: Option<TranscriptCache>,
 }
 
 impl ChatState {
@@ -73,10 +84,36 @@ impl ChatState {
         self.auto_scroll = true;
         self.line_count = 0;
         self.assistant_stats.clear();
+        self.reasoning.clear();
+        self.thinking_expanded = false;
         self.markdown_cache.clear();
+        self.transcript_cache = None;
+    }
+
+    pub fn append_reasoning(&mut self, delta: &str) {
+        self.transcript_cache = None;
+        let index = self.ensure_streaming();
+        self.reasoning.entry(index).or_default().push_str(delta);
+    }
+
+    pub fn reasoning_for(&self, index: usize) -> Option<&str> {
+        self.reasoning
+            .get(&index)
+            .map(String::as_str)
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    pub fn toggle_thinking(&mut self) {
+        self.thinking_expanded = !self.thinking_expanded;
+        self.transcript_cache = None;
+    }
+
+    pub fn invalidate_transcript(&mut self) {
+        self.transcript_cache = None;
     }
 
     pub fn set_assistant_stats(&mut self, index: usize, stats: ReplyStats) {
+        self.transcript_cache = None;
         self.assistant_stats.insert(index, stats);
     }
 
@@ -95,12 +132,55 @@ impl ChatState {
         })
     }
 
+    pub fn transcript_text(&self, tools: &[ToolLogEntry]) -> String {
+        let mut output = String::new();
+        for item in &self.items {
+            match item {
+                ChatItem::User(text) => output.push_str(&format!("> {text}\n\n")),
+                ChatItem::Assistant(text) => output.push_str(&format!("{text}\n\n")),
+                ChatItem::Info(text) => output.push_str(&format!("· {text}\n")),
+                ChatItem::Error(text) => output.push_str(&format!("! {text}\n")),
+                ChatItem::Tool(index) => {
+                    if let Some(tool) = tools.get(*index) {
+                        output.push_str(&format!(
+                            "[tool {}] {}\n{}\n\n",
+                            tool.name, tool.arguments, tool.output
+                        ));
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    pub fn search(&self, query: &str) -> Vec<String> {
+        let needle = query.to_ascii_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let (label, text) = match item {
+                    ChatItem::User(text) => ("user", text),
+                    ChatItem::Assistant(text) => ("assistant", text),
+                    ChatItem::Info(text) => ("info", text),
+                    ChatItem::Error(text) => ("error", text),
+                    ChatItem::Tool(_) => return None,
+                };
+                text.to_ascii_lowercase()
+                    .contains(&needle)
+                    .then(|| format!("[{index}] {label}: {}", one_line(text, 160)))
+            })
+            .collect()
+    }
+
     pub fn push_user(&mut self, text: impl Into<String>) {
+        self.transcript_cache = None;
         self.items.push(ChatItem::User(text.into()));
         self.auto_scroll = true;
     }
 
     pub fn push_info(&mut self, text: impl Into<String>) {
+        self.transcript_cache = None;
         self.items.push(ChatItem::Info(text.into()));
     }
 
@@ -116,13 +196,16 @@ impl ChatState {
             return;
         }
         self.items.push(ChatItem::Error(text));
+        self.transcript_cache = None;
     }
 
     pub fn push_tool(&mut self, index: usize) {
+        self.transcript_cache = None;
         self.items.push(ChatItem::Tool(index));
     }
 
     pub fn ensure_streaming(&mut self) -> usize {
+        self.transcript_cache = None;
         if let Some(index) = self.streaming {
             return index;
         }
@@ -133,6 +216,7 @@ impl ChatState {
     }
 
     pub fn append_delta(&mut self, delta: &str) {
+        self.transcript_cache = None;
         let index = self.ensure_streaming();
         if let Some(ChatItem::Assistant(text)) = self.items.get_mut(index) {
             text.push_str(delta);
@@ -141,6 +225,7 @@ impl ChatState {
 
     pub fn end_streaming(&mut self) {
         self.streaming = None;
+        self.transcript_cache = None;
     }
 
     /// Rebuild a transcript and tool log from persisted provider messages.
@@ -252,6 +337,16 @@ impl ChatState {
         syntax: &SyntaxEngine,
     ) -> Vec<Line<'static>> {
         let palette = theme.palette;
+        if self.streaming.is_none()
+            && let Some(cache) = &self.transcript_cache
+            && cache.width == width
+            && cache.mode == theme.mode
+            && cache.items == self.items.len()
+        {
+            let lines = cache.lines.clone();
+            self.apply_scroll(lines.len());
+            return lines;
+        }
         let mut lines: Vec<Line<'static>> = Vec::new();
 
         for (index, item) in self.items.iter().enumerate() {
@@ -267,11 +362,83 @@ impl ChatState {
                     lines.extend(wrapped(text, width, "❯ ", "  ", style));
                 }
                 ChatItem::Assistant(text) => {
-                    let cached = self.markdown_cache.get(&index).filter(|cached| {
-                        cached.text == *text && cached.width == width && cached.mode == theme.mode
-                    });
+                    let reasoning = self.reasoning_for(index).map(str::to_string);
+                    let thinking_expanded = self.thinking_expanded;
+                    if let Some(reasoning) = reasoning {
+                        let label = if thinking_expanded {
+                            "▾ Thinking"
+                        } else {
+                            "▸ Thinking (z to expand)"
+                        };
+                        lines.push(Line::from(Span::styled(
+                            label,
+                            theme.dim().add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                        )));
+                        let source: Vec<&str> = reasoning.lines().collect();
+                        let limit = if thinking_expanded {
+                            source.len()
+                        } else {
+                            source.len().min(3)
+                        };
+                        for line in source.iter().take(limit) {
+                            lines.extend(wrapped(
+                                line,
+                                width,
+                                "  ",
+                                "  ",
+                                theme.dim().add_modifier(Modifier::ITALIC),
+                            ));
+                        }
+                        if !thinking_expanded && source.len() > limit {
+                            lines.extend(wrapped(
+                                &format!("… {} more lines", source.len() - limit),
+                                width,
+                                "  ",
+                                "  ",
+                                theme.dim(),
+                            ));
+                        }
+                        lines.push(Line::from(""));
+                    }
+                    let cached = self
+                        .markdown_cache
+                        .get(&index)
+                        .filter(|cached| cached.width == width && cached.mode == theme.mode)
+                        .cloned();
                     let mut item_lines = if let Some(cached) = cached {
-                        cached.lines.clone()
+                        if cached.text == *text {
+                            cached.lines
+                        } else if text.starts_with(&cached.text)
+                            && cached.text.ends_with('\n')
+                            && !text[cached.text.len()..].contains("```")
+                        {
+                            // Append-only streaming: render only the new block.
+                            let suffix = &text[cached.text.len()..];
+                            let mut lines = cached.lines;
+                            lines.extend(render_markdown(suffix, width, theme, syntax));
+                            self.markdown_cache.insert(
+                                index,
+                                MarkdownCache {
+                                    text: text.clone(),
+                                    width,
+                                    mode: theme.mode,
+                                    lines: lines.clone(),
+                                },
+                            );
+                            lines
+                        } else {
+                            let lines = render_markdown(text, width, theme, syntax);
+                            self.markdown_cache.insert(
+                                index,
+                                MarkdownCache {
+                                    text: text.clone(),
+                                    width,
+                                    mode: theme.mode,
+                                    lines: lines.clone(),
+                                },
+                            );
+                            lines
+                        }
                     } else {
                         let lines = render_markdown(text, width, theme, syntax);
                         self.markdown_cache.insert(
@@ -374,26 +541,84 @@ impl ChatState {
             }
         }
 
-        self.line_count = lines.len();
+        self.apply_scroll(lines.len());
+        if self.streaming.is_none() {
+            self.transcript_cache = Some(TranscriptCache {
+                width,
+                mode: theme.mode,
+                items: self.items.len(),
+                lines: lines.clone(),
+            });
+        }
+        lines
+    }
+
+    fn apply_scroll(&mut self, len: usize) {
+        self.line_count = len;
         if self.auto_scroll {
-            self.scroll = lines
-                .len()
+            self.scroll = len
                 .saturating_sub(self.viewport_height as usize)
                 .min(u16::MAX as usize) as u16;
         } else {
-            let max = lines
-                .len()
+            let max = len
                 .saturating_sub(self.viewport_height as usize)
                 .min(u16::MAX as usize) as u16;
             self.scroll = self.scroll.min(max);
         }
-        lines
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rendered_text(lines: &[Line<'_>]) -> String {
+        lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    fn reasoning_is_captured_and_rendered() {
+        let theme = Theme::from_name("mono-dark");
+        let syntax = SyntaxEngine::new();
+        let mut chat = ChatState::new();
+        chat.append_reasoning("first thought\nsecond thought\nthird thought\nfourth thought");
+        chat.append_delta("final answer");
+
+        let lines = chat.build_lines(80, &[], &theme, &syntax);
+        let text = rendered_text(&lines);
+        assert!(text.contains("Thinking"));
+        assert!(text.contains("first thought"));
+        assert!(text.contains("more lines"));
+        assert!(text.contains("final answer"));
+
+        chat.toggle_thinking();
+        let expanded = rendered_text(&chat.build_lines(80, &[], &theme, &syntax));
+        assert!(expanded.contains("fourth thought"));
+        assert!(!expanded.contains("more lines"));
+    }
+
+    #[test]
+    fn large_transcripts_reuse_the_completed_cache() {
+        let theme = Theme::from_name("mono-dark");
+        let syntax = SyntaxEngine::new();
+        let mut chat = ChatState::new();
+        for index in 0..10_000 {
+            chat.push_info(format!("line {index}"));
+        }
+        let first = chat.build_lines(80, &[], &theme, &syntax);
+        assert_eq!(first.len(), chat.line_count);
+        let cached = chat.build_lines(80, &[], &theme, &syntax);
+        assert_eq!(first.len(), cached.len());
+        assert!(chat.transcript_cache.is_some());
+        let resized = chat.build_lines(40, &[], &theme, &syntax);
+        assert_eq!(resized.len(), first.len());
+        assert_eq!(chat.transcript_cache.as_ref().unwrap().width, 40);
+    }
 
     #[test]
     fn dedups_consecutive_errors() {

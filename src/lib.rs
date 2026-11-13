@@ -1,0 +1,35 @@
+//! palicode library surface for embedding and tests.
+
+pub mod acp;
+pub mod agent;
+pub mod agents;
+pub mod approval;
+pub mod autolearn;
+pub mod background;
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod credentials;
+pub mod dashboard;
+pub mod event;
+pub mod hooks;
+pub mod import;
+pub mod memory;
+pub mod model_catalog;
+pub mod oauth;
+pub mod plugins;
+pub mod provider;
+pub mod redact;
+pub mod remote;
+pub mod sdk;
+pub mod server;
+pub mod share;
+pub mod skills;
+pub mod state;
+pub mod token;
+pub mod tools;
+pub mod trust;
+pub mod ui;
+pub mod update;
+pub mod util;
+pub mod workflows;

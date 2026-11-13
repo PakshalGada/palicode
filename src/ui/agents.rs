@@ -13,6 +13,9 @@ pub struct SubagentEntry {
     pub state: SubagentState,
     pub message: Option<String>,
     pub started: Instant,
+    pub transcript: Vec<String>,
+    pub transcript_path: Option<String>,
+    pub expanded: bool,
 }
 
 #[derive(Debug, Default)]
@@ -45,8 +48,44 @@ impl AgentPane {
                 state,
                 message,
                 started: Instant::now(),
+                transcript: Vec::new(),
+                transcript_path: None,
+                expanded: false,
             });
             self.cursor = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    pub fn set_transcript(
+        &mut self,
+        description: String,
+        lines: Vec<String>,
+        path: Option<String>,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.description == description)
+        {
+            entry.transcript = lines;
+            entry.transcript_path = path;
+        } else {
+            self.entries.push(SubagentEntry {
+                description,
+                state: SubagentState::Finished,
+                message: None,
+                started: Instant::now(),
+                transcript: lines,
+                transcript_path: path,
+                expanded: false,
+            });
+            self.cursor = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    pub fn toggle_expanded(&mut self) {
+        if let Some(entry) = self.entries.get_mut(self.cursor) {
+            entry.expanded = !entry.expanded;
         }
     }
 
@@ -108,6 +147,26 @@ impl AgentPane {
                     Style::default().fg(palette.dim),
                 )));
             }
+            if entry.expanded {
+                if let Some(path) = &entry.transcript_path {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  transcript: {}",
+                            truncate_chars(path, width.saturating_sub(14) as usize)
+                        ),
+                        Style::default().fg(palette.dim),
+                    )));
+                }
+                for line in entry.transcript.iter().take(120) {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {}",
+                            truncate_chars(line, width.saturating_sub(2) as usize)
+                        ),
+                        Style::default().fg(palette.fg),
+                    )));
+                }
+            }
         }
         lines
     }
@@ -138,9 +197,12 @@ impl AgentPane {
             .filter(|entry| entry.state == SubagentState::Started)
             .count();
         let text = if running > 0 {
-            format!("{running} running · j/k select")
+            format!("{running} running · j/k select · Enter transcript")
         } else {
-            format!("{} total · j/k select", self.entries.len())
+            format!(
+                "{} total · j/k select · Enter transcript",
+                self.entries.len()
+            )
         };
         Line::from(Span::styled(
             truncate_chars(&text, 60),
@@ -154,6 +216,34 @@ impl AgentPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_transcripts_for_the_selected_agent() {
+        let mut pane = AgentPane::new();
+        pane.update(
+            "reviewer".to_string(),
+            SubagentState::Finished,
+            Some("done".to_string()),
+        );
+        pane.set_transcript(
+            "reviewer".to_string(),
+            vec![
+                "user: check auth".to_string(),
+                "assistant: looks good".to_string(),
+            ],
+            Some("/tmp/reviewer.json".to_string()),
+        );
+        pane.toggle_expanded();
+        assert!(pane.entries[0].expanded);
+        let theme = Theme::from_name("mono-dark");
+        let lines = pane.build_lines(80, &theme);
+        let text = lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("looks good"));
+    }
 
     #[test]
     fn updates_existing_subagents_by_description() {

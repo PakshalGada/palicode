@@ -17,11 +17,60 @@ pub const OPENCODE_PROVIDER: &str = "opencode";
 pub struct Credentials {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderCredential>,
+    /// OAuth/access tokens keyed by MCP server name.
+    #[serde(default)]
+    pub mcp: BTreeMap<String, McpCredential>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpCredential {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Unix timestamp when the access token expires, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderCredential {
+    #[serde(default)]
     pub api_key: String,
+    /// OAuth access/refresh token pair, when the provider was connected with
+    /// `palicode auth login` instead of a pasted API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthCredential>,
+}
+
+impl ProviderCredential {
+    /// The usable bearer credential: an explicit API key wins, otherwise the
+    /// OAuth access token.
+    pub fn token(&self) -> Option<&str> {
+        let key = self.api_key.trim();
+        if !key.is_empty() {
+            return Some(key);
+        }
+        self.oauth
+            .as_ref()
+            .map(|oauth| oauth.access_token.trim())
+            .filter(|token| !token.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthCredential {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Unix timestamp when the access token expires, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    pub token_url: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 pub fn path() -> Result<PathBuf> {
@@ -54,13 +103,43 @@ pub fn key_for(provider: &str) -> Option<String> {
         Ok(credentials) => credentials
             .providers
             .get(provider)
-            .map(|entry| entry.api_key.trim().to_string())
-            .filter(|key| !key.is_empty()),
+            .and_then(ProviderCredential::token)
+            .map(str::to_string),
         Err(err) => {
             warn!(error = %err, "cannot read stored credentials");
             None
         }
     }
+}
+
+pub fn oauth_for(provider: &str) -> Option<OAuthCredential> {
+    match load() {
+        Ok(credentials) => credentials
+            .providers
+            .get(provider)
+            .and_then(|entry| entry.oauth.clone()),
+        Err(err) => {
+            warn!(error = %err, "cannot read stored OAuth credentials");
+            None
+        }
+    }
+}
+
+pub fn set_oauth(provider: &str, oauth: OAuthCredential) -> Result<PathBuf> {
+    if oauth.access_token.trim().is_empty() {
+        anyhow::bail!("OAuth access token must not be empty");
+    }
+    let path = path()?;
+    let mut credentials = load_from(&path)?;
+    credentials.providers.insert(
+        provider.to_string(),
+        ProviderCredential {
+            api_key: String::new(),
+            oauth: Some(oauth),
+        },
+    );
+    save_to(&path, &credentials)?;
+    Ok(path)
 }
 
 pub fn set_key(provider: &str, api_key: &str) -> Result<PathBuf> {
@@ -74,6 +153,7 @@ pub fn set_key(provider: &str, api_key: &str) -> Result<PathBuf> {
         provider.to_string(),
         ProviderCredential {
             api_key: api_key.to_string(),
+            oauth: None,
         },
     );
     save_to(&path, &credentials)?;
@@ -84,7 +164,103 @@ pub fn remove_key(provider: &str) -> Result<PathBuf> {
     let path = path()?;
     let mut credentials = load_from(&path)?;
     credentials.providers.remove(provider);
-    if credentials.providers.is_empty() {
+    if credentials.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("cannot remove {}", path.display()))?;
+        }
+    } else {
+        save_to(&path, &credentials)?;
+    }
+    Ok(path)
+}
+
+impl Credentials {
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty() && self.mcp.is_empty()
+    }
+}
+
+pub fn mcp_token_for(server: &str) -> Option<String> {
+    mcp_credential_for(server).map(|credential| credential.access_token)
+}
+
+pub fn mcp_credential_for(server: &str) -> Option<McpCredential> {
+    match load() {
+        Ok(credentials) => credentials.mcp.get(server).cloned(),
+        Err(err) => {
+            warn!(error = %err, "cannot read stored MCP credentials");
+            None
+        }
+    }
+}
+
+/// Replace an access token after a refresh, preserving the old refresh token
+/// when the authorization server does not rotate it.
+pub fn update_mcp_access_token(
+    server: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<PathBuf> {
+    let access_token = access_token.trim();
+    if access_token.is_empty() {
+        anyhow::bail!("MCP access token must not be empty");
+    }
+    let path = path()?;
+    let mut credentials = load_from(&path)?;
+    let existing_refresh = credentials
+        .mcp
+        .get(server)
+        .and_then(|credential| credential.refresh_token.clone());
+    credentials.mcp.insert(
+        server.to_string(),
+        McpCredential {
+            access_token: access_token.to_string(),
+            refresh_token: refresh_token
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+                .or(existing_refresh),
+            expires_at,
+        },
+    );
+    save_to(&path, &credentials)?;
+    Ok(path)
+}
+
+pub fn set_mcp_token(
+    server: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<PathBuf> {
+    let access_token = access_token.trim();
+    if access_token.is_empty() {
+        anyhow::bail!("MCP access token must not be empty");
+    }
+    let path = path()?;
+    let mut credentials = load_from(&path)?;
+    credentials.mcp.insert(
+        server.to_string(),
+        McpCredential {
+            access_token: access_token.to_string(),
+            refresh_token: refresh_token
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string),
+            expires_at,
+        },
+    );
+    save_to(&path, &credentials)?;
+    Ok(path)
+}
+
+pub fn remove_mcp_token(server: &str) -> Result<PathBuf> {
+    let path = path()?;
+    let mut credentials = load_from(&path)?;
+    credentials.mcp.remove(server);
+    if credentials.is_empty() {
         if path.exists() {
             std::fs::remove_file(&path)
                 .with_context(|| format!("cannot remove {}", path.display()))?;
@@ -184,6 +360,7 @@ mod tests {
             OPENCODE_PROVIDER.to_string(),
             ProviderCredential {
                 api_key: "sk-test-123".to_string(),
+                oauth: None,
             },
         );
         save_to(&path, &credentials).unwrap();
@@ -203,6 +380,66 @@ mod tests {
                 & 0o777;
             assert_eq!(parent_mode, 0o700);
         }
+    }
+
+    #[test]
+    fn stores_mcp_oauth_tokens_with_optional_refresh() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let mut credentials = Credentials::default();
+        credentials.mcp.insert(
+            "linear".to_string(),
+            McpCredential {
+                access_token: "mcp-access".to_string(),
+                refresh_token: Some("mcp-refresh".to_string()),
+                expires_at: Some(1_800_000_000),
+            },
+        );
+        save_to(&path, &credentials).unwrap();
+        let loaded = load_from(&path).unwrap();
+        let token = loaded.mcp.get("linear").unwrap();
+        assert_eq!(token.access_token, "mcp-access");
+        assert_eq!(token.refresh_token.as_deref(), Some("mcp-refresh"));
+        assert_eq!(token.expires_at, Some(1_800_000_000));
+        assert!(!loaded.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn oauth_access_token_takes_precedence_over_empty_api_key() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let mut credentials = Credentials::default();
+        credentials.providers.insert(
+            "xai".to_string(),
+            ProviderCredential {
+                api_key: String::new(),
+                oauth: Some(OAuthCredential {
+                    access_token: "oauth-access".to_string(),
+                    refresh_token: Some("oauth-refresh".to_string()),
+                    expires_at: Some(1_800_000_000),
+                    token_url: "https://auth.x.ai/oauth2/token".to_string(),
+                    client_id: "client".to_string(),
+                    client_secret: None,
+                    scope: Some("openid".to_string()),
+                }),
+            },
+        );
+        save_to(&path, &credentials).unwrap();
+
+        let loaded = load_from(&path).unwrap();
+        let entry = loaded.providers.get("xai").unwrap();
+        assert_eq!(entry.api_key, "");
+        assert_eq!(entry.oauth.as_ref().unwrap().access_token, "oauth-access");
+        assert!(!loaded.is_empty());
+
+        assert_eq!(entry.token(), Some("oauth-access"));
     }
 
     #[test]

@@ -1,0 +1,38 @@
+name: vscode-extension
+
+on:
+  push:
+    tags: ["vscode-v*"]
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        run: |
+          npm run check
+          npm test
+      - name: Package VSIX
+        run: npx --yes @vscode/vsce package --out palicode-vscode.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: palicode-vscode-vsix
+          path: editors/vscode/palicode-vscode.vsix
+      - name: Publish to VS Code Marketplace
+        if: env.VSCE_PAT != ''
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx --yes @vscode/vsce publish --packagePath palicode-vscode.vsix -p "$VSCE_PAT"
+      - name: Publish to Open VSX
+        if: env.OVSX_TOKEN != ''
+        env:
+          OVSX_TOKEN: ${{ secrets.OVSX_TOKEN }}
+        run: npx --yes ovsx publish palicode-vscode.vsix -p "$OVSX_TOKEN"

@@ -13,7 +13,19 @@ pub struct FilePatch {
     pub old_path: Option<String>,
     /// `None` means the file is being deleted.
     pub new_path: Option<String>,
+    /// `old mode` / `new file mode` lines, parsed from octal (e.g. 0o100644).
+    pub old_mode: Option<u32>,
+    /// `new mode` / `new file mode` lines, parsed from octal.
+    pub new_mode: Option<u32>,
     pub hunks: Vec<Hunk>,
+}
+
+impl FilePatch {
+    /// A rename with no content change (git "rename from/to" without hunks).
+    pub fn is_pure_rename(&self) -> bool {
+        matches!((&self.old_path, &self.new_path), (Some(old), Some(new)) if old != new)
+            && self.hunks.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -39,117 +51,266 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>> {
     let mut index = 0;
 
     while index < lines.len() {
-        if !lines[index].starts_with("--- ") {
-            index += 1;
+        if let Some(section) = parse_file_section(&lines, &mut index)? {
+            files.push(section);
             continue;
         }
-        let Some(new_header) = lines.get(index + 1).filter(|line| line.starts_with("+++ ")) else {
-            index += 1;
-            continue;
-        };
-
-        let old_path = parse_header_path(&lines[index][4..]);
-        let new_path = parse_header_path(&new_header[4..]);
-        index += 2;
-
-        let mut hunks = Vec::new();
-        while index < lines.len() {
-            let line = lines[index];
-            if line.starts_with("@@") {
-                let header = parse_hunk_header(line)
-                    .with_context(|| format!("invalid hunk header: {line}"))?;
-                index += 1;
-
-                let mut body = Vec::new();
-                while index < lines.len() {
-                    let body_line = lines[index];
-                    if body_line.starts_with("@@")
-                        || body_line.starts_with("diff --git")
-                        || (body_line.starts_with("--- ")
-                            && lines
-                                .get(index + 1)
-                                .map(|next| next.starts_with("+++ "))
-                                .unwrap_or(false))
-                    {
-                        break;
-                    }
-
-                    let Some(kind) = body_line.chars().next() else {
-                        body.push(HunkLine {
-                            kind: ' ',
-                            text: String::new(),
-                        });
-                        index += 1;
-                        continue;
-                    };
-
-                    match kind {
-                        ' ' | '+' | '-' => {
-                            body.push(HunkLine {
-                                kind,
-                                text: body_line[1..].to_string(),
-                            });
-                            index += 1;
-                        }
-                        '\\' => {
-                            // "\ No newline at end of file" marker.
-                            index += 1;
-                        }
-                        _ => break,
-                    }
-                }
-
-                if body.is_empty() {
-                    bail!("empty hunk at patch line {}", index + 1);
-                }
-                hunks.push(Hunk {
-                    old_start: header.old_start,
-                    old_len: header.old_len,
-                    new_start: header.new_start,
-                    new_len: header.new_len,
-                    lines: body,
-                });
-                continue;
-            }
-
-            // Metadata between file sections, or the next file header.
-            if line.trim().is_empty()
-                || line.starts_with("diff --git")
-                || line.starts_with("index ")
-                || line.starts_with("new file mode")
-                || line.starts_with("deleted file mode")
-                || line.starts_with("old mode")
-                || line.starts_with("new mode")
-                || line.starts_with("similarity index")
-                || line.starts_with("rename from")
-                || line.starts_with("rename to")
-            {
-                index += 1;
-                continue;
-            }
-            break;
-        }
-
-        if hunks.is_empty() {
-            bail!(
-                "patch for {} has no hunks",
-                new_path
-                    .as_deref()
-                    .or(old_path.as_deref())
-                    .unwrap_or("<unknown>")
-            );
-        }
-        files.push(FilePatch {
-            old_path,
-            new_path,
-            hunks,
-        });
+        index += 1;
     }
 
     if files.is_empty() {
         bail!("no unified diff found (expected '--- ' followed by '+++ ')");
     }
     Ok(files)
+}
+
+/// Try to parse one file section starting at `*index`. On success the parsed
+/// [`FilePatch`] is returned and `*index` advanced past it. Returning `Ok(None)`
+/// just skips a line of prose.
+fn parse_file_section(lines: &[&str], index: &mut usize) -> Result<Option<FilePatch>> {
+    // Fallback paths from a "diff --git a/x b/y" line, used by pure renames.
+    let mut git_old: Option<String> = None;
+    let mut git_new: Option<String> = None;
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    let mut old_mode: Option<u32> = None;
+    let mut new_mode: Option<u32> = None;
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut started = false;
+
+    while *index < lines.len() {
+        let line = lines[*index];
+
+        if line.starts_with("diff --git") {
+            if started {
+                // Next file's banner; leave the index for the caller's loop.
+                break;
+            }
+            let (a, b) = parse_git_paths(&line[11..]);
+            git_old = a;
+            git_new = b;
+            *index += 1;
+            continue;
+        }
+
+        if line.starts_with("--- ")
+            && lines
+                .get(*index + 1)
+                .map(|next| next.starts_with("+++ "))
+                .unwrap_or(false)
+        {
+            if started {
+                // Next file section starts here.
+                break;
+            }
+            old_path = parse_header_path(&line[4..]);
+            new_path = parse_header_path(&lines[*index + 1][4..]);
+            *index += 2;
+            started = true;
+            continue;
+        }
+
+        if line.starts_with("@@") {
+            started = true;
+            let header =
+                parse_hunk_header(line).with_context(|| format!("invalid hunk header: {line}"))?;
+            *index += 1;
+
+            let mut body = Vec::new();
+            while *index < lines.len() {
+                let body_line = lines[*index];
+                if body_line.starts_with("@@")
+                    || body_line.starts_with("diff --git")
+                    || (body_line.starts_with("--- ")
+                        && lines
+                            .get(*index + 1)
+                            .map(|next| next.starts_with("+++ "))
+                            .unwrap_or(false))
+                {
+                    break;
+                }
+
+                let Some(kind) = body_line.chars().next() else {
+                    body.push(HunkLine {
+                        kind: ' ',
+                        text: String::new(),
+                    });
+                    *index += 1;
+                    continue;
+                };
+
+                match kind {
+                    ' ' | '+' | '-' => {
+                        body.push(HunkLine {
+                            kind,
+                            text: body_line[1..].to_string(),
+                        });
+                        *index += 1;
+                    }
+                    '\\' => {
+                        // "\ No newline at end of file" marker.
+                        *index += 1;
+                    }
+                    _ => break,
+                }
+            }
+
+            if body.is_empty() {
+                bail!("empty hunk at patch line {}", *index + 1);
+            }
+            hunks.push(Hunk {
+                old_start: header.old_start,
+                old_len: header.old_len,
+                new_start: header.new_start,
+                new_len: header.new_len,
+                lines: body,
+            });
+            continue;
+        }
+
+        // Metadata between hunks and headers.
+        if let Some(value) = parse_metadata_line(line) {
+            match value {
+                Metadata::OldMode(mode) => old_mode = Some(mode),
+                Metadata::NewMode(mode) => new_mode = Some(mode),
+                Metadata::NewFileMode(mode) => new_mode = Some(mode),
+                Metadata::RenameFrom(path) => old_path = Some(path),
+                Metadata::RenameTo(path) => new_path = Some(path),
+                // `index`/`similarity`/blank lines carry no action.
+                _ => {}
+            }
+            *index += 1;
+            continue;
+        }
+
+        if !started && git_old.is_none() && git_new.is_none() {
+            // Prose before any section.
+            *index += 1;
+            continue;
+        }
+        if !started && hunks.is_empty() {
+            // A diff --git banner appeared but nothing else; treat as
+            // rename-only section when rename metadata existed, else bail.
+            break;
+        }
+        break;
+    }
+
+    if !started {
+        let has_rename = matches!((&old_path, &new_path), (Some(old), Some(new)) if old != new);
+        if has_rename || old_mode.is_some() || new_mode.is_some() {
+            let resolved_old = old_path.clone().or_else(|| git_old.clone());
+            let resolved_new = new_path.clone().or_else(|| git_new.clone());
+            match (resolved_old, resolved_new) {
+                (Some(old), Some(new)) => {
+                    return Ok(Some(FilePatch {
+                        old_path: Some(old),
+                        new_path: Some(new),
+                        old_mode,
+                        new_mode,
+                        hunks: Vec::new(),
+                    }));
+                }
+                _ => bail!("rename or mode change is missing a file path"),
+            }
+        }
+        if old_path.is_some() || new_path.is_some() {
+            bail!("patch section is incomplete (missing ---/+++ pair or hunks)");
+        }
+        return Ok(None);
+    }
+
+    let resolved_old = old_path.clone().or(git_old.clone());
+    let resolved_new = new_path.clone().or(git_new.clone());
+    if resolved_old.is_none() && resolved_new.is_none() {
+        bail!("patch has neither an old nor a new path");
+    }
+    Ok(Some(FilePatch {
+        old_path: resolved_old,
+        new_path: resolved_new,
+        old_mode,
+        new_mode,
+        hunks,
+    }))
+}
+
+enum Metadata {
+    OldMode(u32),
+    NewMode(u32),
+    NewFileMode(u32),
+    DeletedFileMode,
+    RenameFrom(String),
+    RenameTo(String),
+    Skip,
+}
+
+fn parse_metadata_line(line: &str) -> Option<Metadata> {
+    let octal = |text: &str| -> Option<u32> {
+        let value = text.trim().trim_start_matches("0");
+        u32::from_str_radix(value, 8).ok()
+    };
+    if let Some(rest) = line.strip_prefix("old mode ") {
+        return octal(rest).map(Metadata::OldMode);
+    }
+    if let Some(rest) = line.strip_prefix("new mode ") {
+        return octal(rest).map(Metadata::NewMode);
+    }
+    if let Some(rest) = line.strip_prefix("new file mode ") {
+        return octal(rest).map(Metadata::NewFileMode);
+    }
+    if let Some(rest) = line.strip_prefix("deleted file mode ") {
+        return octal(rest).map(|_| Metadata::DeletedFileMode);
+    }
+    if let Some(rest) = line.strip_prefix("rename from ") {
+        return Some(Metadata::RenameFrom(
+            rest.trim().trim_matches('"').to_string(),
+        ));
+    }
+    if let Some(rest) = line.strip_prefix("rename to ") {
+        return Some(Metadata::RenameTo(
+            rest.trim().trim_matches('"').to_string(),
+        ));
+    }
+    if line.starts_with("index ")
+        || line.starts_with("similarity ")
+        || line.starts_with("dissimilarity ")
+        || line.trim().is_empty()
+    {
+        return Some(Metadata::Skip);
+    }
+    None
+}
+
+/// Extract the a/ and b/ paths from a "diff --git a/x b/y" banner.
+fn parse_git_paths(rest: &str) -> (Option<String>, Option<String>) {
+    let rest = rest.trim();
+    let parts: Vec<&str> = rest.split(" b/").collect();
+    if parts.len() == 2 {
+        let old = parts[0].strip_prefix("a/").unwrap_or(parts[0]);
+        return (
+            Some(old.trim_matches('"').to_string()),
+            Some(parts[1].trim().trim_matches('"').to_string()),
+        );
+    }
+    // Paths containing " b/"; fall back to splitting on the first space.
+    let (first, second) = match rest.split_once(' ') {
+        Some(pair) => pair,
+        None => return (None, None),
+    };
+    (unpath(first), unpath(second))
+}
+
+fn unpath(value: &str) -> Option<String> {
+    let value = value
+        .trim()
+        .trim_start_matches("a/")
+        .trim_start_matches("b/");
+    let value = value.trim_matches('"');
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 struct HunkHeader {
@@ -395,5 +556,46 @@ index 111..222 100644
     #[test]
     fn rejects_patch_without_headers() {
         assert!(parse_unified_patch("just some text").is_err());
+    }
+
+    #[test]
+    fn parses_rename_metadata() {
+        let patch = "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n";
+        let files = parse_unified_patch(patch).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].old_path.as_deref(), Some("old.txt"));
+        assert_eq!(files[0].new_path.as_deref(), Some("new.txt"));
+        assert!(files[0].hunks.is_empty());
+        assert!(files[0].is_pure_rename());
+    }
+
+    #[test]
+    fn parses_renamed_file_with_hunks() {
+        let patch = "diff --git a/old.txt b/new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        let files = parse_unified_patch(patch).unwrap();
+        assert_eq!(files[0].old_path.as_deref(), Some("old.txt"));
+        assert_eq!(files[0].new_path.as_deref(), Some("new.txt"));
+        assert_eq!(files[0].hunks.len(), 1);
+        assert!(!files[0].is_pure_rename());
+    }
+
+    #[test]
+    fn parses_mode_changes() {
+        let mode_only = "diff --git a/x.sh b/x.sh\nold mode 100644\nnew mode 100755\n";
+        let files = parse_unified_patch(mode_only).unwrap();
+        assert_eq!(files[0].old_mode, Some(0o100644));
+        assert_eq!(files[0].new_mode, Some(0o100755));
+        assert!(files[0].hunks.is_empty());
+
+        let created = "--- /dev/null\n+++ b/run.sh\nnew file mode 100755\n@@ -0,0 +1 @@\n+hi\n";
+        let files = parse_unified_patch(created).unwrap();
+        assert_eq!(files[0].new_mode, Some(0o100755));
+        assert_eq!(files[0].old_path, None);
+    }
+
+    #[test]
+    fn rejects_incomplete_rename() {
+        let patch = "rename from only-old.txt\n";
+        assert!(parse_unified_patch(patch).is_err());
     }
 }

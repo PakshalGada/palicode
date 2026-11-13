@@ -57,7 +57,7 @@ pub async fn run(
         &model,
     )?;
 
-    let registry = ToolRegistry::with_defaults();
+    let registry = ToolRegistry::for_config_at(&config, &ctx.cwd);
     let mut session = AgentSession::new(
         resolved.provider,
         model.clone(),
@@ -69,6 +69,8 @@ pub async fn run(
         session.import_messages(bootstrap.messages.clone());
     }
 
+    let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.set_interrupt_token(interrupt.clone());
     let mouse = config.tui.mouse;
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
@@ -81,6 +83,7 @@ pub async fn run(
         command_rx,
         ui_tx,
     );
+    let shutdown = command_tx.clone();
     let mut app = app::App::new(
         config,
         config_path,
@@ -93,11 +96,18 @@ pub async fn run(
         ui_rx,
     );
 
+    app.set_interrupt_token(interrupt);
     let mut guard = TerminalGuard::enter(mouse)?;
     let result = app.run(&mut guard.terminal).await;
     app.shutdown();
     drop(guard);
-    worker.abort();
+    let _ = shutdown.send(worker::AgentCommand::Shutdown);
+    if tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+        .await
+        .is_err()
+    {
+        // The worker is stuck in a provider call or hook; the process is exiting.
+    }
     result
 }
 
@@ -174,12 +184,12 @@ fn build_bootstrap(
     })
 }
 
-struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+pub(crate) struct TerminalGuard {
+    pub(crate) terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
 impl TerminalGuard {
-    fn enter(mouse: bool) -> Result<Self> {
+    pub(crate) fn enter(mouse: bool) -> Result<Self> {
         enable_raw_mode().context("cannot enable raw mode")?;
         let mut out = stdout();
         let entered = if mouse {

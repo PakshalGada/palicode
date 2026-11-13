@@ -23,6 +23,14 @@ pub struct Config {
     pub tools: ToolsConfig,
     pub permissions: PermissionsConfig,
     pub memory: MemoryConfig,
+    pub web: WebConfig,
+    pub lsp: LspConfig,
+    pub mcp: McpConfig,
+    pub hooks: HooksConfig,
+    pub output: OutputConfig,
+    pub keybindings: KeybindingsConfig,
+    pub retention: RetentionConfig,
+    pub sandbox: SandboxConfig,
     pub tui: TuiConfig,
     /// False when `.palicode/` exists but the workspace has not been trusted.
     /// Project config, rules, and imports are ignored while this is false.
@@ -38,6 +46,14 @@ impl Default for Config {
             tools: ToolsConfig::default(),
             permissions: PermissionsConfig::default(),
             memory: MemoryConfig::default(),
+            web: WebConfig::default(),
+            lsp: LspConfig::default(),
+            mcp: McpConfig::default(),
+            hooks: HooksConfig::default(),
+            output: OutputConfig::default(),
+            keybindings: KeybindingsConfig::default(),
+            retention: RetentionConfig::default(),
+            sandbox: SandboxConfig::default(),
             tui: TuiConfig::default(),
             project_trusted: true,
         }
@@ -58,6 +74,8 @@ pub struct GeneralConfig {
     pub max_steps: usize,
     /// Replace the built-in system prompt.
     pub system_prompt: Option<String>,
+    /// Force a context-window size instead of the model catalog (0 = catalog).
+    pub context_window: u64,
     /// Compact history once the approximate character count exceeds this.
     pub compact_after_chars: usize,
     /// Number of recent messages kept verbatim when compacting.
@@ -68,21 +86,39 @@ pub struct GeneralConfig {
     pub verify_retries: usize,
     /// Write HANDOFF.md in the workspace when the TUI exits.
     pub handoff_on_exit: bool,
+    /// Optional cost meter rates (USD per million tokens).
+    pub input_cost_per_mtok: f64,
+    pub output_cost_per_mtok: f64,
+    /// Provider reasoning effort: low, medium, high, xhigh, or max.
+    /// Sent to providers that support it; ignored elsewhere.
+    pub reasoning_effort: Option<String>,
+    /// Ask Anthropic to add prompt-cache breakpoints. Other providers cache
+    /// automatically and ignore this.
+    pub prompt_cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalMode {
     Suggest,
+    #[serde(alias = "auto_edit", alias = "autoedit")]
     AutoEdit,
+    #[serde(alias = "full_auto", alias = "fullauto", alias = "yolo")]
     FullAuto,
     /// Read-only analysis: every mutation, including shell commands that write,
     /// is denied.
+    #[serde(alias = "read-only", alias = "readonly")]
     Plan,
     /// Allow read-only work and explicit allow rules; anything that would need
     /// a prompt is denied instead of blocking.
+    #[serde(alias = "dontAsk", alias = "dont_ask", alias = "dontask")]
     DontAsk,
     /// Allow everything except built-in safety denials and protected paths.
+    #[serde(
+        alias = "bypassPermissions",
+        alias = "bypass_permissions",
+        alias = "bypass"
+    )]
     BypassPermissions,
 }
 
@@ -105,7 +141,12 @@ impl ApprovalMode {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+        match value
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', ' '], "-")
+            .as_str()
+        {
             "suggest" | "default" | "ask" => Some(ApprovalMode::Suggest),
             "auto-edit" | "autoedit" | "edit" | "accept-edits" => Some(ApprovalMode::AutoEdit),
             "full-auto" | "fullauto" | "yolo" => Some(ApprovalMode::FullAuto),
@@ -116,14 +157,6 @@ impl ApprovalMode {
             }
             _ => None,
         }
-    }
-
-    /// True when mutations are allowed without asking.
-    pub fn is_permissive(self) -> bool {
-        matches!(
-            self,
-            ApprovalMode::FullAuto | ApprovalMode::BypassPermissions
-        )
     }
 }
 
@@ -136,6 +169,16 @@ impl std::str::FromStr for ApprovalMode {
                 "invalid approval mode '{value}' (expected suggest, auto-edit, full-auto, plan, dont-ask, or bypass-permissions)"
             )
         })
+    }
+}
+
+/// Normalize a reasoning-effort name shared by Anthropic and OpenAI-style APIs.
+pub fn parse_effort(value: &str) -> Result<String> {
+    let normalized = value.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    match normalized.as_str() {
+        "low" | "medium" | "high" | "max" => Ok(normalized),
+        "xhigh" | "extra-high" | "extrahigh" => Ok("xhigh".to_string()),
+        other => bail!("unknown reasoning effort '{other}'"),
     }
 }
 
@@ -182,6 +225,64 @@ pub struct ToolsConfig {
     pub sandbox_root: Option<PathBuf>,
     /// Shell used by the `run_shell` tool.
     pub shell: String,
+    /// Source the user's aliases/functions/PATH once and reuse the snapshot.
+    pub shell_snapshot: bool,
+    /// Preserve the working directory between `run_shell` calls.
+    pub persistent_cwd: bool,
+    /// Directory for spilled tool output. Defaults to the platform data dir.
+    pub spill_dir: Option<PathBuf>,
+    /// Per-tool overrides keyed by tool name, e.g. `[tools.overrides.grep]`.
+    pub overrides: std::collections::BTreeMap<String, ToolOverride>,
+    /// Optional post-edit formatters under `[tools.formatters]`.
+    pub formatters: FormattersConfig,
+}
+
+/// Run formatter commands after successful file mutations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FormattersConfig {
+    /// Disabled by default so formatting is always an explicit opt-in.
+    pub enabled: bool,
+    /// Timeout for one formatter command.
+    pub timeout_secs: u64,
+    pub rules: Vec<FormatterRule>,
+}
+
+impl Default for FormattersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_secs: 30,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// One formatter rule. `{file}` in `command` is replaced with the shell-quoted
+/// absolute path; when omitted, the path is appended.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FormatterRule {
+    /// File extensions without the dot, e.g. `["rs"]`.
+    pub extensions: Vec<String>,
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Per-tool configuration under `[tools.overrides.<name>]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolOverride {
+    /// Set to false to remove the tool from the registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Output size cap for this tool (overrides tools.max_output_bytes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_cap_bytes: Option<usize>,
+    /// Per-call timeout in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Tool permission rules. Rules are checked after the built-in safety denies;
@@ -253,6 +354,442 @@ impl Default for MemoryConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct WebConfig {
+    pub enabled: bool,
+    /// Empty means allow every domain not explicitly denied.
+    pub allowed_domains: Vec<String>,
+    pub denied_domains: Vec<String>,
+    pub cache_ttl_secs: u64,
+    pub max_bytes: usize,
+    pub user_agent: String,
+    pub search: WebSearchConfig,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+            cache_ttl_secs: 900,
+            max_bytes: 2 * 1024 * 1024,
+            user_agent: format!("palicode/{}", env!("CARGO_PKG_VERSION")),
+            search: WebSearchConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSearchConfig {
+    /// Web search is off unless explicitly enabled.
+    pub enabled: bool,
+    /// `duckduckgo`, `searxng`, `tavily`, `brave`, `exa`, or a custom JSON endpoint.
+    pub provider: String,
+    pub endpoint: Option<String>,
+    pub api_key_env: String,
+    pub max_results: usize,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "duckduckgo".to_string(),
+            endpoint: None,
+            api_key_env: String::new(),
+            max_results: 8,
+        }
+    }
+}
+
+/// MCP servers exposed through `list_mcp_resources` / `read_mcp_resource`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Server name -> stdio command. Connections are lazy.
+    pub servers: std::collections::BTreeMap<String, McpServerConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// Executable to run (stdio transport).
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    /// HTTP endpoint for the streamable HTTP transport.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `stdio`, `http`/`streamable_http`, or `sse` (HTTP with SSE responses).
+    /// Inferred from `url` when empty.
+    pub transport: String,
+    /// Extra HTTP headers for the HTTP transport.
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Send the stored MCP OAuth token as `Authorization: Bearer`.
+    pub oauth: bool,
+    /// OAuth token endpoint used to refresh an expired access token.
+    pub oauth_token_url: String,
+    pub oauth_client_id: String,
+    /// Environment variable holding the OAuth client secret.
+    pub oauth_client_secret_env: String,
+    pub oauth_scope: String,
+    /// Environment variable holding a bearer token (alternative to `oauth`).
+    pub token_env: String,
+    /// Request timeout in seconds (default 30).
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    pub enabled: bool,
+    pub command: String,
+    pub args: Vec<String>,
+    pub language_id: String,
+    pub timeout_secs: u64,
+    /// Per-language servers keyed by name, e.g. `[lsp.servers.rust]`.
+    pub servers: std::collections::BTreeMap<String, LspServerConfig>,
+}
+
+/// One language-server definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspServerConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    /// File extensions without the dot, e.g. `["rs"]`. Inferred from the server
+    /// key when empty (`rust` -> `rs`, `python` -> `py`, ...).
+    pub extensions: Vec<String>,
+    pub language_id: String,
+    pub timeout_secs: u64,
+    /// Files that mark the workspace root (e.g. `Cargo.toml`).
+    pub root_markers: Vec<String>,
+}
+
+impl Default for LspServerConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            extensions: Vec::new(),
+            language_id: String::new(),
+            timeout_secs: 15,
+            root_markers: Vec::new(),
+        }
+    }
+}
+
+impl LspConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled || !self.servers.is_empty()
+    }
+
+    /// Resolve the server and language id for a file extension.
+    pub fn server_for_extension(
+        &self,
+        extension: &str,
+    ) -> Option<(String, LspServerConfig, String)> {
+        let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+        for (name, server) in &self.servers {
+            if server.command.trim().is_empty() {
+                continue;
+            }
+            let extensions = if server.extensions.is_empty() {
+                inferred_extensions(name)
+            } else {
+                server.extensions.clone()
+            };
+            if extensions.iter().any(|candidate| {
+                candidate
+                    .trim_start_matches('.')
+                    .eq_ignore_ascii_case(&extension)
+            }) {
+                let language_id = if server.language_id.trim().is_empty() {
+                    name.to_string()
+                } else {
+                    server.language_id.clone()
+                };
+                return Some((name.clone(), server.clone(), language_id));
+            }
+        }
+        if self.enabled && !self.command.trim().is_empty() {
+            let language_id = if self.language_id.trim().is_empty() {
+                infer_language_id(&extension)
+            } else {
+                self.language_id.clone()
+            };
+            return Some((
+                "default".to_string(),
+                LspServerConfig {
+                    command: self.command.clone(),
+                    args: self.args.clone(),
+                    extensions: vec![extension],
+                    language_id: language_id.clone(),
+                    timeout_secs: self.timeout_secs,
+                    root_markers: Vec::new(),
+                },
+                language_id,
+            ));
+        }
+        None
+    }
+}
+
+fn inferred_extensions(name: &str) -> Vec<String> {
+    match name.to_ascii_lowercase().as_str() {
+        "rust" | "rust-analyzer" => vec!["rs".to_string()],
+        "python" | "pyright" | "pylsp" => vec!["py".to_string(), "pyi".to_string()],
+        "typescript" | "tsserver" => {
+            vec![
+                "ts".to_string(),
+                "tsx".to_string(),
+                "mts".to_string(),
+                "cts".to_string(),
+            ]
+        }
+        "javascript" | "js" => vec!["js".to_string(), "jsx".to_string(), "mjs".to_string()],
+        "go" | "gopls" => vec!["go".to_string()],
+        "c" | "clangd" => vec!["c".to_string(), "h".to_string()],
+        "cpp" | "c++" => vec![
+            "cpp".to_string(),
+            "cc".to_string(),
+            "cxx".to_string(),
+            "hpp".to_string(),
+        ],
+        "java" => vec!["java".to_string()],
+        "ruby" | "solargraph" => vec!["rb".to_string()],
+        "php" | "intelephense" => vec!["php".to_string()],
+        "lua" => vec!["lua".to_string()],
+        "bash" | "shell" => vec!["sh".to_string(), "bash".to_string(), "zsh".to_string()],
+        "json" => vec!["json".to_string(), "jsonc".to_string()],
+        "yaml" => vec!["yaml".to_string(), "yml".to_string()],
+        "html" => vec!["html".to_string(), "htm".to_string()],
+        "css" => vec!["css".to_string(), "scss".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+fn infer_language_id(extension: &str) -> String {
+    match extension {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "js" | "jsx" | "mjs" => "javascript",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "java" => "java",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "sh" | "bash" | "zsh" => "shellscript",
+        "json" | "jsonc" => "json",
+        "yaml" | "yml" => "yaml",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        _ => extension,
+    }
+    .to_string()
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: String::new(),
+            args: Vec::new(),
+            language_id: "rust".to_string(),
+            timeout_secs: 15,
+            servers: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub enabled: bool,
+    pub rules: Vec<HookRule>,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HookEvent {
+    #[serde(rename = "SessionStart")]
+    SessionStart,
+    #[serde(rename = "SessionEnd")]
+    SessionEnd,
+    #[serde(rename = "UserPromptSubmit")]
+    UserPromptSubmit,
+    #[serde(rename = "PreToolUse")]
+    PreToolUse,
+    #[serde(rename = "PostToolUse")]
+    PostToolUse,
+    #[serde(rename = "PreCompact")]
+    PreCompact,
+    #[serde(rename = "Stop")]
+    Stop,
+    #[serde(rename = "SubagentStart")]
+    SubagentStart,
+    #[serde(rename = "SubagentStop")]
+    SubagentStop,
+    #[serde(rename = "Notification")]
+    Notification,
+}
+
+impl HookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookEvent::SessionStart => "SessionStart",
+            HookEvent::SessionEnd => "SessionEnd",
+            HookEvent::UserPromptSubmit => "UserPromptSubmit",
+            HookEvent::PreToolUse => "PreToolUse",
+            HookEvent::PostToolUse => "PostToolUse",
+            HookEvent::PreCompact => "PreCompact",
+            HookEvent::Stop => "Stop",
+            HookEvent::SubagentStart => "SubagentStart",
+            HookEvent::SubagentStop => "SubagentStop",
+            HookEvent::Notification => "Notification",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookRule {
+    pub event: HookEvent,
+    /// Glob matched against the tool name (PreToolUse/PostToolUse) or other
+    /// event-specific subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    pub command: String,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_hook_timeout() -> u64 {
+    10
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    /// `default`, `concise`, or `verbose`. Appended to the system prompt.
+    pub style: String,
+    /// Optional command whose stdout is shown as the TUI status line.
+    pub status_line_command: Option<String>,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            style: "default".to_string(),
+            status_line_command: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    pub quit: String,
+    pub help: String,
+    pub new_session: String,
+    pub toggle_diff: String,
+    pub focus_chat: String,
+    pub focus_sessions: String,
+    pub focus_plan: String,
+    pub focus_agents: String,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            quit: "q".to_string(),
+            help: "?".to_string(),
+            new_session: "n".to_string(),
+            toggle_diff: "d".to_string(),
+            focus_chat: "c".to_string(),
+            focus_sessions: "s".to_string(),
+            focus_plan: "p".to_string(),
+            focus_agents: "a".to_string(),
+        }
+    }
+}
+
+impl KeybindingsConfig {
+    pub fn matches(binding: &str, code: crossterm::event::KeyCode, control: bool) -> bool {
+        let binding = binding.trim().to_ascii_lowercase();
+        let (binding_control, binding) = match binding.strip_prefix("ctrl+") {
+            Some(rest) => (true, rest),
+            None => (false, binding.as_str()),
+        };
+        if control != binding_control {
+            return false;
+        }
+        let expected = match binding {
+            "enter" => Some(crossterm::event::KeyCode::Enter),
+            "esc" => Some(crossterm::event::KeyCode::Esc),
+            "tab" => Some(crossterm::event::KeyCode::Tab),
+            "space" => Some(crossterm::event::KeyCode::Char(' ')),
+            value => value.chars().next().map(crossterm::event::KeyCode::Char),
+        };
+        expected.is_some_and(|expected| expected == code)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    /// Delete sessions and transient files older than this many days.
+    pub days: u64,
+    /// Optional debug log file.
+    pub log_file: Option<PathBuf>,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            days: 30,
+            log_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    /// Wrap shell commands in an OS sandbox when a backend is available.
+    pub enabled: bool,
+    /// `auto`, `bwrap`, `sandbox-exec`, or `none`.
+    pub backend: String,
+    /// Allow network access inside the sandbox.
+    pub allow_network: bool,
+    /// Advisory domain allowlist (enforced only by a backend that supports it).
+    pub network_allowlist: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: "auto".to_string(),
+            allow_network: true,
+            network_allowlist: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TuiConfig {
     pub mouse: bool,
     pub vim_nav: bool,
@@ -268,11 +805,16 @@ impl Default for GeneralConfig {
             default_model: None,
             max_steps: 32,
             system_prompt: None,
+            context_window: 0,
             compact_after_chars: 120_000,
             compact_keep_messages: 12,
             verify_command: None,
             verify_retries: 1,
             handoff_on_exit: true,
+            input_cost_per_mtok: 0.0,
+            output_cost_per_mtok: 0.0,
+            reasoning_effort: None,
+            prompt_cache: true,
         }
     }
 }
@@ -293,7 +835,16 @@ impl Default for ToolsConfig {
             max_read_lines: 2_000,
             path_sandbox: true,
             sandbox_root: None,
-            shell: "/bin/sh".to_string(),
+            shell: if cfg!(windows) {
+                "powershell".to_string()
+            } else {
+                "/bin/sh".to_string()
+            },
+            shell_snapshot: true,
+            persistent_cwd: true,
+            spill_dir: None,
+            overrides: std::collections::BTreeMap::new(),
+            formatters: FormattersConfig::default(),
         }
     }
 }
@@ -428,18 +979,21 @@ impl Config {
     fn read_value(path: &Path) -> Result<toml::Value> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        text.parse::<toml::Value>()
+        toml::from_str::<toml::Value>(&text)
             .with_context(|| format!("invalid config {}", path.display()))
     }
 
     /// Load the user config, layer the trusted project config on top, then
     /// apply environment variables. CLI flags are applied by the caller and
     /// therefore win over everything here.
-    pub fn load_hierarchy(cwd: &Path) -> Result<Self> {
-        Self::load_hierarchy_from(&Self::path()?, cwd)
+    pub fn load_hierarchy_from(user_path: &Path, cwd: &Path) -> Result<Self> {
+        let trusted = crate::trust::is_trusted(cwd);
+        Self::load_hierarchy_with_trust(user_path, cwd, trusted)
     }
 
-    pub fn load_hierarchy_from(user_path: &Path, cwd: &Path) -> Result<Self> {
+    /// Load the hierarchy with an explicit trust decision. Tests use this to
+    /// avoid depending on the machine's trust file.
+    pub fn load_hierarchy_with_trust(user_path: &Path, cwd: &Path, trusted: bool) -> Result<Self> {
         let mut value = if user_path.is_file() {
             Self::read_value(user_path)?
         } else {
@@ -447,8 +1001,9 @@ impl Config {
         };
 
         let project_path = cwd.join(".palicode").join(CONFIG_FILE);
-        let has_project = project_path.is_file() || cwd.join(".palicode").join("rules").is_dir();
-        let trusted = crate::trust::is_trusted(cwd);
+        let has_project = project_path.is_file()
+            || cwd.join(".palicode").join("rules").is_dir()
+            || cwd.join(".claude").join("settings.json").is_file();
         if project_path.is_file() {
             if trusted {
                 let project = Self::read_value(&project_path)?;
@@ -472,8 +1027,7 @@ impl Config {
             }
         }
 
-        let mut config: Config =
-            value.try_into().context("invalid merged configuration")?;
+        let mut config: Config = value.try_into().context("invalid merged configuration")?;
         config.project_trusted = trusted || !has_project;
         config.apply_env();
         config.validate()?;
@@ -524,8 +1078,7 @@ impl Config {
             rules.push(value);
         }
         let text = toml::to_string_pretty(&root).context("cannot serialize project config")?;
-        std::fs::write(&path, text)
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
         Ok(path)
     }
 
@@ -580,8 +1133,47 @@ impl Config {
         if self.general.verify_retries > 10 {
             bail!("general.verify_retries must be at most 10");
         }
+        if self.general.input_cost_per_mtok < 0.0 || self.general.output_cost_per_mtok < 0.0 {
+            bail!("cost rates must not be negative");
+        }
+        if let Some(effort) = &self.general.reasoning_effort {
+            parse_effort(effort).with_context(
+                || "general.reasoning_effort must be low, medium, high, xhigh, or max",
+            )?;
+        }
         if self.memory.max_import_depth > 16 {
             bail!("memory.max_import_depth must be at most 16");
+        }
+        if self.web.max_bytes < 1_024 {
+            bail!("web.max_bytes must be at least 1024");
+        }
+        if self.lsp.enabled && self.lsp.command.trim().is_empty() && self.lsp.servers.is_empty() {
+            bail!(
+                "lsp.command must be set when lsp.enabled is true (or configure [lsp.servers.*])"
+            );
+        }
+        for (name, server) in &self.lsp.servers {
+            if server.command.trim().is_empty() {
+                bail!("lsp.servers.{name}.command must not be empty");
+            }
+        }
+        if !matches!(
+            self.output.style.trim().to_ascii_lowercase().as_str(),
+            "default" | "concise" | "verbose"
+        ) {
+            bail!("output.style must be default, concise, or verbose");
+        }
+        for (index, hook) in self.hooks.rules.iter().enumerate() {
+            if hook.command.trim().is_empty() {
+                bail!("hooks.rules[{index}].command must not be empty");
+            }
+            if hook.timeout_secs == 0 || hook.timeout_secs > 600 {
+                bail!("hooks.rules[{index}].timeout_secs must be between 1 and 600");
+            }
+            if let Some(matcher) = &hook.matcher {
+                validate_glob(matcher)
+                    .with_context(|| format!("hooks.rules[{index}].matcher is not a valid glob"))?;
+            }
         }
         if self.tools.shell_timeout_secs == 0 {
             bail!("tools.shell_timeout_secs must be greater than zero");
@@ -623,9 +1215,12 @@ impl Config {
             if !seen.insert(provider.name.as_str()) {
                 bail!("duplicate provider name '{}'", provider.name);
             }
-            if provider.kind != "openai_compatible" && provider.kind != "openai" {
+            if !matches!(
+                provider.kind.as_str(),
+                "openai_compatible" | "openai" | "anthropic" | "claude"
+            ) {
                 bail!(
-                    "provider '{}' has unsupported type '{}' (expected openai_compatible)",
+                    "provider '{}' has unsupported type '{}' (expected openai_compatible or anthropic)",
                     provider.name,
                     provider.kind
                 );
@@ -795,6 +1390,33 @@ mod tests {
         assert!(config.provider("opencode").is_some());
         assert!(config.provider("ollama").is_some());
         assert!(config.tools.path_sandbox);
+        assert!(config.general.prompt_cache);
+        assert!(config.general.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn normalizes_reasoning_effort() {
+        assert_eq!(parse_effort(" LOW ").unwrap(), "low");
+        assert_eq!(parse_effort("extra-high").unwrap(), "xhigh");
+        assert!(parse_effort("turbo").is_err());
+    }
+
+    #[test]
+    fn lsp_servers_can_replace_the_legacy_command() {
+        let mut config = Config::default();
+        config.lsp.enabled = true;
+        config.lsp.servers.insert(
+            "rust".to_string(),
+            LspServerConfig {
+                command: "rust-analyzer".to_string(),
+                extensions: vec!["rs".to_string()],
+                ..Default::default()
+            },
+        );
+        config.validate().unwrap();
+        let (name, _, language) = config.lsp.server_for_extension("rs").unwrap();
+        assert_eq!(name, "rust");
+        assert_eq!(language, "rust");
     }
 
     #[test]
@@ -868,6 +1490,129 @@ action = "ask"
     }
 
     #[test]
+    fn project_config_merges_over_user_and_concatenates_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let user = root.join("user.toml");
+        std::fs::write(
+            &user,
+            r#"
+[general]
+max_steps = 5
+[permissions]
+[[permissions.rules]]
+tool = "Bash(git push *)"
+action = "allow"
+"#,
+        )
+        .unwrap();
+        let project_dir = root.join(".palicode");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("config.toml"),
+            r#"
+[general]
+max_steps = 9
+[permissions]
+[[permissions.rules]]
+tool = "Bash(git push *)"
+action = "deny"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_hierarchy_with_trust(&user, &root, true).unwrap();
+        assert_eq!(config.general.max_steps, 9);
+        assert_eq!(config.permissions.rules.len(), 2);
+        assert!(config.project_trusted);
+        let engine = crate::approval::PermissionEngine::new(
+            ApprovalMode::FullAuto,
+            &config.permissions,
+            &root,
+        );
+        assert!(matches!(
+            engine.check(
+                "run_shell",
+                &serde_json::json!({"command": "git push origin"}),
+                false,
+                false
+            ),
+            crate::approval::Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn untrusted_project_config_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let user = root.join("user.toml");
+        std::fs::write(&user, "[general]\nmax_steps = 5\n").unwrap();
+        let project_dir = root.join(".palicode");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("config.toml"),
+            "[general]\nmax_steps = 99\n",
+        )
+        .unwrap();
+
+        let config = Config::load_hierarchy_with_trust(&user, &root, false).unwrap();
+        assert_eq!(config.general.max_steps, 5);
+        assert!(!config.project_trusted);
+    }
+
+    #[test]
+    fn parses_keybindings_and_matches_keys() {
+        let text = "[keybindings]\nquit = \"x\"\nhelp = \"ctrl+h\"\n";
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(config.keybindings.quit, "x");
+        assert!(KeybindingsConfig::matches(
+            "x",
+            crossterm::event::KeyCode::Char('x'),
+            false
+        ));
+        assert!(KeybindingsConfig::matches(
+            "ctrl+h",
+            crossterm::event::KeyCode::Char('h'),
+            true
+        ));
+        assert!(!KeybindingsConfig::matches(
+            "q",
+            crossterm::event::KeyCode::Char('x'),
+            false
+        ));
+    }
+
+    #[test]
+    fn parses_hooks_web_and_lsp_sections() {
+        let text = r#"
+[web]
+denied_domains = ["evil.example"]
+[web.search]
+enabled = true
+provider = "searxng"
+[lsp]
+enabled = true
+command = "rust-analyzer"
+[[hooks.rules]]
+event = "PreToolUse"
+matcher = "edit_file|write_file"
+command = "exit 2"
+timeout_secs = 3
+[output]
+style = "concise"
+"#;
+        let mut config: Config = toml::from_str(text).unwrap();
+        config.apply_env();
+        config.validate().unwrap();
+        assert_eq!(config.web.denied_domains, vec!["evil.example"]);
+        assert!(config.web.search.enabled);
+        assert!(config.lsp.enabled);
+        assert_eq!(config.hooks.rules.len(), 1);
+        assert_eq!(config.hooks.rules[0].event, HookEvent::PreToolUse);
+        assert_eq!(config.output.style, "concise");
+    }
+
+    #[test]
     fn parses_approval_modes() {
         assert_eq!(ApprovalMode::parse("suggest"), Some(ApprovalMode::Suggest));
         assert_eq!(
@@ -875,7 +1620,21 @@ action = "ask"
             Some(ApprovalMode::AutoEdit)
         );
         assert_eq!(ApprovalMode::parse("yolo"), Some(ApprovalMode::FullAuto));
+        assert_eq!(ApprovalMode::parse("plan"), Some(ApprovalMode::Plan));
+        assert_eq!(ApprovalMode::parse("dontAsk"), Some(ApprovalMode::DontAsk));
+        assert_eq!(
+            ApprovalMode::parse("bypassPermissions"),
+            Some(ApprovalMode::BypassPermissions)
+        );
         assert_eq!(ApprovalMode::parse("nope"), None);
+        let aliases: Config = toml::from_str("[general]\napproval_mode = \"dontAsk\"\n").unwrap();
+        assert_eq!(aliases.general.approval_mode, ApprovalMode::DontAsk);
+        let aliases: Config =
+            toml::from_str("[general]\napproval_mode = \"bypassPermissions\"\n").unwrap();
+        assert_eq!(
+            aliases.general.approval_mode,
+            ApprovalMode::BypassPermissions
+        );
     }
 
     #[test]

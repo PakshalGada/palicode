@@ -3,24 +3,44 @@
 //! Every tool receives a [`ToolContext`] which enforces the path sandbox and
 //! supplies limits (output size, timeouts).
 
+pub mod ask;
+pub mod background;
+pub mod edit_match;
+pub mod file_history;
+pub mod file_state;
 pub mod fs;
 pub mod git;
+pub mod lsp;
+pub mod mcp;
+pub mod media;
 pub mod patch;
 pub mod process;
+pub mod sandbox;
 pub mod search;
 pub mod shell;
+pub mod shell_state;
 pub mod task;
+pub mod test;
+pub mod todo;
+pub mod web;
+#[cfg(windows)]
+pub mod winjob;
 
-use crate::config::ToolsConfig;
+use crate::config::{LspConfig, ToolsConfig, WebConfig};
 use crate::util::path::{display_path, resolve_path};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::debug;
+use tracing::{debug, warn};
+
+use self::background::ProcessRegistry;
+use self::file_history::FileHistory;
+use self::file_state::FileStateCache;
+use self::shell_state::ShellState;
 
 /// Shared, sandboxed execution context for tools.
 #[derive(Clone)]
@@ -34,6 +54,32 @@ pub struct ToolContext {
     pub max_read_lines: usize,
     /// Installed by the agent for the `task` tool.
     pub subagent: Option<Arc<dyn task::SubagentRunner>>,
+    pub web: WebConfig,
+    pub lsp: LspConfig,
+    /// Lazy per-language language-server processes.
+    pub lsp_clients: Arc<crate::tools::lsp::LspManager>,
+    pub sandbox: crate::config::SandboxConfig,
+    /// Per-tool enable/timeout/output-cap overrides.
+    pub tool_overrides: BTreeMap<String, crate::config::ToolOverride>,
+    /// Optional post-edit formatters.
+    pub formatters: crate::config::FormattersConfig,
+    /// Lazily-connected MCP servers (resource tools).
+    pub mcp: Arc<crate::tools::mcp::McpManager>,
+    /// Read-before-edit snapshots, shared with subagents.
+    pub files: Arc<Mutex<FileStateCache>>,
+    /// Per-turn original contents, powering `/rewind`.
+    pub history: Arc<Mutex<FileHistory>>,
+    /// Interactive question channel installed for `ask_user`.
+    pub asker: Option<Arc<dyn crate::approval::Asker>>,
+    /// Persistent shell cwd and one-time alias/function snapshot.
+    pub shell_state: Arc<Mutex<ShellState>>,
+    pub processes: ProcessRegistry,
+    pub spill_root: PathBuf,
+    pub session_id: String,
+    pub skills: Arc<Mutex<crate::skills::SkillRegistry>>,
+    pub agents: Arc<Mutex<crate::agents::AgentRegistry>>,
+    /// Session todo list shared by `todo_write`, `todo_read`, and the TUI.
+    pub todos: Arc<Mutex<Vec<todo::TodoItem>>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -51,7 +97,28 @@ impl std::fmt::Debug for ToolContext {
 }
 
 impl ToolContext {
+    #[cfg(test)]
     pub fn from_config(cwd: &Path, config: &ToolsConfig) -> Result<Self> {
+        Self::from_config_full(
+            cwd,
+            config,
+            &WebConfig::default(),
+            &LspConfig::default(),
+            &crate::config::SandboxConfig::default(),
+            &crate::config::McpConfig::default(),
+            true,
+        )
+    }
+
+    pub fn from_config_full(
+        cwd: &Path,
+        config: &ToolsConfig,
+        web: &WebConfig,
+        lsp: &LspConfig,
+        sandbox: &crate::config::SandboxConfig,
+        mcp: &crate::config::McpConfig,
+        trusted: bool,
+    ) -> Result<Self> {
         let cwd = cwd
             .canonicalize()
             .with_context(|| format!("cannot resolve working directory {}", cwd.display()))?;
@@ -80,6 +147,22 @@ impl ToolContext {
             None
         };
 
+        let spill_root = config
+            .spill_dir
+            .clone()
+            .or_else(|| {
+                dirs::data_local_dir()
+                    .map(|base| base.join(crate::config::APP_NAME).join("tool-results"))
+            })
+            .unwrap_or_else(|| cwd.join(".palicode").join("tool-results"));
+        let shell_state =
+            ShellState::new(cwd.clone(), config.shell_snapshot, config.persistent_cwd);
+        let skills = Arc::new(Mutex::new(crate::skills::SkillRegistry::load(
+            &cwd, trusted,
+        )));
+        let agents = Arc::new(Mutex::new(crate::agents::AgentRegistry::load(
+            &cwd, trusted,
+        )));
         Ok(Self {
             cwd,
             sandbox_root,
@@ -88,7 +171,79 @@ impl ToolContext {
             max_output_bytes: config.max_output_bytes,
             max_read_lines: config.max_read_lines,
             subagent: None,
+            web: web.clone(),
+            lsp: lsp.clone(),
+            lsp_clients: Arc::new(crate::tools::lsp::LspManager::new()),
+            sandbox: sandbox.clone(),
+            tool_overrides: config.overrides.clone(),
+            formatters: config.formatters.clone(),
+            mcp: Arc::new(crate::tools::mcp::McpManager::new(mcp.servers.clone())),
+            files: Arc::new(Mutex::new(FileStateCache::default())),
+            history: Arc::new(Mutex::new(FileHistory::new())),
+            asker: None,
+            shell_state: Arc::new(Mutex::new(shell_state)),
+            processes: ProcessRegistry::new(),
+            spill_root,
+            session_id: "default".to_string(),
+            skills,
+            agents,
+            todos: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub fn set_session_id(&mut self, id: impl Into<String>) {
+        self.session_id = id.into();
+    }
+
+    /// Clone this context rooted at another directory (e.g. a worktree).
+    pub fn relocate(&self, cwd: &Path) -> Result<Self> {
+        let cwd = cwd
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", cwd.display()))?;
+        let mut ctx = self.clone();
+        ctx.cwd = cwd.clone();
+        if ctx.sandbox_root.is_some() {
+            ctx.sandbox_root = Some(cwd.clone());
+        }
+        ctx.shell_state = Arc::new(Mutex::new(ShellState::new(cwd, true, true)));
+        Ok(ctx)
+    }
+
+    /// Write oversized tool output to disk and return a preview that points to it.
+    pub fn spill_output(&self, tool: &str, content: &str) -> Result<ToolOutput> {
+        let dir = self.spill_root.join(&self.session_id);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let safe_tool: String = tool
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!("{stamp}-{safe_tool}.txt"));
+        let redacted = crate::redact::redact(content);
+        crate::util::fsio::write_atomic(&path, redacted.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        let preview_len = (self.max_output_bytes / 2).max(2_000);
+        let mut preview: String = redacted.chars().take(preview_len).collect();
+        preview.push_str(&format!(
+            "\n\n... [output was {} bytes; full result saved to {}]",
+            content.len(),
+            path.display()
+        ));
+        let mut output = ToolOutput::text(preview);
+        output.metadata.bytes = Some(content.len());
+        output.metadata.truncated = Some(true);
+        output.metadata.spill_path = Some(path.display().to_string());
+        Ok(output)
     }
 
     /// Resolve a path, enforcing the sandbox when enabled.
@@ -103,10 +258,53 @@ impl ToolContext {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImageAttachment {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SkillActivation {
+    pub allowed_tools: Vec<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OutputMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spill_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+impl OutputMetadata {
+    pub fn as_json(&self) -> Value {
+        serde_json::json!({
+            "exit_code": self.exit_code,
+            "bytes": self.bytes,
+            "truncated": self.truncated,
+            "spill_path": self.spill_path,
+            "duration_ms": self.duration_ms,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ToolOutput {
     pub content: String,
     /// Unified diff produced by a mutating tool, for the Phase 3 diff pane.
     pub diff: Option<String>,
+    pub attachments: Vec<ImageAttachment>,
+    /// One-turn skill activation (tool allowlist/model override).
+    pub activation: Option<SkillActivation>,
+    /// Structured machine-readable details for `run --output-format json`.
+    pub metadata: OutputMetadata,
 }
 
 impl ToolOutput {
@@ -114,11 +312,34 @@ impl ToolOutput {
         Self {
             content: content.into(),
             diff: None,
+            attachments: Vec::new(),
+            activation: None,
+            metadata: OutputMetadata::default(),
         }
     }
 
     pub fn with_diff(mut self, diff: impl Into<String>) -> Self {
         self.diff = Some(diff.into());
+        self
+    }
+
+    pub fn with_image(mut self, image: ImageAttachment) -> Self {
+        self.attachments.push(image);
+        self
+    }
+
+    pub fn with_activation(mut self, activation: SkillActivation) -> Self {
+        self.activation = Some(activation);
+        self
+    }
+
+    pub fn with_exit_code(mut self, code: i64) -> Self {
+        self.metadata.exit_code = Some(code);
+        self
+    }
+
+    pub fn with_truncated(mut self, truncated: bool) -> Self {
+        self.metadata.truncated = Some(truncated);
         self
     }
 }
@@ -132,7 +353,73 @@ pub trait Tool: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// True when the tool can change files or system state.
+    fn mutates(&self) -> bool {
+        !self.read_only()
+    }
+    /// True when concurrent invocation is safe (independent reads, no
+    /// prompts, no shared mutable state).
+    fn concurrency_safe(&self) -> bool {
+        self.read_only()
+    }
+    /// Coarse grouping for docs, config, and result schemas.
+    fn category(&self) -> ToolCategory {
+        category_for(self.name())
+    }
+    /// Optional usage examples shown in generated tool docs.
+    fn examples(&self) -> &'static [&'static str] {
+        &[]
+    }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCategory {
+    Filesystem,
+    Search,
+    Shell,
+    Git,
+    Web,
+    Diagnostics,
+    Agent,
+    Other,
+}
+
+impl ToolCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolCategory::Filesystem => "filesystem",
+            ToolCategory::Search => "search",
+            ToolCategory::Shell => "shell",
+            ToolCategory::Git => "git",
+            ToolCategory::Web => "web",
+            ToolCategory::Diagnostics => "diagnostics",
+            ToolCategory::Agent => "agent",
+            ToolCategory::Other => "other",
+        }
+    }
+}
+
+fn category_for(name: &str) -> ToolCategory {
+    match name {
+        "read_file" | "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "list_dir"
+        | "read_media" => ToolCategory::Filesystem,
+        "grep" | "glob" => ToolCategory::Search,
+        "run_shell" | "process_output" | "process_stop" | "test_runner" => ToolCategory::Shell,
+        "git_status" | "git_diff" | "git_log" | "git_show" | "git_blame" | "git_commit"
+        | "git_branch" | "git_pr" => ToolCategory::Git,
+        "web_fetch" | "web_search" => ToolCategory::Web,
+        "lsp_diagnostics"
+        | "lsp_definition"
+        | "lsp_references"
+        | "lsp_document_symbols"
+        | "lsp_workspace_symbols"
+        | "lsp_rename" => ToolCategory::Diagnostics,
+        "task" | "task_dag" | "skill" | "ask_user" | "todo_write" | "todo_read" => {
+            ToolCategory::Agent
+        }
+        _ => ToolCategory::Other,
+    }
 }
 
 /// All tools available to the agent.
@@ -143,20 +430,82 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     /// Registry with every built-in tool.
+    #[cfg(test)]
     pub fn with_defaults() -> Self {
+        Self::for_config(&crate::config::Config::default())
+    }
+
+    /// Registry honoring config-gated tools (`web_search`, `lsp_diagnostics`).
+    pub fn for_config(config: &crate::config::Config) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        Self::for_config_at(config, &cwd)
+    }
+
+    /// Registry with plugins loaded from `cwd/.palicode/plugins`.
+    pub fn for_config_at(config: &crate::config::Config, cwd: &std::path::Path) -> Self {
         let mut registry = Self::default();
         registry.register(fs::ReadFile);
         registry.register(fs::WriteFile);
         registry.register(fs::EditFile);
+        registry.register(fs::MultiEdit);
         registry.register(fs::ApplyPatch);
         registry.register(fs::ListDir);
+        registry.register(media::ReadMedia);
+        registry.register(ask::AskUserTool);
         registry.register(shell::RunShell);
+        registry.register(test::TestRunner);
+        registry.register(background::ProcessOutputTool);
+        registry.register(background::ProcessStopTool);
         registry.register(search::Grep);
         registry.register(search::Glob);
         registry.register(git::GitStatus);
         registry.register(git::GitDiff);
+        registry.register(git::GitLog);
+        registry.register(git::GitShow);
+        registry.register(git::GitBlame);
+        registry.register(git::GitCommit);
+        registry.register(git::GitBranch);
+        registry.register(git::GitPr);
+        registry.register(web::WebFetch);
+        if config.web.search.enabled {
+            registry.register(web::WebSearch);
+        }
+        if config.lsp.is_enabled() {
+            registry.register(lsp::LspDiagnostics);
+            registry.register(lsp::LspDefinition);
+            registry.register(lsp::LspReferences);
+            registry.register(lsp::LspDocumentSymbols);
+            registry.register(lsp::LspWorkspaceSymbols);
+            registry.register(lsp::LspRename);
+        }
+        if !config.mcp.servers.is_empty() {
+            registry.register(mcp::ListMcpResources);
+            registry.register(mcp::ReadMcpResource);
+            registry.register(mcp::ListMcpTools);
+            registry.register(mcp::CallMcpTool);
+            registry.register(mcp::ListMcpPrompts);
+            registry.register(mcp::GetMcpPrompt);
+        }
+        registry.register(crate::skills::SkillTool);
         registry.register(task::TaskTool);
         registry.register(task::TaskDagTool);
+        registry.register(todo::TodoWrite);
+        registry.register(todo::TodoRead);
+        let plugins = crate::plugins::PluginRegistry::load(cwd, config.project_trusted);
+        for runtime in plugins.runtimes() {
+            for spec in runtime.tools().to_vec() {
+                registry.register(crate::plugins::PluginTool::new(runtime.clone(), spec));
+            }
+        }
+        // Per-tool disable switches remove the tool from the registry.
+        registry.tools.retain(|name, _| {
+            config
+                .tools
+                .overrides
+                .get(*name)
+                .and_then(|over| over.enabled)
+                .unwrap_or(true)
+        });
         registry
     }
 
@@ -166,6 +515,61 @@ impl ToolRegistry {
             .tools
             .iter()
             .filter(|(name, tool)| **name != "task" && **name != "task_dag" && tool.read_only())
+            .map(|(name, tool)| (*name, Arc::clone(tool)))
+            .collect();
+        Self { tools }
+    }
+
+    /// Registry restricted to an explicit tool allowlist. Unknown names are
+    /// ignored so an agent definition cannot register arbitrary behavior.
+    pub fn subset(&self, names: &[String]) -> Self {
+        let wanted: std::collections::HashSet<String> = names
+            .iter()
+            .map(|name| {
+                let base = name.split('(').next().unwrap_or(name).trim();
+                match base.to_ascii_lowercase().as_str() {
+                    "bash" | "shell" => "run_shell".to_string(),
+                    "read" => "read_file".to_string(),
+                    "write" => "write_file".to_string(),
+                    "edit" => "edit_file".to_string(),
+                    "multiedit" => "multi_edit".to_string(),
+                    "patch" => "apply_patch".to_string(),
+                    "webfetch" => "web_fetch".to_string(),
+                    other => other.to_string(),
+                }
+            })
+            .collect();
+        if wanted.contains("*") {
+            return self.clone();
+        }
+        let tools = self
+            .tools
+            .iter()
+            .filter(|(name, _)| wanted.contains(**name))
+            .map(|(name, tool)| (*name, Arc::clone(tool)))
+            .collect();
+        Self { tools }
+    }
+
+    /// Remove explicitly disallowed tools.
+    pub fn without(&self, names: &[String]) -> Self {
+        let denied: std::collections::HashSet<String> = names
+            .iter()
+            .map(|name| {
+                let base = name.split('(').next().unwrap_or(name).trim();
+                match base.to_ascii_lowercase().as_str() {
+                    "bash" | "shell" => "run_shell".to_string(),
+                    "read" => "read_file".to_string(),
+                    "write" => "write_file".to_string(),
+                    "edit" => "edit_file".to_string(),
+                    other => other.to_string(),
+                }
+            })
+            .collect();
+        let tools = self
+            .tools
+            .iter()
+            .filter(|(name, _)| !denied.contains(**name))
             .map(|(name, tool)| (*name, Arc::clone(tool)))
             .collect();
         Self { tools }
@@ -200,10 +604,64 @@ impl ToolRegistry {
             bail!("arguments for tool '{name}' must be a JSON object");
         }
 
-        debug!(tool = name, args = %crate::util::text::one_line(&args.to_string(), 300), "tool start");
+        debug!(
+            tool = name,
+            args = %crate::redact::redact(&crate::util::text::one_line(&args.to_string(), 300)),
+            "tool start"
+        );
+        let format_args = args.clone();
         let started = Instant::now();
-        let result = tool.execute(args, ctx).await;
+        let over = ctx.tool_overrides.get(name);
+        let mut result = match over.and_then(|over| over.timeout_secs) {
+            Some(seconds) => {
+                let limit = Duration::from_secs(seconds.max(1));
+                match tokio::time::timeout(limit, tool.execute(args, ctx)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "tool '{name}' timed out after {}s (tools.overrides.{name}.timeout_secs)",
+                        limit.as_secs()
+                    )),
+                }
+            }
+            None => tool.execute(args, ctx).await,
+        };
+        let max_output = over
+            .and_then(|over| over.output_cap_bytes)
+            .unwrap_or(ctx.max_output_bytes);
+        if result.is_ok() {
+            let warnings = run_formatters(name, &format_args, ctx).await;
+            if !warnings.is_empty()
+                && let Ok(output) = &mut result
+            {
+                for warning in warnings {
+                    output.content.push_str("\n[formatter] ");
+                    output.content.push_str(&warning);
+                }
+            }
+        }
+        if let Ok(output) = &result
+            && output.content.len() > max_output
+            && output.attachments.is_empty()
+        {
+            match ctx.spill_output(name, &output.content) {
+                Ok(spilled) => {
+                    let mut spilled = spilled;
+                    spilled.diff = output.diff.clone();
+                    spilled.attachments = output.attachments.clone();
+                    spilled.activation = output.activation.clone();
+                    result = Ok(spilled);
+                }
+                Err(err) => {
+                    warn!(tool = name, error = %err, "cannot spill large tool output");
+                }
+            }
+        }
         let elapsed = started.elapsed();
+        if let Ok(output) = &mut result {
+            output.metadata.bytes.get_or_insert(output.content.len());
+            output.metadata.duration_ms =
+                Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        }
 
         match &result {
             Ok(output) => debug!(
@@ -224,6 +682,98 @@ impl ToolRegistry {
 }
 
 // -- argument helpers -------------------------------------------------------
+
+/// Run configured formatters for files changed by `tool`. Returns warnings for
+/// failed formatters; successful runs are silent.
+async fn run_formatters(tool: &str, args: &Value, ctx: &ToolContext) -> Vec<String> {
+    let config = &ctx.formatters;
+    if !config.enabled || config.rules.is_empty() {
+        return Vec::new();
+    }
+    let paths = match tool {
+        "edit_file" | "write_file" | "multi_edit" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| ctx.resolve(path).ok())
+            .into_iter()
+            .collect::<Vec<_>>(),
+        "apply_patch" => {
+            let Some(patch) = args.get("patch").and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            match crate::tools::patch::parse_unified_patch(patch) {
+                Ok(files) => files
+                    .into_iter()
+                    .filter_map(|file| file.new_path)
+                    .filter_map(|path| ctx.resolve(&path).ok())
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+
+    let mut warnings = Vec::new();
+    for path in paths {
+        let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+            continue;
+        };
+        for rule in &config.rules {
+            let matches = rule
+                .extensions
+                .iter()
+                .any(|ext| ext.trim_start_matches('.').eq_ignore_ascii_case(extension));
+            if !matches || rule.command.trim().is_empty() {
+                continue;
+            }
+            let quoted = shell_quote(&path.display().to_string());
+            let script = if rule.command.contains("{file}") {
+                rule.command.replace("{file}", &quoted)
+            } else {
+                format!("{} {}", rule.command.trim(), quoted)
+            };
+            let mut command = tokio::process::Command::new(&ctx.shell);
+            command
+                .arg("-c")
+                .arg(&script)
+                .current_dir(&ctx.cwd)
+                .kill_on_drop(true);
+            let timeout = Duration::from_secs(
+                rule.timeout_secs
+                    .unwrap_or(config.timeout_secs)
+                    .clamp(1, 600),
+            );
+            match tokio::time::timeout(timeout, command.output()).await {
+                Ok(Ok(output)) if output.status.success() => {}
+                Ok(Ok(output)) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    warnings.push(format!(
+                        "{} failed for {}: {}",
+                        rule.command,
+                        path.display(),
+                        stderr.trim().chars().take(300).collect::<String>()
+                    ));
+                }
+                Ok(Err(err)) => warnings.push(format!(
+                    "{} could not run for {}: {err}",
+                    rule.command,
+                    path.display()
+                )),
+                Err(_) => warnings.push(format!(
+                    "{} timed out after {}s for {}",
+                    rule.command,
+                    timeout.as_secs(),
+                    path.display()
+                )),
+            }
+        }
+    }
+    warnings
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
 
 pub fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
@@ -286,12 +836,74 @@ mod tests {
             "glob",
             "git_status",
             "git_diff",
+            "git_log",
+            "git_show",
+            "git_blame",
+            "ask_user",
+            "test_runner",
             "task",
             "task_dag",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
         assert_eq!(registry.specs().len(), names.len());
+        assert!(names.contains(&"web_fetch"));
+        assert!(!names.contains(&"web_search"));
+    }
+
+    #[tokio::test]
+    async fn registry_attaches_output_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::from_config(dir.path(), &ToolsConfig::default()).unwrap();
+        let registry = ToolRegistry::with_defaults();
+        let output = registry
+            .execute("run_shell", serde_json::json!({"command": "exit 4"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(output.metadata.exit_code, Some(4));
+        assert!(output.metadata.duration_ms.unwrap_or(0) <= 5_000);
+        assert!(output.metadata.bytes.unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_grep_spills_to_a_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..40 {
+            std::fs::write(
+                dir.path().join(format!("file{index}.txt")),
+                format!("needle {index} {}\n", "x".repeat(80)),
+            )
+            .unwrap();
+        }
+        let mut ctx = ToolContext::from_config(dir.path(), &ToolsConfig::default()).unwrap();
+        ctx.max_output_bytes = 400;
+        ctx.session_id = "spill-test".to_string();
+        ctx.spill_root = dir.path().join("spill");
+        let registry = ToolRegistry::with_defaults();
+        let output = registry
+            .execute(
+                "grep",
+                serde_json::json!({"pattern": "needle", "max_results": 100}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("full result saved to"));
+        let spill_dir = ctx.spill_root.join("spill-test");
+        let entries: Vec<_> = std::fs::read_dir(&spill_dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        let saved = std::fs::read_to_string(entries[0].path()).unwrap();
+        assert!(saved.contains("needle 39"));
+    }
+
+    #[test]
+    fn subset_honors_agent_tool_allowlists() {
+        let registry = ToolRegistry::with_defaults();
+        let subset = registry.subset(&["read_file".to_string(), "Bash".to_string()]);
+        assert!(subset.get("read_file").is_some());
+        assert!(subset.get("run_shell").is_some());
+        assert!(subset.get("write_file").is_none());
+        assert!(subset.get("task").is_none());
     }
 
     #[test]
@@ -315,5 +927,111 @@ mod tests {
 
         let bad = serde_json::json!({"n": -1});
         assert!(optional_u64(&bad, "n").is_err());
+    }
+
+    #[test]
+    fn trait_categories_and_safety_flags() {
+        let registry = ToolRegistry::with_defaults();
+        let grep = registry.get("grep").unwrap();
+        assert!(grep.read_only());
+        assert!(grep.concurrency_safe());
+        assert!(!grep.mutates());
+        assert_eq!(grep.category(), ToolCategory::Search);
+
+        let write = registry.get("write_file").unwrap();
+        assert!(write.mutates());
+        assert!(!write.concurrency_safe());
+        assert_eq!(write.category(), ToolCategory::Filesystem);
+        assert_eq!(write.examples(), &[] as &[&str]);
+    }
+
+    #[tokio::test]
+    async fn per_tool_overrides_disable_and_cap_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.tools.overrides.insert(
+            "grep".to_string(),
+            crate::config::ToolOverride {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        config.tools.overrides.insert(
+            "glob".to_string(),
+            crate::config::ToolOverride {
+                output_cap_bytes: Some(80),
+                ..Default::default()
+            },
+        );
+        config.tools.overrides.insert(
+            "run_shell".to_string(),
+            crate::config::ToolOverride {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+        );
+
+        let registry = ToolRegistry::for_config(&config);
+        assert!(
+            registry.get("grep").is_none(),
+            "disabled tool still registered"
+        );
+        assert!(registry.get("glob").is_some());
+
+        let mut ctx =
+            ToolContext::from_config(dir.path(), &crate::config::ToolsConfig::default()).unwrap();
+        ctx.tool_overrides = config.tools.overrides.clone();
+        ctx.spill_root = dir.path().join("spill");
+        ctx.session_id = "cap-test".to_string();
+        for index in 0..30 {
+            std::fs::write(dir.path().join(format!("f{index}.txt")), "x\n").unwrap();
+        }
+
+        let capped = registry
+            .execute(
+                "glob",
+                serde_json::json!({"pattern": "**/*.txt", "limit": 30}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(capped.metadata.truncated, Some(true));
+        assert!(capped.metadata.spill_path.is_some());
+
+        let timed = registry
+            .execute("run_shell", serde_json::json!({"command": "sleep 5"}), &ctx)
+            .await;
+        let err = timed.unwrap_err().to_string();
+        assert!(err.contains("timed out"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runs_configured_formatter_after_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.tools.formatters = crate::config::FormattersConfig {
+            enabled: true,
+            timeout_secs: 5,
+            rules: vec![crate::config::FormatterRule {
+                extensions: vec!["txt".to_string()],
+                command: "printf 'formatted' > {file}".to_string(),
+                timeout_secs: None,
+            }],
+        };
+        let registry = ToolRegistry::for_config(&config);
+        let ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
+        registry
+            .execute(
+                "write_file",
+                serde_json::json!({"path": "a.txt", "content": "original"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "formatted"
+        );
     }
 }

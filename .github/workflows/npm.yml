@@ -1,0 +1,50 @@
+name: npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag (for example v0.6.3)
+        required: true
+      dry_run:
+        description: Pack and validate without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          version="${{ github.event.release.tag_name || github.event.inputs.version }}"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Build and validate package
+        run: |
+          scripts/package-npm.sh "${{ steps.version.outputs.value }}" dist
+      - name: Publish dry run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          npm publish dist/*.tgz --dry-run --access public
+      - name: Publish
+        if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN is not configured" >&2
+            exit 1
+          fi
+          npm publish dist/*.tgz --access public

@@ -7,6 +7,7 @@
 use crate::agent::plan::{Plan, StepStatus};
 use crate::provider::types::Role;
 use crate::provider::{Message, ToolCall};
+use crate::tools::todo::TodoItem;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,26 @@ impl SessionRecord {
     pub fn interrupted(&self) -> bool {
         self.status == SESSION_INTERRUPTED
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub role: String,
+    pub seq: i64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCandidate {
+    pub id: i64,
+    pub project: String,
+    pub kind: String,
+    pub content: String,
+    pub source_session: Option<String>,
+    pub created_at: i64,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +128,22 @@ impl StateStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Delete sessions older than `cutoff` (Unix seconds). Returns the count.
+    pub fn purge_sessions_before(&self, cutoff: i64) -> Result<usize> {
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM sessions WHERE updated_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn purge_all_sessions(&self) -> Result<usize> {
+        let connection = self.lock()?;
+        let deleted = connection.execute("DELETE FROM sessions", [])?;
+        Ok(deleted)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -210,6 +247,67 @@ impl StateStore {
             .context("cannot read session")
     }
 
+    /// Copy a session's messages, plan, and todos into a new session.
+    pub fn fork_session(&self, source_id: &str, title: Option<&str>) -> Result<SessionRecord> {
+        let source = self
+            .get_session(source_id)?
+            .with_context(|| format!("unknown session '{source_id}'"))?;
+        let now = now_epoch();
+        let fork = SessionRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{} (fork)", source.title)),
+            provider: source.provider.clone(),
+            model: source.model.clone(),
+            cwd: source.cwd.clone(),
+            status: SESSION_ACTIVE.to_string(),
+            turns: source.turns,
+            created_at: now,
+            updated_at: now,
+        };
+
+        {
+            let mut connection = self.lock()?;
+            let transaction = connection.transaction()?;
+            transaction.execute(
+                "INSERT INTO sessions
+                    (id, title, provider, model, cwd, status, turns, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    fork.id,
+                    fork.title,
+                    fork.provider,
+                    fork.model,
+                    fork.cwd,
+                    fork.status,
+                    fork.turns as i64,
+                    fork.created_at,
+                    fork.updated_at,
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO messages
+                    (session_id, seq, role, content, tool_calls, tool_call_id)
+                 SELECT ?1, seq, role, content, tool_calls, tool_call_id
+                 FROM messages WHERE session_id=?2 ORDER BY seq",
+                params![fork.id, source_id],
+            )?;
+            transaction.commit()?;
+        }
+
+        if let Some(plan) = self.load_plan(source_id)? {
+            self.save_plan(&fork.id, &plan)?;
+        }
+        let todos = self.load_todos(source_id)?;
+        if !todos.is_empty() {
+            self.save_todos(&fork.id, &todos)?;
+        }
+        Ok(fork)
+    }
+
     /// Mark sessions left `active` by a crash in this project as interrupted.
     pub fn mark_active_interrupted_for_cwd(&self, cwd: &str) -> Result<Vec<SessionRecord>> {
         {
@@ -255,6 +353,7 @@ impl StateStore {
         for (seq, message) in messages.iter().enumerate() {
             let tool_calls =
                 serde_json::to_string(&message.tool_calls).context("cannot encode tool calls")?;
+            let content = message.content.as_deref().map(crate::redact::redact);
             transaction.execute(
                 "INSERT INTO messages
                     (session_id, seq, role, content, tool_calls, tool_call_id)
@@ -263,8 +362,8 @@ impl StateStore {
                     session_id,
                     seq as i64,
                     message.role.as_str(),
-                    message.content,
-                    tool_calls,
+                    content,
+                    crate::redact::redact(&tool_calls),
                     message.tool_call_id,
                 ],
             )?;
@@ -315,6 +414,7 @@ impl StateStore {
             messages.push(Message {
                 role,
                 content,
+                images: Vec::new(),
                 tool_calls,
                 tool_call_id,
             });
@@ -367,6 +467,146 @@ impl StateStore {
         transaction.execute("DELETE FROM tasks WHERE session_id=?1", params![session_id])?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Full-text-ish search over stored messages for one project.
+    pub fn search_messages(
+        &self,
+        cwd: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageSearchHit>> {
+        let connection = self.lock()?;
+        let pattern = format!("%{}%", query.trim());
+        let mut statement = connection.prepare(
+            "SELECT m.session_id, s.title, m.role, m.seq, m.content
+             FROM messages m JOIN sessions s ON s.id = m.session_id
+             WHERE s.cwd = ?1 AND m.content LIKE ?2
+             ORDER BY m.id DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![cwd, pattern, limit as i64], |row| {
+            Ok(MessageSearchHit {
+                session_id: row.get(0)?,
+                title: row.get(1)?,
+                role: row.get(2)?,
+                seq: row.get(3)?,
+                content: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("cannot search messages")
+    }
+
+    /// Store a candidate fact, returning false when it is a duplicate.
+    pub fn add_memory_candidate(
+        &self,
+        project: &str,
+        kind: &str,
+        content: &str,
+        source_session: Option<&str>,
+    ) -> Result<bool> {
+        let fingerprint = crate::autolearn::normalize(content);
+        if fingerprint.is_empty() {
+            return Ok(false);
+        }
+        let connection = self.lock()?;
+        let inserted = connection.execute(
+            "INSERT OR IGNORE INTO memories
+                (project, kind, content, fingerprint, source_session, created_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
+            params![
+                project,
+                kind,
+                content.trim(),
+                fingerprint,
+                source_session,
+                now_epoch()
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn list_memory_candidates(
+        &self,
+        project: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<MemoryCandidate>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, project, kind, content, source_session, created_at, status
+             FROM memories
+             WHERE project=?1 AND (?2 IS NULL OR status=?2)
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![project, status], |row| {
+            Ok(MemoryCandidate {
+                id: row.get(0)?,
+                project: row.get(1)?,
+                kind: row.get(2)?,
+                content: row.get(3)?,
+                source_session: row.get(4)?,
+                created_at: row.get(5)?,
+                status: row.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("cannot read memory candidates")
+    }
+
+    pub fn set_memory_status(&self, id: i64, status: &str) -> Result<bool> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE memories SET status=?2 WHERE id=?1",
+            params![id, status],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn count_pending_memories(&self, project: &str) -> Result<usize> {
+        let connection = self.lock()?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM memories WHERE project=?1 AND status='pending'",
+            params![project],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    pub fn save_todos(&self, session_id: &str, todos: &[TodoItem]) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute("DELETE FROM todos WHERE session_id=?1", params![session_id])?;
+        for (index, todo) in todos.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO todos (session_id, idx, content, status, active_form)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_id,
+                    index as i64,
+                    todo.content,
+                    todo.status,
+                    todo.active_form,
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn load_todos(&self, session_id: &str) -> Result<Vec<TodoItem>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT content, status, active_form FROM todos WHERE session_id=?1 ORDER BY idx",
+        )?;
+        let rows = statement.query_map(params![session_id], |row| {
+            Ok(TodoItem {
+                content: row.get(0)?,
+                status: row.get(1)?,
+                active_form: row.get(2)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("cannot read todos")
     }
 
     pub fn load_plan(&self, session_id: &str) -> Result<Option<Plan>> {
@@ -524,6 +764,42 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         )?;
         debug!(version = 1, "applied state database migration");
     }
+    if version < 2 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS todos (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                idx INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                active_form TEXT,
+                PRIMARY KEY (session_id, idx)
+            );
+            PRAGMA user_version = 2;
+            "#,
+        )?;
+        debug!(version = 2, "applied state database migration");
+    }
+    if version < 3 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                source_session TEXT,
+                created_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                UNIQUE(project, fingerprint)
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project, status);
+            PRAGMA user_version = 3;
+            "#,
+        )?;
+        debug!(version = 3, "applied state database migration");
+    }
     Ok(())
 }
 
@@ -637,6 +913,86 @@ mod tests {
     }
 
     #[test]
+    fn memory_candidates_dedupe_and_transition() {
+        let (store, _dir) = store();
+        assert!(
+            store
+                .add_memory_candidate("/tmp/work", "note", "Always use rustfmt", None)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .add_memory_candidate("/tmp/work", "turn", "- always   use RUSTFMT", Some("s"))
+                .unwrap()
+        );
+        let candidates = store
+            .list_memory_candidates("/tmp/work", Some("pending"))
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].content, "Always use rustfmt");
+        assert_eq!(store.count_pending_memories("/tmp/work").unwrap(), 1);
+        assert!(store.set_memory_status(candidates[0].id, "merged").unwrap());
+        assert_eq!(store.count_pending_memories("/tmp/work").unwrap(), 0);
+        assert_eq!(
+            store
+                .list_memory_candidates("/tmp/work", Some("merged"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fork_copies_messages_plan_and_todos() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("source", SESSION_ACTIVE))
+            .unwrap();
+        let messages = vec![
+            Message::user("first"),
+            Message::assistant(Some("answer".to_string()), Vec::new()),
+        ];
+        store
+            .save_checkpoint("source", &messages, "turn_end")
+            .unwrap();
+        let plan = Plan {
+            title: "Plan".to_string(),
+            goal: "goal".to_string(),
+            steps: vec![PlanStep {
+                description: "step".to_string(),
+                files: vec!["src/main.rs".to_string()],
+                risk: Risk::Low,
+                status: StepStatus::Pending,
+            }],
+            notes: None,
+        };
+        store.save_plan("source", &plan).unwrap();
+        let todos = vec![TodoItem {
+            content: "task".to_string(),
+            status: "pending".to_string(),
+            active_form: None,
+        }];
+        store.save_todos("source", &todos).unwrap();
+
+        let fork = store.fork_session("source", Some("Fork title")).unwrap();
+        assert_ne!(fork.id, "source");
+        assert_eq!(fork.title, "Fork title");
+        assert_eq!(fork.turns, 2);
+        let forked_messages = store.load_messages(&fork.id).unwrap();
+        assert_eq!(forked_messages.len(), messages.len());
+        for (left, right) in forked_messages.iter().zip(messages.iter()) {
+            assert_eq!(left.role, right.role);
+            assert_eq!(left.content, right.content);
+        }
+        assert_eq!(store.load_plan(&fork.id).unwrap().unwrap().title, "Plan");
+        assert_eq!(store.load_todos(&fork.id).unwrap(), todos);
+
+        // The fork is independent: clearing the source leaves the fork intact.
+        store.clear_plan("source").unwrap();
+        assert!(store.load_plan(&fork.id).unwrap().is_some());
+    }
+
+    #[test]
     fn checkpoints_round_trip_messages() {
         let (store, _dir) = store();
         store
@@ -668,6 +1024,52 @@ mod tests {
             .save_checkpoint("s", &messages[..2], "turn_end")
             .unwrap();
         assert_eq!(store.load_messages("s").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn todos_round_trip() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("s", SESSION_ACTIVE))
+            .unwrap();
+        let todos = vec![
+            TodoItem {
+                content: "first".to_string(),
+                status: "completed".to_string(),
+                active_form: None,
+            },
+            TodoItem {
+                content: "second".to_string(),
+                status: "in_progress".to_string(),
+                active_form: Some("working on second".to_string()),
+            },
+        ];
+        store.save_todos("s", &todos).unwrap();
+        assert_eq!(store.load_todos("s").unwrap(), todos);
+        store.save_todos("s", &[]).unwrap();
+        assert!(store.load_todos("s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn searches_messages_across_sessions() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("s", SESSION_ACTIVE))
+            .unwrap();
+        let messages = vec![
+            Message::user("find the needle in this haystack"),
+            Message::assistant(Some("here is the needle".to_string()), Vec::new()),
+        ];
+        store.save_checkpoint("s", &messages, "turn_end").unwrap();
+        let hits = store.search_messages("/tmp/work", "needle", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.title == "Test session"));
+        assert!(
+            store
+                .search_messages("/tmp/work", "absent", 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

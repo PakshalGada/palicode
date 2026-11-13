@@ -1,0 +1,31 @@
+{
+  "name": "@pakshal/palicode",
+  "version": "0.6.3",
+  "description": "Fast, provider-agnostic terminal coding agent",
+  "license": "MIT",
+  "homepage": "https://github.com/PakshalGada/palicode",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PakshalGada/palicode.git"
+  },
+  "bin": {
+    "palicode": "bin/palicode.js"
+  },
+  "files": [
+    "bin/palicode.js",
+    "install.js",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "coding-agent",
+    "cli",
+    "terminal",
+    "ai"
+  ]
+}

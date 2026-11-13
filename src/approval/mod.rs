@@ -12,9 +12,7 @@
 pub mod path;
 pub mod shell;
 
-use crate::config::{
-    ApprovalMode, PermissionAction, PermissionRule, PermissionsConfig,
-};
+use crate::config::{ApprovalMode, PermissionAction, PermissionRule, PermissionsConfig};
 use crate::util::text::one_line;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -144,10 +142,6 @@ impl PermissionEngine {
         self.mode = mode;
     }
 
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
-    }
-
     pub fn add_rule(&mut self, rule: PermissionRule) {
         let description = match &rule.pattern {
             Some(pattern) => format!("tool='{}' pattern='{}'", rule.tool, pattern),
@@ -160,7 +154,9 @@ impl PermissionEngine {
                 action: rule.action,
                 description,
             }),
-            Err(err) => warn!(error = %err, rule = %description, "ignoring invalid permission rule"),
+            Err(err) => {
+                warn!(error = %err, rule = %description, "ignoring invalid permission rule")
+            }
         }
     }
 
@@ -211,34 +207,48 @@ impl PermissionEngine {
 
         if self.mode == ApprovalMode::Plan && !effective_read_only {
             return Decision::Deny(
-                "plan mode is read-only; approve the plan before mutating the workspace".to_string(),
+                "plan mode is read-only; approve the plan before mutating the workspace"
+                    .to_string(),
             );
         }
 
         // Deny always wins.
-        if let Some(rule) = self
-            .rules
-            .iter()
-            .find(|rule| rule.action == PermissionAction::Deny && rule.matches(tool, args, &self.cwd, analysis.as_ref()))
-        {
+        if let Some(rule) = self.rules.iter().find(|rule| {
+            rule.action == PermissionAction::Deny
+                && rule.matches(tool, args, &self.cwd, analysis.as_ref())
+        }) {
             return Decision::Deny(format!("denied by permission rule ({})", rule.description));
         }
 
         // Explicit ask rules are next.
-        if let Some(rule) = self
-            .rules
-            .iter()
-            .find(|rule| rule.action == PermissionAction::Ask && rule.matches(tool, args, &self.cwd, analysis.as_ref()))
-        {
-            return Decision::Ask(format!(
+        if let Some(rule) = self.rules.iter().find(|rule| {
+            rule.action == PermissionAction::Ask
+                && rule.matches(tool, args, &self.cwd, analysis.as_ref())
+        }) {
+            let reason = format!(
                 "approval required by permission rule ({})",
                 rule.description
-            ));
+            );
+            return match self.mode {
+                ApprovalMode::DontAsk => {
+                    Decision::Deny(format!("{reason}; mode 'dont-ask' forbids prompting"))
+                }
+                ApprovalMode::BypassPermissions => Decision::Allow,
+                _ => Decision::Ask(reason),
+            };
         }
+
+        let dynamic = analysis.as_ref().is_some_and(|analysis| {
+            analysis
+                .segments
+                .iter()
+                .any(|segment| shell::has_dynamic(&segment.command))
+        });
 
         // Compound shell commands need an allow rule for every non-read-only
         // segment. This prevents a narrow allow rule from blessing extra work.
-        if let Some(analysis) = &analysis
+        if !dynamic
+            && let Some(analysis) = &analysis
             && analysis.segments.len() > 1
         {
             let mut all_allowed = true;
@@ -258,10 +268,11 @@ impl PermissionEngine {
             if all_allowed {
                 return Decision::Allow;
             }
-        } else if self
-            .rules
-            .iter()
-            .any(|rule| rule.action == PermissionAction::Allow && rule.matches(tool, args, &self.cwd, analysis.as_ref()))
+        } else if !dynamic
+            && self.rules.iter().any(|rule| {
+                rule.action == PermissionAction::Allow
+                    && rule.matches(tool, args, &self.cwd, analysis.as_ref())
+            })
         {
             return Decision::Allow;
         }
@@ -346,6 +357,9 @@ fn shell_glob(pattern: &str) -> String {
     let pattern = pattern.trim();
     if let Some(prefix) = pattern.strip_suffix(":*") {
         format!("{prefix}*")
+    } else if let Some(prefix) = pattern.strip_suffix(" *") {
+        // `npm test *` means "npm test, with optional arguments".
+        format!("{prefix}*")
     } else if pattern == "*" || pattern.contains('*') || pattern.contains('?') {
         pattern.to_string()
     } else {
@@ -368,13 +382,19 @@ fn canonical_tool(tool: &str) -> String {
         "bash" | "shell" | "run_shell" | "run-bash" => "run_shell".to_string(),
         "read" | "read_file" | "readfile" => "read_file".to_string(),
         "write" | "write_file" | "writefile" => "write_file".to_string(),
-        "edit" | "edit_file" | "editfile" | "multiedit" => "edit_file".to_string(),
+        "edit" | "edit_file" | "editfile" => "edit_file".to_string(),
         "patch" | "apply_patch" => "apply_patch".to_string(),
         "glob" => "glob".to_string(),
         "grep" | "search" => "grep".to_string(),
         "ls" | "list" | "list_dir" => "list_dir".to_string(),
         "git_status" => "git_status".to_string(),
         "git_diff" => "git_diff".to_string(),
+        "webfetch" | "web_fetch" | "fetch" => "web_fetch".to_string(),
+        "websearch" | "web_search" | "search_web" => "web_search".to_string(),
+        "lsp" | "diagnostics" => "lsp_diagnostics".to_string(),
+        "multi_edit" | "multiedit" => "multi_edit".to_string(),
+        "process_output" | "bash_output" => "process_output".to_string(),
+        "process_stop" | "kill_shell" => "process_stop".to_string(),
         other => other.to_string(),
     }
 }
@@ -395,8 +415,10 @@ fn is_path_tool(tool: &str) -> bool {
     matches!(
         tool,
         "read_file"
+            | "read_media"
             | "write_file"
             | "edit_file"
+            | "multi_edit"
             | "apply_patch"
             | "list_dir"
             | "grep"
@@ -407,7 +429,10 @@ fn is_path_tool(tool: &str) -> bool {
 }
 
 fn is_file_mutation(tool: &str) -> bool {
-    matches!(tool, "write_file" | "edit_file" | "apply_patch")
+    matches!(
+        tool,
+        "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+    )
 }
 
 /// A human-meaningful subject for approval prompts and legacy rules.
@@ -434,8 +459,8 @@ pub fn subjects_for(tool: &str, args: &Value) -> Vec<String> {
                 subjects.push(cwd);
             }
         }
-        "write_file" | "edit_file" | "read_file" | "list_dir" | "grep" | "glob" | "git_diff"
-        | "git_status" => {
+        "write_file" | "edit_file" | "read_file" | "read_media" | "list_dir" | "grep" | "glob"
+        | "git_diff" | "git_status" => {
             subjects.push(string("path").unwrap_or_else(|| ".".to_string()));
         }
         "apply_patch" => {
@@ -473,6 +498,27 @@ pub fn subjects_for(tool: &str, args: &Value) -> Vec<String> {
                 subjects.push(one_line(&prompt, 200));
             }
         }
+        "web_fetch" => {
+            if let Some(url) = string("url") {
+                subjects.push(url.clone());
+                if let Ok(parsed) = reqwest::Url::parse(&url)
+                    && let Some(host) = parsed.host_str()
+                {
+                    subjects.push(host.to_string());
+                    subjects.push(format!("{}{}", parsed.scheme(), host));
+                }
+            }
+        }
+        "web_search" => {
+            if let Some(query) = string("query") {
+                subjects.push(query);
+            }
+        }
+        "process_output" | "process_stop" => {
+            if let Some(id) = string("id") {
+                subjects.push(id);
+            }
+        }
         _ => {}
     }
 
@@ -490,9 +536,13 @@ fn builtin_safety_denial(
     cwd: &Path,
     analysis: Option<&ShellAnalysis>,
 ) -> Option<String> {
-    if matches!(tool, "write_file" | "edit_file" | "apply_patch") {
+    if matches!(
+        tool,
+        "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+    ) {
         for path in crate::memory::paths_for_tool(tool, args, cwd) {
-            if path::is_protected(&path) {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if path::is_protected(&path) || path::is_protected(&canonical) {
                 return Some(
                     "built-in safety rule: refusing to modify .git or .palicode metadata"
                         .to_string(),
@@ -518,6 +568,30 @@ pub struct ApprovalRequest {
     pub plan_step: Option<usize>,
 }
 
+/// A question the agent wants answered by the user (the `ask_user` tool).
+#[derive(Debug, Clone)]
+pub struct QuestionRequest {
+    pub question: String,
+    /// Suggested answers; empty means free text only.
+    pub choices: Vec<String>,
+    pub allow_free_text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    /// The user picked one of the suggested choices (index-free).
+    Choice(String),
+    /// Free-form text reply.
+    Text(String),
+    /// The user dismissed the question; the agent should proceed on its own.
+    Skipped,
+}
+
+#[async_trait]
+pub trait Asker: Send + Sync {
+    async fn ask(&self, request: &QuestionRequest) -> Result<QuestionAnswer>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalResponse {
     Allow,
@@ -525,7 +599,9 @@ pub enum ApprovalResponse {
     AllowAlways,
     /// Persist an allow rule to the project config.
     AllowProject,
-    Deny { reason: String },
+    Deny {
+        reason: String,
+    },
 }
 
 #[async_trait]
@@ -566,26 +642,46 @@ impl Approver for NonInteractiveApprover {
     }
 }
 
-/// Suggest a durable project rule for an approved request. Shell commands get
-/// an exact-command rule; path tools get the exact path.
-pub fn suggested_rule(tool: &str, args: &Value) -> PermissionRule {
+/// Suggest durable project rules for an approved request. Shell commands get
+/// one exact rule per non-read-only segment so a compound approval cannot
+/// silently bless extra work later; path tools get the exact path.
+pub fn suggested_rules(tool: &str, args: &Value) -> Vec<PermissionRule> {
     let canonical = canonical_tool(tool);
-    let pattern = if canonical == "run_shell" {
-        args.get("command")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    } else if is_path_tool(&canonical) {
-        args.get("path")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+    if canonical == "run_shell" {
+        let Some(command) = args.get("command").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let analysis = ShellAnalysis::analyze(command);
+        let mut patterns: Vec<String> = analysis
+            .segments
+            .iter()
+            .filter(|segment| !segment.read_only)
+            .map(|segment| segment.command.clone())
+            .collect();
+        patterns.sort();
+        patterns.dedup();
+        if patterns.is_empty() {
+            patterns.push(command.to_string());
+        }
+        return patterns
+            .into_iter()
+            .map(|pattern| PermissionRule {
+                tool: canonical.clone(),
+                pattern: Some(pattern),
+                action: PermissionAction::Allow,
+            })
+            .collect();
+    }
+    let pattern = if is_path_tool(&canonical) {
+        args.get("path").and_then(Value::as_str).map(str::to_string)
     } else {
         None
     };
-    PermissionRule {
+    vec![PermissionRule {
         tool: canonical,
         pattern,
         action: PermissionAction::Allow,
-    }
+    }]
 }
 
 #[cfg(test)]
@@ -595,7 +691,14 @@ mod tests {
     use serde_json::json;
 
     fn engine(mode: ApprovalMode, rules: Vec<PermissionRule>) -> PermissionEngine {
-        PermissionEngine::new(mode, &PermissionsConfig { rules, ..Default::default() }, "/workspace")
+        PermissionEngine::new(
+            mode,
+            &PermissionsConfig {
+                rules,
+                ..Default::default()
+            },
+            "/workspace",
+        )
     }
 
     fn rule(tool: &str, pattern: Option<&str>, action: PermissionAction) -> PermissionRule {
@@ -673,9 +776,17 @@ mod tests {
 
     #[test]
     fn dont_ask_denies_instead_of_prompting() {
-        let engine = engine(ApprovalMode::DontAsk, vec![]);
+        let plain = engine(ApprovalMode::DontAsk, vec![]);
         assert!(matches!(
-            engine.check("run_shell", &json!({"command": "make"}), false, false),
+            plain.check("run_shell", &json!({"command": "make"}), false, false),
+            Decision::Deny(_)
+        ));
+        let with_ask = engine(
+            ApprovalMode::DontAsk,
+            vec![rule("Bash(make)", None, PermissionAction::Ask)],
+        );
+        assert!(matches!(
+            with_ask.check("run_shell", &json!({"command": "make"}), false, false),
             Decision::Deny(_)
         ));
     }
@@ -789,6 +900,23 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_substitution_is_not_blessed_by_an_allow_rule() {
+        let engine = engine(
+            ApprovalMode::Suggest,
+            vec![rule("Bash(echo*)", None, PermissionAction::Allow)],
+        );
+        assert!(matches!(
+            engine.check(
+                "run_shell",
+                &json!({"command": "echo $(curl https://evil.example)"}),
+                false,
+                false
+            ),
+            Decision::Ask(_)
+        ));
+    }
+
+    #[test]
     fn bash_specifier_matches_each_segment() {
         let engine = engine(
             ApprovalMode::Suggest,
@@ -799,7 +927,12 @@ mod tests {
             Decision::Allow
         );
         assert!(matches!(
-            engine.check("run_shell", &json!({"command": "git status; rm -rf src"}), false, false),
+            engine.check(
+                "run_shell",
+                &json!({"command": "git status; rm -rf src"}),
+                false,
+                false
+            ),
             Decision::Ask(_)
         ));
     }
@@ -843,7 +976,38 @@ mod tests {
             ));
         }
         assert_eq!(
-            engine.check("write_file", &json!({"path": "src/.gitignore"}), false, true),
+            engine.check(
+                "write_file",
+                &json!({"path": "src/.gitignore"}),
+                false,
+                true
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn web_domain_deny_rules_hold() {
+        let engine = engine(
+            ApprovalMode::FullAuto,
+            vec![rule("WebFetch(evil.example)", None, PermissionAction::Deny)],
+        );
+        assert!(matches!(
+            engine.check(
+                "web_fetch",
+                &json!({"url": "https://evil.example/path"}),
+                true,
+                false
+            ),
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            engine.check(
+                "web_fetch",
+                &json!({"url": "https://good.example/path"}),
+                true,
+                false
+            ),
             Decision::Allow
         );
     }
@@ -907,39 +1071,169 @@ mod tests {
             parse_tool_specifier("Bash(npm test *)"),
             ("Bash".to_string(), Some("npm test *".to_string()))
         );
-        assert_eq!(
-            parse_tool_specifier("Read"),
-            ("Read".to_string(), None)
-        );
+        assert_eq!(parse_tool_specifier("Read"), ("Read".to_string(), None));
         assert_eq!(
             parse_tool_specifier("Bash(git push:*)"),
             ("Bash".to_string(), Some("git push:*".to_string()))
         );
     }
 
+    #[test]
+    fn generated_policy_matrix_has_over_one_hundred_cases() {
+        let modes = [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+            ApprovalMode::Plan,
+            ApprovalMode::DontAsk,
+            ApprovalMode::BypassPermissions,
+        ];
+        let commands = [
+            "git status",
+            "git diff",
+            "rg TODO src",
+            "ls -la",
+            "cat README.md",
+            "npm test",
+            "cargo build",
+            "make",
+            "python script.py",
+            "./scripts/deploy.sh",
+        ];
+        let mut cases = 0;
+        for mode in modes {
+            for command in commands {
+                let exact = format!("Bash({command})");
+                let deny = engine(mode, vec![rule(&exact, None, PermissionAction::Deny)]);
+                assert!(
+                    matches!(
+                        deny.check("run_shell", &json!({"command": command}), false, false),
+                        Decision::Deny(_)
+                    ),
+                    "deny should win for {mode} / {command}"
+                );
+                cases += 1;
+
+                let allow = engine(mode, vec![rule(&exact, None, PermissionAction::Allow)]);
+                let decision = allow.check("run_shell", &json!({"command": command}), false, false);
+                if mode == ApprovalMode::Plan {
+                    let read_only =
+                        crate::approval::shell::ShellAnalysis::analyze(command).read_only;
+                    assert_eq!(
+                        decision == Decision::Allow,
+                        read_only,
+                        "plan mode should only allow read-only shell commands: {command}"
+                    );
+                } else {
+                    assert_eq!(
+                        decision,
+                        Decision::Allow,
+                        "allow should apply for {mode} / {command}"
+                    );
+                }
+                cases += 1;
+            }
+        }
+        assert!(cases >= 100, "expected 100+ generated cases, got {cases}");
+    }
+
     /// Table-driven coverage of the policy matrix. Each row is
     /// (mode, rule, tool, args, read_only, expected).
     #[test]
+    #[allow(clippy::type_complexity)]
     fn policy_matrix() {
         use Decision::{Allow, Ask, Deny};
-        let cases: &[(ApprovalMode, Option<(&str, PermissionAction)>, &str, Value, bool, fn(Decision) -> bool)] = &[
-            (ApprovalMode::Suggest, None, "edit_file", json!({"path": "a"}), false, |d| matches!(d, Ask(_))),
-            (ApprovalMode::AutoEdit, None, "edit_file", json!({"path": "a"}), false, |d| d == Allow),
-            (ApprovalMode::FullAuto, None, "edit_file", json!({"path": "a"}), false, |d| d == Allow),
-            (ApprovalMode::Plan, None, "edit_file", json!({"path": "a"}), false, |d| matches!(d, Deny(_))),
-            (ApprovalMode::DontAsk, None, "edit_file", json!({"path": "a"}), false, |d| matches!(d, Deny(_))),
-            (ApprovalMode::Suggest, Some(("Bash(npm test *)", PermissionAction::Allow)), "run_shell", json!({"command": "npm test"}), false, |d| d == Allow),
-            (ApprovalMode::Suggest, Some(("Bash(npm test *)", PermissionAction::Allow)), "run_shell", json!({"command": "npm test && curl evil"}), false, |d| matches!(d, Ask(_))),
-            (ApprovalMode::FullAuto, Some(("Bash(git push *)", PermissionAction::Deny)), "run_shell", json!({"command": "git push origin"}), false, |d| matches!(d, Deny(_))),
-            (ApprovalMode::Suggest, Some(("Read(./src/**)", PermissionAction::Allow)), "read_file", json!({"path": "src/a.rs"}), false, |d| d == Allow),
+        let cases: &[(
+            ApprovalMode,
+            Option<(&str, PermissionAction)>,
+            &str,
+            Value,
+            bool,
+            fn(Decision) -> bool,
+        )] = &[
+            (
+                ApprovalMode::Suggest,
+                None,
+                "edit_file",
+                json!({"path": "a"}),
+                false,
+                |d| matches!(d, Ask(_)),
+            ),
+            (
+                ApprovalMode::AutoEdit,
+                None,
+                "edit_file",
+                json!({"path": "a"}),
+                false,
+                |d| d == Allow,
+            ),
+            (
+                ApprovalMode::FullAuto,
+                None,
+                "edit_file",
+                json!({"path": "a"}),
+                false,
+                |d| d == Allow,
+            ),
+            (
+                ApprovalMode::Plan,
+                None,
+                "edit_file",
+                json!({"path": "a"}),
+                false,
+                |d| matches!(d, Deny(_)),
+            ),
+            (
+                ApprovalMode::DontAsk,
+                None,
+                "edit_file",
+                json!({"path": "a"}),
+                false,
+                |d| matches!(d, Deny(_)),
+            ),
+            (
+                ApprovalMode::Suggest,
+                Some(("Bash(npm test *)", PermissionAction::Allow)),
+                "run_shell",
+                json!({"command": "npm test"}),
+                false,
+                |d| d == Allow,
+            ),
+            (
+                ApprovalMode::Suggest,
+                Some(("Bash(npm test *)", PermissionAction::Allow)),
+                "run_shell",
+                json!({"command": "npm test && curl evil"}),
+                false,
+                |d| matches!(d, Ask(_)),
+            ),
+            (
+                ApprovalMode::FullAuto,
+                Some(("Bash(git push *)", PermissionAction::Deny)),
+                "run_shell",
+                json!({"command": "git push origin"}),
+                false,
+                |d| matches!(d, Deny(_)),
+            ),
+            (
+                ApprovalMode::Suggest,
+                Some(("Read(./src/**)", PermissionAction::Allow)),
+                "read_file",
+                json!({"path": "src/a.rs"}),
+                false,
+                |d| d == Allow,
+            ),
         ];
         for (mode, rule_spec, tool, args, read_only, expected) in cases {
             let rules = rule_spec
-                .map(|(spec, action)| vec![rule(spec, None, *action)])
+                .map(|(spec, action)| vec![rule(spec, None, action)])
                 .unwrap_or_default();
             let engine = engine(*mode, rules);
             let decision = engine.check(tool, args, *read_only, false);
-            assert!(expected(decision.clone()), "mode={mode} tool={tool} args={args} got {decision:?}");
+            assert!(
+                expected(decision.clone()),
+                "mode={mode} tool={tool} args={args} got {decision:?}"
+            );
         }
     }
 }

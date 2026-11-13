@@ -1,0 +1,44 @@
+# Example palicode plugin manifest.
+# Copy to `.palicode/plugins/<name>.toml` (or install with
+# `palicode plugin install assets/plugin.example.toml`).
+#
+# The command speaks JSON-RPC 2.0 over stdio using Content-Length framing.
+# It must implement:
+#   initialize  -> result: any object
+#   tools/call  -> params: { name, arguments }, result: string or { content }
+
+[plugin]
+name = "example"
+description = "Example plugin: tools, commands, skills, agents, and hooks"
+# command/args are optional for content-only plugins. They are required when
+# the plugin declares [[plugin.tools]].
+command = "python3"
+args = ["-u", "plugin.py"]
+timeout_secs = 30
+# env = { EXAMPLE_TOKEN = "..." }
+
+# Directories or files relative to this manifest. Project commands/skills/
+# agents override plugin contributions, and plugin contributions override
+# user-level ones.
+# commands = ["commands"]
+# skills = ["skills"]
+# agents = ["agents"]
+# hook_files = ["hooks.toml"]
+
+# Inline hooks. hook_files can contain [[hooks]] or [[hooks.rules]] tables.
+# [[plugin.hooks]]
+# event = "PreToolUse"
+# matcher = "run_shell"
+# command = "./scripts/check.sh"
+# timeout_secs = 10
+
+[[plugin.tools]]
+name = "echo"
+description = "Echo the supplied text"
+read_only = true
+timeout_secs = 10
+
+[plugin.tools.input_schema]
+type = "object"
+properties = { text = { type = "string", description = "Text to echo" } }
+required = ["text"]

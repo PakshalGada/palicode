@@ -38,9 +38,24 @@ struct Sink {
 ///
 /// The child is placed in its own process group on Unix so a timeout kills
 /// grandchildren too.
-pub async fn run(mut command: Command, limit: Duration, max_bytes: usize) -> Result<ProcessOutput> {
+pub async fn run(command: Command, limit: Duration, max_bytes: usize) -> Result<ProcessOutput> {
+    run_with_stdin(command, limit, max_bytes, None).await
+}
+
+/// Like [`run`], optionally feeding `stdin` bytes to the child (then closing
+/// its stdin so programs waiting on EOF proceed).
+pub async fn run_with_stdin(
+    mut command: Command,
+    limit: Duration,
+    max_bytes: usize,
+    stdin_input: Option<&[u8]>,
+) -> Result<ProcessOutput> {
+    if stdin_input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
     command
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -49,6 +64,20 @@ pub async fn run(mut command: Command, limit: Duration, max_bytes: usize) -> Res
 
     let mut child = command.spawn().with_context(|| "cannot spawn command")?;
     let pid = child.id();
+    let job = assign_job(&child);
+    #[cfg(not(windows))]
+    let _ = &job;
+
+    let mut stdin_task: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
+    if let Some(input) = stdin_input {
+        let mut stdin = child.stdin.take().context("cannot capture command stdin")?;
+        let payload = input.to_vec();
+        stdin_task = Some(tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(&payload).await?;
+            stdin.shutdown().await
+        }));
+    }
 
     let stdout = child
         .stdout
@@ -67,6 +96,10 @@ pub async fn run(mut command: Command, limit: Duration, max_bytes: usize) -> Res
     let (status, timed_out) = match timeout(limit, child.wait()).await {
         Ok(result) => (Some(result.context("cannot wait for command")?), false),
         Err(_) => {
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.terminate();
+            }
             kill_tree(&mut child, pid).await;
             (None, true)
         }
@@ -75,6 +108,9 @@ pub async fn run(mut command: Command, limit: Duration, max_bytes: usize) -> Res
     // Give readers a moment to finish; the buffers are shared, so a stuck
     // grandchild holding a pipe open cannot lose what was already read.
     let _ = timeout(Duration::from_secs(3), async {
+        if let Some(stdin_task) = stdin_task {
+            let _ = stdin_task.await;
+        }
         let _ = out_task.await;
         let _ = err_task.await;
     })
@@ -111,6 +147,20 @@ async fn drain<R: AsyncRead + Unpin>(mut reader: R, sink: Arc<Mutex<Sink>>, limi
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn assign_job(child: &tokio::process::Child) -> Option<crate::tools::winjob::Job> {
+    let job = crate::tools::winjob::Job::create()?;
+    match child.id() {
+        Some(pid) if job.assign_pid(pid) => Some(job),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_job(_child: &tokio::process::Child) -> Option<()> {
+    None
+}
+
 async fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
@@ -137,7 +187,7 @@ pub fn command_exists(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -172,5 +222,20 @@ mod tests {
         let output = run(command, Duration::from_secs(5), 5).await.unwrap();
         assert_eq!(output.stdout, "aaaaa");
         assert!(output.stdout_truncated);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn runs_powershell_under_a_job_object() {
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-Command", "Write-Output hi"]);
+        let output = run(command, Duration::from_secs(10), 1024).await.unwrap();
+        assert!(output.stdout.contains("hi"), "{}", output.stdout);
+        assert!(output.success());
     }
 }

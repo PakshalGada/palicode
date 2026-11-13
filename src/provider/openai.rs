@@ -128,6 +128,7 @@ impl Provider for OpenAiCompatible {
             stream: true,
             temperature: request.temperature,
             max_tokens: request.max_tokens,
+            reasoning_effort: request.effort.clone(),
             stream_options: self.stream_usage.then_some(StreamOptions {
                 include_usage: true,
             }),
@@ -235,6 +236,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
 }
 
@@ -247,7 +250,7 @@ struct StreamOptions {
 struct WireMessage {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,6 +276,23 @@ fn to_wire_message(message: &Message) -> WireMessage {
     if message.role == Role::Assistant && !message.tool_calls.is_empty() && content.is_none() {
         content = Some(String::new());
     }
+    let content = if message.images.is_empty() {
+        content.map(Value::String)
+    } else {
+        let mut parts = Vec::new();
+        if let Some(text) = content.filter(|text| !text.is_empty()) {
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        for image in &message.images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", image.mime, image.data_base64)
+                }
+            }));
+        }
+        Some(Value::Array(parts))
+    };
     WireMessage {
         role: message.role.as_str(),
         content,
@@ -324,12 +344,12 @@ async fn pump(
 
 /// Incremental server-sent-events decoder.
 #[derive(Default)]
-struct SseDecoder {
+pub(crate) struct SseDecoder {
     buffer: Vec<u8>,
 }
 
 impl SseDecoder {
-    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some((index, separator_len)) = find_event_boundary(&self.buffer) {
@@ -342,7 +362,7 @@ impl SseDecoder {
     }
 
     /// Flush a trailing event that was not followed by a blank line.
-    fn finish(&mut self) -> Vec<String> {
+    pub(crate) fn finish(&mut self) -> Vec<String> {
         if self.buffer.is_empty() {
             return Vec::new();
         }
@@ -585,16 +605,24 @@ fn parse_usage(value: &Value) -> Option<Usage> {
         .get("total_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(prompt_tokens + completion_tokens);
+    let cache_read_tokens = value
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Some(Usage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
+        cache_read_tokens,
+        cache_write_tokens: 0,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::types::ImageContent;
+    use serde_json::json;
 
     fn collect_chunks(chunks: &[&str]) -> Vec<String> {
         let mut decoder = SseDecoder::default();
@@ -604,6 +632,22 @@ mod tests {
         }
         events.extend(decoder.finish());
         events
+    }
+
+    #[test]
+    fn encodes_images_as_openai_content_parts() {
+        let message = Message::user_with_images(
+            "look",
+            vec![ImageContent {
+                mime: "image/png".to_string(),
+                data_base64: "AAAA".to_string(),
+            }],
+        );
+        let wire = serde_json::to_value(to_wire_message(&message)).unwrap();
+        let content = wire.get("content").and_then(Value::as_array).unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 
     #[test]
@@ -715,6 +759,43 @@ mod tests {
             .unwrap();
         let response = assembler.finish().unwrap();
         assert_eq!(response.content, "The answer is 42.");
+    }
+
+    #[test]
+    fn serializes_reasoning_effort_only_when_set() {
+        let with_effort = WireRequest {
+            model: "gpt-5.2".to_string(),
+            messages: Vec::new(),
+            tools: None,
+            stream: true,
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: Some("high".to_string()),
+            stream_options: None,
+        };
+        let value = serde_json::to_value(&with_effort).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+
+        let without = WireRequest {
+            reasoning_effort: None,
+            ..with_effort
+        };
+        let value = serde_json::to_value(&without).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn parses_cached_prompt_tokens() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_tokens_details": {"cached_tokens": 40}
+        }))
+        .unwrap();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_write_tokens, 0);
     }
 
     #[test]

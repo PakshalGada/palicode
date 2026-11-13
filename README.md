@@ -1,25 +1,51 @@
 # palicode
 
 Minimal, shortcut-driven terminal coding agent in Rust. Provider-agnostic
-(OpenCode Console + local Ollama), tool-driven, single binary.
+(OpenCode Console, Anthropic, OpenAI, xAI, Google, OpenRouter, Groq, Mistral,
+DeepSeek, Ollama, and local OpenAI-compatible runtimes), tool-driven, single
+binary.
 
-**Status:** Phases 0–5 are complete, plus project-scoped workspaces and a global
-CLI install: providers/tools, planner + approvals, TUI, durable SQLite state,
-crash-safe resume, compaction, handoff, verification, parallel task DAGs, and
-rich Markdown answers with colored code blocks and tables.
-
-## Quick start
+## Install
 
 ```bash
-# Install the global command (builds release and copies to ~/.local/bin)
+# Clone the repository
+git clone <repo-url>
+cd palicode
+
+# Build in release mode and install to ~/.local/bin
 ./install.sh   # re-run after updating palicode
 
-# From any project directory:
-cd ~/projects/my-app
-palicode
+# Windows PowerShell
+.\install.ps1
 
 # Or run the repo binary directly
-./target/release/palicode tui
+./target/release/palicode --help
+```
+
+Windows uses PowerShell by default (`tools.shell` can be `pwsh`, `powershell`,
+or `cmd`). Child processes are assigned to a Job Object so timeouts and
+`process_stop` kill the whole tree. File/network isolation on Windows is
+explicitly out of scope: Job Objects isolate process trees, not filesystem or
+network access; use WSL when you need bubblewrap-equivalent isolation. UTF-16,
+UTF-8 BOM, and CRLF line endings are preserved by file edits. The CI workflow
+runs the suite on Linux, macOS, and Windows; `scripts/verify-windows.ps1` is the
+same gate for a local Windows host.
+
+Requirements: a Rust toolchain (`cargo`). Optional: a local
+[Ollama](https://ollama.com) instance, or an OpenCode Console API key for
+paid cloud models (`OPENCODE_API_KEY`).
+
+## Usage
+
+From any project directory:
+
+```bash
+cd ~/projects/my-app
+palicode                       # open the TUI
+palicode dashboard             # multi-session dashboard, background queues, goals
+palicode tui --server http://127.0.0.1:8787 --token "$TOKEN"
+palicode dashboard --server http://127.0.0.1:8787 --token "$TOKEN" --session <id>
+palicode workflow review.toml  # dependency-aware subagent workflow
 
 # Pin provider/model and approval mode
 palicode tui --provider ollama --model qwen3.5:9b --mode suggest
@@ -31,338 +57,376 @@ palicode plan "Add a permissions smoke test"
 palicode run --plan --yes "Add a permissions smoke test"
 
 # Durable sessions
-palicode sessions                 # list persisted sessions
-palicode resume                   # resume latest interrupted/idle session
-palicode resume <session-id>
+palicode sessions              # list persisted sessions
+palicode sessions fork <id>    # copy a session's history into a new session
+palicode sessions share <id> --format markdown --output share.md
+palicode import --from claude <transcript.jsonl>
+palicode import --from opencode <opencode.db>
+palicode import --from codex <rollout.jsonl>
+palicode search "needle"       # search messages across this project's sessions
+palicode serve --port 8787     # local HTTP API + SSE for editors and SDKs
+palicode pair --port 8787      # open the browser dashboard with a paired token
+palicode acp                   # Agent Client Protocol over stdio (Zed, Neovim)
+# VS Code: open editors/vscode, press F5, then "palicode: Chat"
+palicode resume                # resume latest interrupted/idle session
+palicode resume <session-id>   # resume a specific durable session
 
-# Discovery
-palicode models
-palicode tools
-palicode config            # effective config
-palicode config --init     # write a commented example config
+# Discovery & configuration
+palicode models                # all provider models
+palicode models --refresh      # sync context/pricing from models.dev (cached)
+palicode update --check        # compare with the latest GitHub Release
+palicode update                # download, checksum-verify, and replace this binary
+palicode auth list             # stored provider keys/OAuth tokens (masked)
+palicode auth set anthropic    # store a key (or set ANTHROPIC_API_KEY)
+palicode auth login xai        # browser OAuth; add --device for SSH/containers
+palicode auth logout xai       # remove a stored key or OAuth token
+palicode plugin list           # plugins, contributions, and install sources
+palicode plugin search browser # configured marketplace indexes
+palicode plugin install kit    # marketplace name, manifest, directory, or git URL
+palicode plugin update [name]  # reinstall one plugin or all managed installs
+palicode plugin remove kit
+palicode memory list           # pending auto-memory candidates
+palicode memory merge all      # merge into PALICODE.md
+palicode tools                 # available tools
+palicode permissions           # effective mode + rules
+palicode trust                 # trust this workspace's .palicode/ config
+palicode config                # effective config
+palicode config --init         # write a commented example config
+
+# REPL with slash commands, memory, and automation
+palicode repl                  # then: /init, /memory, /compact, /commands, …
+palicode run "/deploy staging" # runs .palicode/commands/deploy.md
 ```
 
-**Build location:** this machine's `~/.bashrc` exports
-`CARGO_TARGET_DIR=$HOME/.local/tauri-libs/cargo-target`, so `cargo` writes there
-instead of `./target`. A local `target` symlink makes the documented
-`./target/release/palicode` path work. To force a genuine repo-local build,
-remove the symlink first:
+### Importing external sessions
+
+`palicode import --from claude|codex <path>` reads JSONL transcripts (a single
+file or a directory tree). `--from opencode <path>` reads an OpenCode V2
+`opencode.db` (latest session by default, or `--session <id>`) or a JSON export
+containing a `messages` array. Imported sessions get a native checkpoint and
+appear in `palicode sessions`; use `palicode resume <id>` to continue them.
+`--title` overrides the title and `--json` prints import metadata.
+
+### Multi-session dashboard, goals, and workflows
+
+`palicode dashboard` opens a live session table. Each session runs in its own
+background task; prompts sent while it is busy are queued and executed in order.
+`palicode dashboard --server <url> --token <token>` attaches the same dashboard
+to a remote `palicode serve` instance; `palicode tui --server <url>` opens that
+remote session dashboard as well. `--session <id>` selects a session on attach.
+Keys: `j/k` select, `Enter`/`i` prompt, `g` start an 8-round goal, `c` clear the
+goal, `n` new session, `x` interrupt/pause, `d` remove, `q` quit. A goal keeps
+issuing verified continuation rounds until the model replies `GOAL_COMPLETE` or
+the round cap is reached.
+
+`palicode workflow <file.toml>` runs dependency-aware subagent steps. Ready
+steps execute concurrently; dependency summaries are passed into downstream
+prompts; a failed step skips its dependents while independent branches continue.
+Use `--json` for the full report and `--check` to validate a workflow without
+calling a model.
+
+### Project memory, policy, and tools
+
+`PALICODE.md` > `AGENTS.md` > `CLAUDE.md` (plus `*.local.md`) are loaded from the
+workspace root to the current directory. `.palicode/rules/*.md` can declare
+`paths:` and load lazily when matching files are touched. `@import` supports
+depth limits, fences, exclusions, and trust-gated external files.
+
+`/init`, `/memory`, `/context`, `/compact [focus]`, `/cost`, `/todos`, and
+`# note` manage memory, cost, tasks, and context. Auto-memory captures `#`
+notes and durable instructions from successful turns into SQLite candidates;
+`/memory merge [id|all]` merges them into `PALICODE.md`, `/memory dismiss`
+discards them, and `palicode memory list|merge|dismiss` does the same headlessly.
+Provider "context too long" errors trigger reactive compaction.
+`/permissions` shows the deny → ask → allow policy; modes are `suggest`,
+`auto-edit`, `full-auto`, `plan`, `dont-ask`, and `bypass-permissions`.
+
+Tooling includes `web_fetch` (HTML→text, cache, domain rules), optional
+`web_search` (DuckDuckGo by default; SearXNG, Tavily, Brave, Exa, or custom
+JSON backends), background shell jobs (`process_output` / `process_stop` /
+`/processes`, plus `env`, `stdin`, and `description` for one-off commands),
+persistent cwd and shell snapshots, read-before-edit with stale checks, tolerant
+`edit_file` matching (trailing whitespace and typographic quotes/dashes fold;
+failures show the closest match), `multi_edit`, mutation-safe atomic writes,
+`/undo [n]` to restore files changed in the last n turns (plus `/redo`), `apply_patch` with renames,
+chmod (`new file mode`), and `dry_run`, UTF-8/UTF-16/CRLF preservation, `grep`
+with context/modes/type/exclude/multiline, `git_status`/`git_diff`/`git_log`/
+`git_show`/`git_blame`, `test_runner` (Cargo, pytest, Jest, Vitest, Go with
+parsed failures), `ask_user` for structured clarification, `git_commit`/
+`git_branch`/`git_pr`, `todo_write`/`todo_read`, `skill`/`task`/`task_dag`, MCP
+resources, tools, and prompts (`list_mcp_resources` / `read_mcp_resource` /
+`list_mcp_tools` / `call_mcp_tool` / `list_mcp_prompts` / `get_mcp_prompt` over stdio, streamable HTTP, or legacy
+GET-endpoint SSE servers, with OAuth/access tokens and automatic
+refresh-token rotation in `palicode auth mcp-set`), output spilling to
+`~/.local/share/palicode/tool-results/`
+with structured per-result metadata (`exit_code`, `bytes`, `truncated`,
+`spill_path`, `duration_ms`), `read_media` (images, PDFs, notebooks), and
+optional LSP navigation (`lsp_diagnostics`, `lsp_definition`, `lsp_references`,
+`lsp_document_symbols`, `lsp_workspace_symbols`, `lsp_rename`) with per-language
+servers under `[lsp.servers.<name>]`. Safe read-only tools run concurrently, and
+`[tools.overrides.<name>]` can disable a tool or bound its output/runtime.
+`run --output-format json|stream-json` includes the tool results and their
+metadata. Optional `[tools.formatters]` rules run after file edits and report
+formatter failures in the tool result.
+
+### Hooks, commands, skills, and agents
+
+Hooks run shell commands on lifecycle events (`PreToolUse`, `Stop`, `PreCompact`,
+etc.); exit code 2 blocks, and timeouts kill hung hooks. Custom slash commands
+live in `.palicode/commands/*.md` with `$ARGUMENTS`, `$1`–`$9`, `` !`shell` ``,
+`@file`, and `allowed-tools`.
+
+Skills live in `.palicode/skills/<name>/SKILL.md` with `description`,
+`when_to_use`, `allowed-tools`, `model`, and `context: fork`, and are available
+through the `skill` tool or `/<name>`. Custom agents live in
+`.palicode/agents/*.md` with `tools`, `model`, and a prompt body; invoke them via
+`task(agent="reviewer", ...)`. Agents support background execution, continuation,
+persisted transcripts, and disposable git worktrees. The agent pane expands a
+selected transcript with Enter/Space. Use `/hooks`, `/commands`, `/skills`,
+`/agents`, and `/reload` to inspect or refresh.
+
+Plugins are declared in `.palicode/plugins/*.toml` (or `<name>/plugin.toml`)
+and can contribute tools, commands, skills, agents, and hooks. Each
+`[[plugin.tools]]` entry becomes `plugin__<plugin>__<tool>` with its own
+schema, read-only flag, timeout, and normal permission rules.
+`commands`/`skills`/`agents` point at directories or files relative to the
+plugin, and hooks can be inline (`[[plugin.hooks]]`) or in `hook_files`.
+Project contributions override plugin ones, which override user-level ones.
+
+`palicode plugin list` shows contributions; `palicode plugin install
+<name|manifest|dir|git-url>` installs; `palicode plugin update [name]`,
+`palicode plugin remove <name>`, and `palicode plugin search <query>` manage
+installs and configured marketplace indexes. Marketplace indexes live at
+`~/.config/palicode/marketplace.toml`, `.palicode/marketplace.toml`, or
+`$PALICODE_MARKETPLACE` and use `[[plugins]]` entries with `name`,
+`description`, `version`, and `source`. See `assets/plugin.example.toml` for
+the manifest format.
+
+Project config, rules, commands, skills, agents, and plugins are inert until
+`palicode trust` records the workspace.
+
+### Local server and SDK
+
+`palicode serve` exposes the shared background session manager over HTTP for
+editors, scripts, and custom UIs. Every `/v1` route requires a bearer token;
+the token is printed on startup or set with `--token` /
+`PALICODE_SERVER_TOKEN`. `palicode pair` starts the same server and opens the
+browser dashboard with a paired token in the URL.
 
 ```bash
-rm target
-CARGO_TARGET_DIR=target cargo build --release
+palicode pair --port 8787
+# opens http://127.0.0.1:8787/?token=pc_...
+
+palicode serve --port 8787
+curl -s localhost:8787/health
+curl -s -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{}' localhost:8787/v1/sessions
+# Enqueue without blocking:
+curl -s -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"message":"run the tests","wait":false}' \
+  localhost:8787/v1/sessions/<id>/messages
+# Goals and live snapshots:
+curl -s -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"objective":"fix the failing tests","max_rounds":8}' \
+  localhost:8787/v1/sessions/<id>/goal
+curl -N -H "Authorization: Bearer $TOKEN" localhost:8787/v1/events
 ```
 
-## TUI
+Endpoints: `GET /health`, `GET /` (browser dashboard), `GET|POST
+/v1/sessions`, `GET|DELETE /v1/sessions/<id>`, `POST
+/v1/sessions/<id>/messages` (`wait: true` preserves synchronous SDK behavior),
+`POST /v1/sessions/<id>/interrupt`, `POST|DELETE /v1/sessions/<id>/goal`,
+`GET /v1/sessions/<id>/events`, and `GET /v1/events` (SSE snapshots with
+status, queue depth, turns, and goal state).
+Remote terminals can attach with `palicode tui --server http://host:8787
+--token "$TOKEN"` (the remote session dashboard) or
+`palicode dashboard --server <url> --token "$TOKEN" --session <id>`.
+The Rust SDK lives in `palicode::sdk`; minimal TypeScript and Python clients are
+in `sdk/`.
 
-```
-┌ Project ──────┬ Chat / Diff ─────────────────────────────┬ Plan (if any) ────┐
-│ ~/…/my-app    │                                        │ editable checklist │
-│ Sessions · 2 +│               palicode                 ├ Agents ────────────┤
-│ * fix auth…   │                                        │ live subagents     │
-│   add tests   │          ┌ Message ────────────────┐    │                    │
-│               │          │ Ask palicode…           │    │                    │
-│               │          └─────────────────────────┘    │                    │
-│               │          INSERT · suggest · ollama/…   │                    │
-│               │          0 tok · Ctrl+K commands       │                    │
-└───────────────┴────────────────────────────────────────┴────────────────────┘
- status: focus · session · plan · cwd
+### ACP (editors)
+
+`palicode acp` speaks newline-delimited JSON-RPC 2.0 over stdio for editors that
+support the Agent Client Protocol. It implements `initialize`, `session/new`,
+`session/prompt`, `session/cancel`, and streams `session/update`
+notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
+`tool_call_update`).
+
+### VS Code extension
+
+The extension in `editors/vscode/` launches or connects to `palicode serve`,
+adds a chat panel, and opens changed files in VS Code's diff editor for review.
+See `editors/vscode/README.md` for F5/`--extensionDevelopmentPath` setup and the
+smoke check.
+
+### Headless automation
+
+`palicode run` supports `--output-format text|json|stream-json` (NDJSON),
+`--input-format stream-json` for multi-turn stdin driving,
+`--include-partial-messages`, `--allowed-tools`, `--disallowed-tools`,
+`--tools`, `--system-prompt`, `--append-system-prompt`, `--max-turns`,
+`--max-budget-usd`, and `--json-schema`.
+
+JSON results contain `{result, cost, turns, session_id, is_error}` (plus
+`error`/`validation_errors` when relevant). Exit codes are deterministic:
+`0` success, `1` runtime error, `2` usage/config error, `3` max turns, `4`
+budget cap, and `5` schema validation failure.
+
+`palicode completions <shell>` prints bash/zsh/fish/PowerShell completions;
+`palicode man` prints a man page. The embedded library target allows embedding
+the agent in Rust tools. See `.github/actions/palicode` and
+`.github/workflows/palicode.yml` for a PR automation template.
+
+### Updates and releases
+
+`palicode update --check` compares the running version with the latest GitHub
+Release. `palicode update` downloads the matching platform asset, verifies its
+SHA-256 checksum against the release's `.sha256` file, and atomically replaces
+the current executable on Unix. On Windows the verified binary is written as
+`palicode.new` because a running executable cannot be replaced in place.
+
+Release tags (`v*`) run the release workflow, which builds Linux/macOS/Windows
+binaries, verifies the tag matches `Cargo.toml`, writes per-asset checksums plus
+a combined `SHA256SUMS`, and publishes a GitHub Release. `install.sh` downloads
+the matching release first and falls back to a source build.
+
+Package channels:
+
+```bash
+brew install PakshalGada/tap/palicode
+npm install -g @pakshal/palicode
 ```
 
-The left panel is the **project folder + previous sessions for that project**.
-It is intentionally slim; hover a session (or focus the sidebar) to marquee-scroll
-long titles. The `+` next to “Sessions” creates a new session. The center starts
-with a large **palicode** wordmark and a centered textbox—no app description.
-Below the textbox, left-aligned, are the current chat mode, approval mode,
-provider/model, token total, and `Ctrl+K commands`. Once a conversation starts,
-the center becomes the streaming chat. Below every assistant answer there is a
-dim metrics line: `3.2s · 41.5 tok/s · provider/model` (a leading `~` marks
-estimated token counts when the provider does not report usage). When the model
-changes files, the **diff takes over the main panel** (`c` returns to chat). The
-right panel shows the **plan if one exists**, with the **agents** sidebar below.
+The Homebrew tap workflow renders the formula from real release checksums after
+each published release. The npm package installs the matching release binary
+through `install.js`, verifies its SHA-256, and exposes the `palicode` command.
+
+palicode is licensed under the MIT License; see [LICENSE](LICENSE).
+
+### Hardening
+
+- `[sandbox]` wraps shell commands with bubblewrap on Linux or `sandbox-exec`
+  on macOS, with optional network isolation.
+- Common API keys/tokens/passwords are redacted before transcripts are stored
+  or tool arguments are logged.
+- `palicode purge` deletes local state/caches/transcripts/spill files;
+  `palicode cleanup` applies the retention window.
+- `palicode doctor` checks config, workspace trust, state DB, shell, sandbox,
+  hooks, and provider reachability.
+- Optional debug logs (`retention.log_file`), targeted tracing categories, and
+  crash files under `~/.local/share/palicode/crash-*.log`.
+- Lazy syntax loading, cached transcripts, bounded file indexes, and output
+  spill keep startup and large repos manageable.
+- Release workflow builds Linux/macOS/Windows artifacts with checksums;
+  Homebrew formula generation is in `scripts/render-homebrew.sh` and
+  `.github/workflows/homebrew.yml`; the npm package lives in `npm/`.
+
+### TUI 2.0
+
+The transcript renders headings, lists, tables, and syntect-highlighted code
+fences, with a cached transcript and append-only Markdown re-rendering while
+streaming. `Ctrl+K` opens a fuzzy command menu with usage hints, and typing `@`
+opens a gitignore-aware file picker for mentions.
+
+Input supports multiple lines (`Ctrl+J` or `Ctrl+Enter`), vertical expansion as
+text wraps, large paste placeholders, `Ctrl+R` prompt history, and `Ctrl+V`
+image paste through `wl-paste`/`xclip` (saved to `.palicode/inbox/`). Typing `/`
+opens a filtered command/skill picker; `@` opens the file picker. Prefix a line
+with `!` to run a
+local shell command without the model. `Esc` interrupts a running turn at any
+stream phase.
+
+`/export [path]`, `/copy` (OSC 52), `/share [markdown|json] [path]`, `/fork`, and
+`/search <text>` cover transcript export, session sharing, forking, and search.
+`/effort [low|medium|high|xhigh|max|default]` changes reasoning effort for the
+session. The status line includes elapsed time,
+tokens, context percentage, optional cost (configure
+`input_cost_per_mtok`/`output_cost_per_mtok`), and `output.status_line_command`.
+Theme `auto` follows `COLORFGBG`; keybindings are configurable under
+`[keybindings]`.
+
+### TUI basics
 
 The TUI starts in **insert mode** so you can type immediately. Press `Esc` for
-**normal mode**, where single-key shortcuts work. `Tab`/`Shift+Tab` cycles panes;
-`Ctrl+K` opens the command palette from anywhere; `F1` opens help; `F2` opens
-settings.
+**normal mode**, where single-key shortcuts work: `Enter` sends a message,
+`Tab` cycles panes, `Ctrl+K` opens the command palette from anywhere, `m`
+switches model, `t` shows the tool log, `d` shows the diff of model changes
+(`c` returns to chat), `p` focuses the plan, `s` focuses the project/session
+sidebar, `?` or `F1` opens help. In the plan pane, `space` approves a step and
+`Enter` executes. `Ctrl+C` quits.
 
-### Keybindings
-
-| Key | Action |
-|---|---|
-| `Ctrl+K` | Command palette |
-| `Tab` / `Shift+Tab` | Cycle focus |
-| `Esc` | Insert → normal; normal → chat / clear input |
-| `i` / `Enter` | Type in chat (normal mode) |
-| `Enter` | Send message / execute plan |
-| `j` / `k` (or arrows) | Navigate / scroll |
-| `p` | Focus plan (when one exists) |
-| `d` | Show diff in the main panel (Chat/Diff/Agents; deletes in Plan/Sessions) |
-| `c` | Return to chat |
-| `t` | Tool log overlay |
-| `s` | Focus the project/session sidebar |
-| `n` | New session (normal mode, except in Plan where it selects none) |
-| `T` | Task list (persisted plan tasks) |
-| `m` | Model switcher |
-| `?` / `F1` | Help |
-| `F2` | Settings (OpenCode API key) |
-| `Ctrl+C` | Quit |
-
-**Plan pane:** `space` approve/toggle a step, `a`/`n` select all/none, `e` edit,
-`r` reorder mode (`j`/`k` move, Enter/Esc done), `d` delete, `Enter` execute.
-Use `/plan <task>` in chat or palette → “Plan a task…” to create one.
-
-**Sessions sidebar:** `s` focuses it, `j`/`k` selects, `Enter` switches, `n`
-creates, `d` deletes an inactive session, and the `+` button (mouse) creates one
-too. Only sessions for the current project are shown. Hovering a row marquee-
-scrolls the full title; switching to keyboard focus also animates the selected
-row.
-
-**Diff main panel:** `j`/`k` hunks, `h`/`l` files, `a`/`A` accept hunk/file,
-`r`/`R` reject hunk/file (reverts the file), `u` unified/split, `←`/`→`
-horizontal scroll, `c` back to chat. Diffs are syntax-highlighted with syntect.
-
-**Tool log:** `t` opens the collapsible tool-call log (`j`/`k`, Enter expand).
-
-**Agents:** the sidebar shows live read-only subagent status. `Tab` to the pane
-and use `j`/`k` to select.
-
-**Mouse:** click a pane to focus it; the wheel scrolls the chat, plan, diff, or
-agents pane under the pointer. Clicking the chat input enters insert mode. Hold
-Shift while dragging to select terminal text (mouse capture is enabled).
-
-### Project workspaces & sessions
-
-`palicode` is project-scoped: when launched inside a repository it uses the git
-root as the workspace, even if you start in a subdirectory (`--cwd` overrides).
-Sessions, checkpoints, tasks, the sandbox, and `HANDOFF.md` all belong to that
-project. Sessions from one project never appear in another project’s sidebar or
-`palicode sessions` output, and `palicode resume <id>` refuses a session that
-belongs to a different project.
-
-The left sidebar lists the durable sessions for the current project. `s` focuses
-it, `n` creates, Enter switches, `d` deletes. Each session keeps its own chat,
-tool log, plan, diff, and subagent state, restored from SQLite checkpoints.
-
-### Themes
-
-The chrome is **black and white** (`mono-dark`): black background, white/gray
-panels, borders, status text, and grayscale diffs. `Ctrl+K → Theme: toggle
-dark/light` switches to `mono-light` (white background, black/gray chrome).
-Assistant answers render Markdown with a small semantic accent palette:
-colored headings and links, inline-code chips, block quotes, bordered tables,
-and fenced code blocks with real syntax colors. This keeps the interface calm
-while making model output faster to scan. Supported syntax includes headings,
-bold/italic/strikethrough, links, inline code, ordered/unordered and task lists,
-block quotes, horizontal rules, GFM tables (which shrink to fit the panel), and
-fenced code blocks. Rendering is width-aware, so long paragraphs, links, and
-code lines wrap without breaking the chat scroll position.
-
-## Durable state & long-horizon
-
-Sessions and conversations are checkpointed to SQLite after every turn and tool
-result, using WAL with `synchronous=FULL` so a `kill -9` keeps the last committed
-snapshot.
-
-- Database: `~/.local/share/palicode/palicode.db` (override with `PALICODE_DB`);
-  rows are scoped by project path
-- `palicode sessions` lists persisted sessions for the current project;
-  `palicode resume [id]` opens one
-- On startup the TUI detects sessions left `active` by a crash, marks them
-  interrupted, resumes the latest one, and shows a recovery notice
-- The session sidebar (`s`) switches between durable sessions; each keeps its own
-  conversation, plan, task list, and token counts
-- Messages are reconstructed into the transcript/tool log on resume
-- Incomplete tool calls left by a crash are closed with an explicit error
-
-Additional long-horizon features:
-
-- **Context compaction:** when history exceeds `compact_after_chars`, older
-  messages are summarized by the provider and replaced with a compact system
-  summary while keeping the most recent `compact_keep_messages`.
-- **Handoff:** on a clean TUI exit, `HANDOFF.md` is written in the workspace with
-  the goal, plan status, recent conversation, tools, and a `palicode resume <id>`
-  command. Disable with `handoff_on_exit = false`.
-- **Verified completion:** set `verify_command = "cargo test"` (or any command).
-  After plan execution it runs the command; failures trigger up to
-  `verify_retries` self-heal turns. Verification status is surfaced in the TUI
-  and makes headless plan runs exit non-zero on failure.
-- **Task list/switch:** persisted plan steps are stored as tasks with dependencies;
-  press `T` to inspect and jump to a task.
-- **Parallel task DAG:** the `task_dag` tool runs read-only research subagents
-  concurrently with dependency ordering, skipping dependents when a prerequisite
-  fails.
-
-## All provider models
-
-`palicode models` lists the full catalog of every configured provider—OpenCode
-Console's public catalog is listed even before an API key is saved (marked
-"browsing only"). In the TUI, `m` opens a combined switcher showing
-`provider/model` for **all** providers. Selecting an OpenCode model automatically
-switches provider; models from providers without a key are marked `!`.
-
-Typical output: OpenCode (≈46 models) + Ollama (local models) in one list.
-
-### Polish
-
-- Streaming shows a live cursor, elapsed turn time, token counts, and respects
-  manual scroll (it does not yank you back to the bottom).
-- Errors are deduplicated in the transcript, mirrored to the status bar/toast,
-  and tool failures include a reflection hint for the model.
-- Help shows the effective config/credentials/sandbox paths, and the TUI warns
-  when config is missing.
-- UI redraws are dirty-gated and batched; diff syntax highlighting is cached,
-  so large diffs and fast streams stay responsive.
-
-## OpenCode API key
-
-OpenCode needs a Console API key for paid models. In the TUI, press `F2` (or run
-`/settings`, or `Ctrl+K → Settings: OpenCode API key…`), paste the key, and press
-Enter. After saving, switch with `Ctrl+K → Switch provider: opencode`.
-
-Stored keys live outside `config.toml` in
-`~/.config/palicode/credentials.toml`, written with user-only permissions (mode
-`0600` on Unix). `palicode config` never prints them. `OPENCODE_API_KEY` takes
-precedence when set; `Ctrl+D` in the settings screen removes a stored key.
-`PALICODE_CREDENTIALS` can point at a different credentials file.
-
-The file is plaintext protected by filesystem permissions, not encrypted; this is
-the same practical model as most CLI tools. Use the environment variable or a
-secret manager if you need stronger guarantees.
-
-## Plan -> review -> approve
-
-In the REPL, `/plan <task>` generates a structured checklist you can edit,
-reorder, select, or delete before execution. `palicode plan` prints a plan;
-`palicode run --plan` prints one and requires `--yes` (or `--mode full-auto`) to
-execute. In the TUI, plan review happens in the Plan pane.
-
-Mutating tools are blocked until a plan step is approved. Outside plans, the
-approval mode decides.
-
-## Approval modes
-
-| Mode | Behaviour |
-|---|---|
-| `suggest` (default) | Ask before every mutating tool |
-| `auto-edit` | File writes/edits allowed; shell and other mutations ask |
-| `full-auto` | All tools allowed, except deny rules and built-in safety checks |
-
-Set with `--mode`, `--yes` (full-auto), `/mode <mode>` in the REPL, or
-`general.approval_mode` in config. The TUI shows an approval modal with
-`y` (once), `a` (remember this tool), `n`/`Esc` (deny).
-
-Deny rules can never be bypassed by full-auto. Built-in safety checks refuse
-root filesystem deletion, `mkfs`, raw device writes, power commands, and edits
-to `.git` metadata.
-
-## Permissions
-
-Rules use globs for the tool name and an optional subject (shell command, path,
-or task prompt). A matching deny always wins; otherwise the first matching
-allow/ask rule applies.
-
-```toml
-[permissions]
-[[permissions.rules]]
-tool = "run_shell"
-pattern = "git push*"
-action = "ask"        # allow | ask | deny
-
-[[permissions.rules]]
-tool = "write_file"
-pattern = "**/.env*"
-action = "deny"
-```
-
-## Providers
-
-Any OpenAI-compatible `/chat/completions` endpoint works.
+### Providers
 
 | Provider | Base URL | Credential |
 |---|---|---|
 | OpenCode Console | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+| Anthropic | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | Ollama | `http://localhost:11434/v1` | none |
 
-Environment variables:
-
-- `OPENCODE_API_KEY` - enables the OpenCode provider.
-- `OLLAMA_HOST` - e.g. `127.0.0.1:11434`; `/v1` is appended automatically.
-- `PALICODE_PROVIDER`, `PALICODE_MODEL` - default selection.
-- `PALICODE_LOG` - `error|warn|info|debug|trace` (or use `-v` / `-vv`).
-- `PALICODE_CONFIG` - alternate config path.
-- `PALICODE_DB` - alternate SQLite state database path.
-- `PALICODE_CREDENTIALS` - alternate credentials file (default: `~/.config/palicode/credentials.toml`).
-- `PALICODE_SANDBOX` - `true|false`.
-- `PALICODE_SHOW_REASONING=1` - show model thinking deltas in the REPL.
-
-Config lives at `~/.config/palicode/config.toml`; run `palicode config --init`
-to create it. Missing config files fall back to built-in defaults.
-
-HTTP 429 from OpenCode is a gateway rate limit/quota response (it is not a
-palicode bug). palicode retries up to two times with backoff and honors
-`Retry-After`; if it still fails, wait, switch model/provider, or check Console
-credits. Free models are throttled more aggressively than paid models.
-
-## Tools
-
-| Tool | Purpose |
-|---|---|
-| `read_file` | Line-numbered reads with offset/limit |
-| `write_file` | Create/overwrite, creates parent dirs |
-| `edit_file` | Exact unique string replacement, returns a diff |
-| `apply_patch` | Unified diff: multi-file, multi-hunk, create/delete |
-| `list_dir` | Sandboxed recursive listing |
-| `run_shell` | Non-interactive shell, cwd, timeout, process-group kill |
-| `grep` | ripgrep JSON when available, built-in fallback |
-| `glob` | .gitignore-aware glob matching |
-| `git_status` | Porcelain status |
-| `git_diff` | Unified diff / diffstat |
-| `task` | Read-only research subagent with its own context |
-| `task_dag` | Parallel read-only subagents with dependency ordering |
-
-All filesystem paths are resolved relative to the working directory and
-confined to the sandbox root (`tools.path_sandbox = true` by default).
-Symlink escapes are rejected. Tool output is truncated to keep context small.
-
-Research subagents are intentionally read-only: they get read/search/git tools
-but cannot edit files, run shell, or spawn another subagent. Use `task` for one
-focused investigation or `task_dag` to run several in parallel with dependency
-ordering.
-
-## Architecture
-
-- `agent/` - turn loop (`run_turn`), plan model + JSON planner, shared plan
-  executor, subagent runner
-- `approval/` - permission engine, glob rules, built-in safety denies, approvers
-- `event/` - `tokio::sync::broadcast` event bus (`Agent`, `Plan`, `PlanStep`,
-  `Subagent`, `Status`, `Error`)
-- `provider/` - OpenAI-compatible streaming, SSE parser, tool-call assembly
-- `tools/` - sandboxed tool implementations + registry
-- `state/` - SQLite schema/migrations, WAL checkpoints, sessions, plans/tasks,
-  handoffs
-- `credentials` - user-only (0600) provider key storage outside config.toml
-- `ui/` - ratatui app, chat/plan/diff/agent panes, Markdown + syntect answer
-  rendering, command palette, model switcher, themes, and the agent worker
-- `cli/` - REPL, headless run, plan review, config/discovery commands
-
-The TUI's agent worker owns the session; the UI communicates with it over
-channels and receives all streaming/tool/plan/subagent events. Approval
-requests are oneshot round-trips, so the worker pauses until the modal answers.
-
-## REPL commands
-
-`/plan <task>`, `/mode [mode]`, `/help`, `/models`, `/model <id>`,
-`/provider [name]`, `/tools`, `/system [prompt]`, `/clear`, `/cwd`,
-`/history`, `/quit`.
-
-## Verification
+Built-in presets also work without a `[[providers.list]]` block:
+`anthropic`, `openai`, `xai`, `google`, `openrouter`, `groq`, `mistral`,
+`deepseek`, `lmstudio`, and `vllm`. Store a key with
+`palicode auth set <name>` or set the preset's environment variable, then use
+`palicode --provider <name>`. For example:
 
 ```bash
-cargo test          # 154 tests: providers, SSE, plans, permissions, diff revert, TUI, Markdown, fs, search, shell, git, agent
-cargo clippy --all-targets -- -D warnings
+palicode auth login xai       # browser OAuth; --device for SSH/containers
+palicode auth set openai      # or paste an API key instead
+palicode tui --provider xai --model grok-4.7 --effort high
 ```
 
-See `palicode_master_plan.md` for the full roadmap. Phase 5 completes the
-planned feature set; future work is hardening, packaging, and deeper MCP/hooks
-support.
+OAuth is implemented for the `xai` preset, with PKCE browser authorization and
+RFC 8628 device authorization. Tokens are refreshed automatically before a
+provider request. Other presets use `auth set` or their environment variable.
+Set `OPENCODE_API_KEY`, `ANTHROPIC_API_KEY`, or run
+`palicode auth set <provider>`
+(or save a key via `F2` in the TUI) to use cloud models; `OLLAMA_HOST` selects a
+local Ollama server. `--effort low|medium|high|xhigh|max` (or
+`general.reasoning_effort`) is forwarded to providers that support reasoning
+effort. Anthropic prompt caching is enabled by default
+(`general.prompt_cache = true`). Model context limits, capabilities, and reference prices
+come from the embedded `assets/models.json` plus an optional models.dev cache
+written by `palicode models --refresh`; the cache is used for context meters and
+`/cost`, and a missing or malformed cache falls back to the embedded catalog.
+Override rates with
+`general.input_cost_per_mtok` / `general.output_cost_per_mtok`, or force a
+window with `general.context_window`.
+`PALICODE_PROVIDER` and `PALICODE_MODEL` set defaults; `-v` / `-vv` or
+`PALICODE_LOG` control logging.
+
+## How palicode compares
+
+palicode is a single Rust binary with fast startup, local-first defaults, and a
+hunk-level diff review loop. It already covers the terminal-agent basics:
+tools, permissions and sandboxing, `PALICODE.md`/`AGENTS.md`/`CLAUDE.md`
+memory, hooks, skills, custom agents, MCP resources, sessions, rewind, and
+headless JSON/stream-JSON output.
+
+The remaining gaps against Claude Code and OpenCode are tracked in
+[ROADMAP.md](ROADMAP.md). The short version:
+
+| Area | Status | Next step |
+|---|---|---|
+| Providers | OpenAI-compatible, Ollama, Anthropic, model catalog + pricing, key auth | OAuth login, cache-control tuning |
+| MCP | Resources, tools, prompts over stdio, streamable HTTP, and legacy SSE; OAuth refresh | Resource subscriptions and subscriptions/prompts pagination |
+| Planning | Plan mode + `todo_write` task list | TUI todo editing and reordering |
+| Memory | PALICODE/AGENTS/CLAUDE, rules, reviewable auto-memory | Semantic extraction and consolidation |
+| Cost | `/cost`, cache tokens, catalog pricing, budget cap | Per-turn breakdown and export |
+| Git | Inspect, commit, branch, PR via `gh` | Merge/rebase helpers |
+| Sessions | list/resume/search, fork, Markdown/JSON share | Interactive session picker previews |
+| Editing | Read/edit/patch, `/undo`/`/redo`, formatters | More formatter presets, richer apply_patch previews |
+| Code intelligence | Per-language LSP: diagnostics, definition, references, symbols, rename | LSP workspace edits preview, signature help |
+| Ecosystem | Local server, SDKs, ACP, JSON-RPC plugins, VS Code extension | Marketplace/Open VSX publishing |
+| Platforms | Linux/macOS sandbox, Windows PowerShell + Job Objects, CI matrix | Windows file/network isolation |
+
+Where palicode already leads: 30 ms startup and 9.2 MB RSS in the release
+build, bubblewrap/`sandbox-exec` isolation, deny → ask → allow permission
+rules, built-in test-to-fix verification, disposable git worktrees, secret
+redaction before transcripts are stored, and per-hunk accept/reject in the TUI.
+
+## License
+
+palicode is released under the [MIT License](LICENSE).

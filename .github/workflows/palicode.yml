@@ -1,0 +1,20 @@
+name: palicode PR review
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  palicode:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/palicode
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        with:
+          args: "--cwd . --mode dont-ask --max-budget-usd 2.00"
+          prompt: "Review the current diff for bugs and missing tests. Report concrete file paths."

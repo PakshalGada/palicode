@@ -236,6 +236,8 @@ impl Planner {
                     tools: Vec::new(),
                     temperature: Some(0.2),
                     max_tokens: Some(PLANNER_MAX_TOKENS),
+                    effort: None,
+                    prompt_cache: false,
                 })
                 .await
                 .context("planner request failed")?;

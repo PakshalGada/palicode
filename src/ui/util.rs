@@ -4,6 +4,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use textwrap::wrap;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
@@ -55,6 +56,36 @@ impl TextInput {
     pub fn insert(&mut self, ch: char) {
         self.chars.insert(self.cursor, ch);
         self.cursor += 1;
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.insert('\n');
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.value().split('\n').map(str::to_string).collect()
+    }
+
+    /// (0-based line, column) of the cursor.
+    pub fn cursor_position(&self) -> (usize, usize) {
+        let mut line = 0usize;
+        let mut column = 0usize;
+        for ch in self.chars.iter().take(self.cursor) {
+            if *ch == '\n' {
+                line += 1;
+                column = 0;
+            } else {
+                column += 1;
+            }
+        }
+        (line, column)
+    }
+
+    pub fn replace_from(&mut self, start: usize, value: &str) {
+        let start = start.min(self.chars.len());
+        self.chars.truncate(start);
+        self.chars.extend(value.chars());
+        self.cursor = self.chars.len();
     }
 
     pub fn backspace(&mut self) {
@@ -128,7 +159,7 @@ pub fn wrapped(
         } else {
             continuation_prefix
         };
-        let prefix_width = prefix.chars().count();
+        let prefix_width = display_width(prefix);
         let available = width.saturating_sub(prefix_width).max(1);
         let chunks = wrap(source, available);
         if chunks.is_empty() {
@@ -153,11 +184,30 @@ pub fn wrapped(
     lines
 }
 
+/// Display width of text in terminal cells (CJK and emoji count as two).
+pub fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Truncate to a terminal-cell width, appending an ellipsis when shortened.
 pub fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max {
         return text.to_string();
     }
-    let mut result: String = text.chars().take(max.saturating_sub(1)).collect();
+    let limit = max.saturating_sub(1);
+    let mut result = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width > limit {
+            break;
+        }
+        result.push(ch);
+        used += width;
+    }
     result.push('…');
     result
 }
@@ -198,6 +248,17 @@ mod tests {
         assert_eq!(popup.height, 20);
         assert_eq!(popup.x, 25);
         assert_eq!(popup.y, 10);
+    }
+
+    #[test]
+    fn truncation_counts_terminal_cells() {
+        let text = "你好世界";
+        assert_eq!(display_width(text), 8);
+        let truncated = truncate_chars(text, 5);
+        assert!(display_width(&truncated) <= 5);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", 0), "");
     }
 
     #[test]

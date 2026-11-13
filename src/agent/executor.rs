@@ -52,6 +52,7 @@ pub async fn execute_plan(
                 &prompt,
                 TurnOptions {
                     plan_step: Some(index + 1),
+                    ..TurnOptions::default()
                 },
                 &mut *emit,
             )
@@ -125,7 +126,14 @@ pub async fn execute_plan(
                              Fix the failures in the workspace, then stop. Do not modify the plan."
                         );
                         if session
-                            .run_turn_with(&prompt, TurnOptions { plan_step: Some(0) }, &mut *emit)
+                            .run_turn_with(
+                                &prompt,
+                                TurnOptions {
+                                    plan_step: Some(0),
+                                    ..TurnOptions::default()
+                                },
+                                &mut *emit,
+                            )
                             .await
                             .is_err()
                         {

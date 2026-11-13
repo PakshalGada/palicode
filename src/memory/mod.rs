@@ -60,9 +60,7 @@ pub struct ProjectMemory {
 impl ProjectMemory {
     /// Discover memory with the trust state carried by the config.
     pub fn load(cwd: &Path, config: &MemoryConfig, trusted: bool) -> Self {
-        let cwd = cwd
-            .canonicalize()
-            .unwrap_or_else(|_| cwd.to_path_buf());
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let mut memory = Self {
             cwd: cwd.clone(),
             files: Vec::new(),
@@ -87,6 +85,7 @@ impl ProjectMemory {
                 config.max_import_depth,
                 &excluded,
                 &cwd,
+                trusted,
                 &mut seen,
                 &mut memory.warnings,
             );
@@ -113,12 +112,6 @@ impl ProjectMemory {
         }
 
         memory
-    }
-
-    /// Load without a trust record. Kept for tests and for callers that have
-    /// already performed their own trust decision.
-    pub fn load_trusted(cwd: &Path, config: &MemoryConfig) -> Self {
-        Self::load(cwd, config, true)
     }
 
     pub fn always_rules(&self) -> impl Iterator<Item = &Rule> {
@@ -172,10 +165,7 @@ impl ProjectMemory {
             .iter()
             .enumerate()
             .filter(|(_, rule)| {
-                !rule.always
-                    && paths
-                        .iter()
-                        .any(|path| rule.matches(path, &self.cwd))
+                !rule.always && paths.iter().any(|path| rule.matches(path, &self.cwd))
             })
             .map(|(index, _)| index)
             .collect()
@@ -184,10 +174,7 @@ impl ProjectMemory {
     pub fn summary(&self) -> String {
         let mut lines = Vec::new();
         lines.push(format!("workspace: {}", self.cwd.display()));
-        lines.push(format!(
-            "instructions: {} file(s)",
-            self.files.len()
-        ));
+        lines.push(format!("instructions: {} file(s)", self.files.len()));
         for file in &self.files {
             lines.push(format!(
                 "  {} ({} bytes)",
@@ -205,10 +192,7 @@ impl ProjectMemory {
                 rule.patterns.join(", ")
             };
             let description = rule.description.as_deref().unwrap_or("(no description)");
-            lines.push(format!(
-                "  {} [{scope}] {description}",
-                rule.path.display()
-            ));
+            lines.push(format!("  {} [{scope}] {description}", rule.path.display()));
         }
         if !self.trusted {
             lines.push(
@@ -300,6 +284,7 @@ fn expand_imports(
     max_depth: usize,
     excluded: &GlobSet,
     cwd: &Path,
+    trusted: bool,
     seen: &mut HashSet<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> String {
@@ -380,6 +365,14 @@ fn expand_imports(
                 ));
                 continue;
             }
+            if !trusted && !canonical.starts_with(cwd) {
+                warnings.push(format!(
+                    "{}: external import {} is disabled until the workspace is trusted",
+                    path.display(),
+                    target.display()
+                ));
+                continue;
+            }
             if !seen.insert(canonical.clone()) {
                 continue;
             }
@@ -390,6 +383,7 @@ fn expand_imports(
                 max_depth,
                 excluded,
                 cwd,
+                trusted,
                 seen,
                 warnings,
             );
@@ -450,11 +444,7 @@ fn find_imports(masked: &str) -> Vec<(usize, usize, String)> {
             end += 1;
         }
         if end > start + 1 {
-            found.push((
-                start,
-                end,
-                masked[start + 1..end].trim().to_string(),
-            ));
+            found.push((start, end, masked[start + 1..end].trim().to_string()));
         }
         index = end;
     }
@@ -462,14 +452,14 @@ fn find_imports(masked: &str) -> Vec<(usize, usize, String)> {
 }
 
 fn resolve_import(importing: &Path, raw: &str) -> PathBuf {
-    if raw == "~" || raw.starts_with("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return if raw == "~" {
-                home
-            } else {
-                home.join(&raw[2..])
-            };
-        }
+    if (raw == "~" || raw.starts_with("~/"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return if raw == "~" {
+            home
+        } else {
+            home.join(&raw[2..])
+        };
     }
     let path = PathBuf::from(raw);
     if path.is_absolute() {
@@ -490,7 +480,16 @@ fn is_excluded(path: &Path, cwd: &Path, excluded: &GlobSet) -> bool {
         .to_string_lossy()
         .replace('\\', "/");
     if path.components().any(|component| {
-        matches!(component, Component::Normal(name) if name == ".git" || name == "node_modules")
+        matches!(
+            component,
+            Component::Normal(name)
+                if name == ".git"
+                    || name == "node_modules"
+                    || name == "target"
+                    || name == "dist"
+                    || name == "build"
+                    || name == ".venv"
+        )
     }) {
         return true;
     }
@@ -504,7 +503,10 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     {
         let front = rest[..end].trim_start_matches(['\r', '\n']);
         let body_start = end + 4;
-        return (Some(front), text[body_start..].trim_start_matches(['\r', '\n']));
+        return (
+            Some(front),
+            rest[body_start..].trim_start_matches(['\r', '\n']),
+        );
     }
     (None, text)
 }
@@ -536,7 +538,11 @@ fn parse_rule(path: &Path, cwd: &Path) -> Result<Option<Rule>> {
     let always = fields
         .get("alwaysapply")
         .or_else(|| fields.get("always"))
-        .map(|values| values.iter().any(|value| value.eq_ignore_ascii_case("true")))
+        .map(|values| {
+            values
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("true"))
+        })
         .unwrap_or(false)
         || patterns.is_empty();
     let description = fields
@@ -557,10 +563,7 @@ fn parse_rule(path: &Path, cwd: &Path) -> Result<Option<Rule>> {
     }
 
     // Keep relative rule paths stable for summaries.
-    let display_path = path
-        .strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_path_buf();
+    let display_path = path.strip_prefix(cwd).unwrap_or(path).to_path_buf();
     Ok(Some(Rule {
         id: path.to_path_buf(),
         path: display_path,
@@ -656,8 +659,7 @@ pub fn init_memory(cwd: &Path, force: bool) -> Result<InitReport> {
         );
     }
     let content = render_init(cwd)?;
-    std::fs::write(&path, &content)
-        .with_context(|| format!("cannot write {}", path.display()))?;
+    std::fs::write(&path, &content).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(InitReport {
         path,
         bytes: content.len(),
@@ -730,7 +732,8 @@ fn readme_summary(cwd: &Path) -> Option<String> {
                 }
                 continue;
             }
-            if trimmed.starts_with("```") || trimmed.starts_with("![") || trimmed.starts_with("[![") {
+            if trimmed.starts_with("```") || trimmed.starts_with("![") || trimmed.starts_with("[![")
+            {
                 continue;
             }
             started = true;
@@ -779,10 +782,7 @@ fn detect_stack(cwd: &Path) -> (String, Vec<(&'static str, &'static str)>) {
     {
         return (
             "Python".to_string(),
-            vec![
-                ("test", "pytest"),
-                ("install", "pip install -e ."),
-            ],
+            vec![("test", "pytest"), ("install", "pip install -e .")],
         );
     }
     if cwd.join("go.mod").is_file() {
@@ -843,8 +843,7 @@ pub fn append_note(cwd: &Path, note: &str) -> Result<PathBuf> {
     }
     let path = cwd.join("PALICODE.md");
     let mut text = if path.is_file() {
-        std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?
+        std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?
     } else {
         let name = cwd
             .file_name()
@@ -861,9 +860,15 @@ pub fn append_note(cwd: &Path, note: &str) -> Result<PathBuf> {
     if !text.ends_with('\n') {
         text.push('\n');
     }
+    let fingerprint = crate::autolearn::normalize(note);
+    if text.lines().any(|line| {
+        let line = line.trim().trim_start_matches("- ").trim();
+        !line.is_empty() && crate::autolearn::normalize(line) == fingerprint
+    }) {
+        return Ok(path);
+    }
     text.push_str(&format!("- {note}\n"));
-    std::fs::write(&path, text)
-        .with_context(|| format!("cannot write {}", path.display()))?;
+    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
 }
 
@@ -872,8 +877,8 @@ pub fn paths_for_tool(name: &str, args: &serde_json::Value, cwd: &Path) -> Vec<P
     let string = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
     let mut paths = Vec::new();
     match name {
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob" | "git_diff"
-        | "git_status" => {
+        "read_file" | "read_media" | "write_file" | "edit_file" | "multi_edit" | "list_dir"
+        | "grep" | "glob" | "git_diff" | "git_status" => {
             if let Some(path) = string("path").filter(|value| !value.trim().is_empty()) {
                 paths.push(resolve(cwd, path));
             }
@@ -891,9 +896,6 @@ pub fn paths_for_tool(name: &str, args: &serde_json::Value, cwd: &Path) -> Vec<P
                         .unwrap_or(header)
                         .trim()
                         .trim_matches('"');
-                    if path == "/dev/null" || path.is_empty() {
-                        continue;
-                    }
                     let path = path
                         .strip_prefix("a/")
                         .or_else(|| path.strip_prefix("b/"))
@@ -942,7 +944,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         write(&nested.join("CLAUDE.md"), "nested instructions");
 
-        let memory = ProjectMemory::load_trusted(&nested, &MemoryConfig::default());
+        let memory = ProjectMemory::load(&nested, &MemoryConfig::default(), true);
         let joined = memory.render_prompt();
         assert!(joined.contains("root instructions"));
         assert!(!joined.contains("should not win"));
@@ -954,11 +956,14 @@ mod tests {
     fn expands_imports_but_not_inside_code() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        write(&root.join("PALICODE.md"), "start\n@extra.md\n```\n@ignored.md\n```\nend");
+        write(
+            &root.join("PALICODE.md"),
+            "start\n@extra.md\n```\n@ignored.md\n```\nend",
+        );
         write(&root.join("extra.md"), "imported text");
         write(&root.join("ignored.md"), "must not appear");
 
-        let memory = ProjectMemory::load_trusted(&root, &MemoryConfig::default());
+        let memory = ProjectMemory::load(&root, &MemoryConfig::default(), true);
         let text = memory.render_prompt();
         assert!(text.contains("imported text"));
         assert!(!text.contains("must not appear"));
@@ -981,9 +986,11 @@ mod tests {
             );
         }
         write(&root.join("PALICODE.md"), "@file0.md");
-        let mut config = MemoryConfig::default();
-        config.max_import_depth = 2;
-        let memory = ProjectMemory::load_trusted(&root, &config);
+        let config = MemoryConfig {
+            max_import_depth: 3,
+            ..MemoryConfig::default()
+        };
+        let memory = ProjectMemory::load(&root, &config, true);
         let text = memory.render_prompt();
         assert!(text.contains("level0"));
         assert!(text.contains("level2"));
@@ -1002,18 +1009,40 @@ mod tests {
             &root.join(".palicode/rules/always.md"),
             "---\ndescription: Always\n---\nBe concise.",
         );
-        let memory = ProjectMemory::load_trusted(&root, &MemoryConfig::default());
+        let memory = ProjectMemory::load(&root, &MemoryConfig::default(), true);
         assert_eq!(memory.rules.len(), 2);
-        assert!(memory.always_rules().any(|rule| rule.body.contains("Be concise")));
+        assert!(
+            memory
+                .always_rules()
+                .any(|rule| rule.body.contains("Be concise"))
+        );
         assert!(memory.render_prompt().contains("Be concise"));
         assert!(!memory.render_prompt().contains("Use rustfmt"));
 
         let matches = memory.matching_rules(&[root.join("src/lib.rs")]);
         assert_eq!(matches.len(), 1);
         assert!(memory.rules[matches[0]].body.contains("rustfmt"));
-        assert!(memory
-            .matching_rules(&[root.join("README.md")])
-            .is_empty());
+        assert!(memory.matching_rules(&[root.join("README.md")]).is_empty());
+    }
+
+    #[test]
+    fn project_rules_are_gated_by_trust() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root.join(".palicode/rules/secret.md"),
+            "---\npaths:\n  - src/**\n---\nSECRET PROJECT RULE",
+        );
+        let trusted = ProjectMemory::load(&root, &MemoryConfig::default(), true);
+        assert!(
+            trusted
+                .rules
+                .iter()
+                .any(|rule| rule.body.contains("SECRET"))
+        );
+        let untrusted = ProjectMemory::load(&root, &MemoryConfig::default(), false);
+        assert!(untrusted.rules.is_empty());
+        assert!(!untrusted.trusted);
     }
 
     #[test]
@@ -1021,7 +1050,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write(&root.join("Cargo.toml"), "[package]\nname = \"demo\"\n");
-        write(&root.join("README.md"), "# Demo\n\nA useful demo project.\n");
+        write(
+            &root.join("README.md"),
+            "# Demo\n\nA useful demo project.\n",
+        );
         write(&root.join("src/main.rs"), "fn main() {}");
         let report = init_memory(&root, false).unwrap();
         let text = std::fs::read_to_string(report.path).unwrap();
@@ -1036,11 +1068,30 @@ mod tests {
     fn appends_notes() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        write(&root.join("PALICODE.md"), "# Demo\n\n## Notes\n\n- existing\n");
+        write(
+            &root.join("PALICODE.md"),
+            "# Demo\n\n## Notes\n\n- existing\n",
+        );
         append_note(&root, "tests use a fixture server").unwrap();
+        append_note(&root, "- Tests   use a fixture server").unwrap();
         let text = std::fs::read_to_string(root.join("PALICODE.md")).unwrap();
         assert!(text.contains("- tests use a fixture server"));
         assert!(text.contains("- existing"));
+        assert_eq!(text.matches("fixture server").count(), 1);
+    }
+
+    #[test]
+    fn merged_facts_are_injected_into_the_prompt() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root.join("PALICODE.md"),
+            "# Demo\n\n## Notes\n\n- Always run cargo fmt before committing\n",
+        );
+        let memory = ProjectMemory::load(&root, &MemoryConfig::default(), true);
+        let prompt = memory.render_prompt();
+        assert!(prompt.contains("<project-memory>"));
+        assert!(prompt.contains("Always run cargo fmt before committing"));
     }
 
     #[test]

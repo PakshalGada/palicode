@@ -36,8 +36,7 @@ impl TrustStore {
         let entries = if path.is_file() {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("cannot read trust file {}", path.display()))?;
-            let value: toml::Value = text
-                .parse()
+            let value: toml::Value = toml::from_str(&text)
                 .with_context(|| format!("invalid trust file {}", path.display()))?;
             value
                 .get("trusted")
@@ -63,9 +62,9 @@ impl TrustStore {
         let Ok(cwd) = cwd.canonicalize() else {
             return false;
         };
-        self.entries.iter().any(|entry| {
-            entry.canonicalize().unwrap_or_else(|_| entry.clone()) == cwd
-        })
+        self.entries
+            .iter()
+            .any(|entry| entry.canonicalize().unwrap_or_else(|_| entry.clone()) == cwd)
     }
 
     pub fn trust(&mut self, cwd: &Path) -> Result<()> {
@@ -81,10 +80,6 @@ impl TrustStore {
         let removed = self.entries.remove(&cwd);
         self.save()?;
         Ok(removed)
-    }
-
-    pub fn entries(&self) -> impl Iterator<Item = &PathBuf> {
-        self.entries.iter()
     }
 
     fn save(&self) -> Result<()> {
@@ -151,6 +146,5 @@ mod tests {
         store.trust(&workspace).unwrap();
         let reloaded = TrustStore::load_at(&file).unwrap();
         assert!(reloaded.is_trusted(&workspace));
-        assert!(reloaded.entries().any(|entry| entry == &workspace));
     }
 }

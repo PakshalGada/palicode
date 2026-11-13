@@ -17,53 +17,20 @@ pub fn estimate_json_tokens(value: &serde_json::Value) -> u64 {
 
 /// Context window for a model id. Unknown ids get a conservative default.
 ///
-/// The table is prefix/substring based because model ids carry provider
-/// prefixes (`openai/`, `anthropic.`, `ollama/`, `:free`, ...).
+/// The catalog (`assets/models.json`) matches provider prefixes and date
+/// suffixes, so `anthropic/claude-sonnet-4-5-20250929` and `claude-sonnet-4`
+/// resolve to the same entry.
 pub fn context_window(model: &str) -> u64 {
-    let model = model.to_ascii_lowercase();
+    crate::model_catalog::context_window(model).unwrap_or(128_000)
+}
 
-    // Long-context Claude 5.5 family.
-    if model.contains("claude") {
-        if model.contains("5-5") || model.contains("5.5") || model.contains("fable") {
-            return 1_000_000;
-        }
-        return 200_000;
+/// Catalog value, or a positive explicit override from configuration.
+pub fn context_window_with_override(model: &str, override_window: u64) -> u64 {
+    if override_window > 0 {
+        override_window
+    } else {
+        context_window(model)
     }
-
-    if model.contains("deepseek") {
-        return 128_000;
-    }
-    if model.contains("gemini") {
-        return 1_000_000;
-    }
-    if model.contains("kimi") || model.contains("moonshot") {
-        return 256_000;
-    }
-    if model.contains("qwen") {
-        // qwen3.5 ships with a 128K window; older coder models often 32K.
-        return if model.contains("qwen3") {
-            131_072
-        } else {
-            32_768
-        };
-    }
-    if model.contains("gpt-5")
-        || model.contains("gpt-4.1")
-        || model.contains("o3")
-        || model.contains("o4")
-    {
-        return 1_000_000;
-    }
-    if model.contains("gpt-4o") || model.contains("gpt-4-turbo") {
-        return 128_000;
-    }
-    if model.contains("llama") {
-        return 131_072;
-    }
-    if model.contains("mistral") || model.contains("mixtral") {
-        return 131_072;
-    }
-    128_000
 }
 
 /// Everything the context meter needs, in estimated tokens.
@@ -128,7 +95,9 @@ mod tests {
     fn knows_common_context_windows() {
         assert_eq!(context_window("anthropic/claude-opus-5-5"), 1_000_000);
         assert_eq!(context_window("deepseek-v4.1-flash"), 128_000);
-        assert_eq!(context_window("qwen3.5:9b"), 131_072);
+        assert_eq!(context_window("qwen3.5:9b"), 1_000_000);
+        assert_eq!(context_window("openai/gpt-4.1"), 1_047_576);
+        assert_eq!(context_window("openai/gpt-5"), 400_000);
         assert_eq!(context_window("unknown-model"), 128_000);
     }
 

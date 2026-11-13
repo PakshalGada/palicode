@@ -7,6 +7,7 @@ use crate::ui::util::{slice_chars, truncate_chars};
 use anyhow::{Context, Result, bail};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffMode {
@@ -411,9 +412,10 @@ impl DiffPane {
                     self.hunk_lines.push(lines.len());
                     let selected = self.hunk_lines.len() - 1 == self.selected_hunk;
                     lines.push(hunk_header(hunk, selected, width, theme));
+                    let word_changes = word_changes(&hunk.hunk);
                     let mut old_line = hunk.hunk.old_start;
                     let mut new_line = hunk.hunk.new_start;
-                    for line in &hunk.hunk.lines {
+                    for (line_index, line) in hunk.hunk.lines.iter().enumerate() {
                         let (old_no, new_no, sign) = match line.kind {
                             '+' => {
                                 let current = new_line;
@@ -434,8 +436,17 @@ impl DiffPane {
                             }
                         };
                         lines.push(unified_body_line(
-                            old_no, new_no, sign, &line.text, &path, width, x_scroll, theme,
-                            syntax, selected,
+                            old_no,
+                            new_no,
+                            sign,
+                            &line.text,
+                            &path,
+                            width,
+                            x_scroll,
+                            theme,
+                            syntax,
+                            selected,
+                            word_changes.get(&line_index).map(Vec::as_slice),
                         ));
                     }
                     lines.push(Line::from(""));
@@ -482,6 +493,67 @@ impl DiffPane {
 
         lines
     }
+}
+
+/// Pair removed/added lines in a hunk and return character ranges that differ
+/// from the counterpart. Used for word-level highlighting.
+fn word_changes(hunk: &Hunk) -> HashMap<usize, Vec<(usize, usize)>> {
+    let mut result: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut index = 0usize;
+    while index < hunk.lines.len() {
+        if hunk.lines[index].kind != '-' {
+            index += 1;
+            continue;
+        }
+        let removed_start = index;
+        while index < hunk.lines.len() && hunk.lines[index].kind == '-' {
+            index += 1;
+        }
+        let added_start = index;
+        while index < hunk.lines.len() && hunk.lines[index].kind == '+' {
+            index += 1;
+        }
+        let removed_count = added_start - removed_start;
+        let added_count = index - added_start;
+        for pair in 0..removed_count.min(added_count) {
+            let removed = hunk.lines[removed_start + pair].text.as_str();
+            let added = hunk.lines[added_start + pair].text.as_str();
+            let (old_range, new_range) = changed_ranges(removed, added);
+            if let Some(range) = old_range {
+                result.entry(removed_start + pair).or_default().push(range);
+            }
+            if let Some(range) = new_range {
+                result.entry(added_start + pair).or_default().push(range);
+            }
+        }
+    }
+    result
+}
+
+type ChangeRange = Option<(usize, usize)>;
+
+fn changed_ranges(old: &str, new: &str) -> (ChangeRange, ChangeRange) {
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_chars.len().saturating_sub(prefix)
+        && suffix < new_chars.len().saturating_sub(prefix)
+        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_range = (prefix < old_chars.len().saturating_sub(suffix))
+        .then_some((prefix, old_chars.len().saturating_sub(suffix)));
+    let new_range = (prefix < new_chars.len().saturating_sub(suffix))
+        .then_some((prefix, new_chars.len().saturating_sub(suffix)));
+    (old_range, new_range)
 }
 
 fn from_patch(file: FilePatch, tool: &str) -> FileDiffView {
@@ -574,6 +646,7 @@ fn unified_body_line(
     theme: &Theme,
     syntax: &SyntaxEngine,
     selected: bool,
+    word_changes: Option<&[(usize, usize)]>,
 ) -> Line<'static> {
     let palette = theme.palette;
     let (sign_color, background) = match sign {
@@ -599,15 +672,53 @@ fn unified_body_line(
 
     let available = width.saturating_sub(12) as usize;
     let visible = slice_chars(text, x_scroll, available);
-    let highlighted = syntax.highlight(&visible, path, theme.mode);
+    let word_background = match sign {
+        '+' => Some(palette.word_added_bg),
+        '-' => Some(palette.word_removed_bg),
+        _ => None,
+    };
     let mut used = 0usize;
-    for (style, chunk) in highlighted {
-        used += chunk.chars().count();
-        let style = match background {
-            Some(background) => style.bg(background),
-            None => style,
-        };
-        spans.push(Span::styled(chunk, style));
+    if let (Some(changes), Some(word_background)) = (word_changes, word_background) {
+        let chars: Vec<char> = visible.chars().collect();
+        let mut index = 0usize;
+        while index < chars.len() {
+            let absolute = x_scroll + index;
+            let changed = changes
+                .iter()
+                .any(|(start, end)| absolute >= *start && absolute < *end);
+            let mut end_index = index + 1;
+            while end_index < chars.len() {
+                let next_absolute = x_scroll + end_index;
+                let next_changed = changes
+                    .iter()
+                    .any(|(start, end)| next_absolute >= *start && next_absolute < *end);
+                if next_changed != changed {
+                    break;
+                }
+                end_index += 1;
+            }
+            let chunk: String = chars[index..end_index].iter().collect();
+            used += end_index - index;
+            let mut style = Style::default().fg(if changed { palette.fg } else { palette.dim });
+            if let Some(background) = background {
+                style = style.bg(background);
+            }
+            if changed {
+                style = style.bg(word_background);
+            }
+            spans.push(Span::styled(chunk, style));
+            index = end_index;
+        }
+    } else {
+        let highlighted = syntax.highlight(&visible, path, theme.mode);
+        for (style, chunk) in highlighted {
+            used += chunk.chars().count();
+            let style = match background {
+                Some(background) => style.bg(background),
+                None => style,
+            };
+            spans.push(Span::styled(chunk, style));
+        }
     }
     if visible.chars().count() > used {
         let pad = " ".repeat(visible.chars().count() - used);
@@ -719,6 +830,31 @@ mod tests {
 
     fn context(root: &Path) -> ToolContext {
         ToolContext::from_config(root, &ToolsConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn computes_word_level_change_ranges() {
+        let (old, new) = changed_ranges("let value = one;", "let value = two;");
+        assert!(old.is_some());
+        assert!(new.is_some());
+        let (old_start, old_end) = old.unwrap();
+        assert_eq!(
+            "let value = one;"
+                .chars()
+                .skip(old_start)
+                .take(old_end - old_start)
+                .collect::<String>(),
+            "one"
+        );
+        let (new_start, new_end) = new.unwrap();
+        assert_eq!(
+            "let value = two;"
+                .chars()
+                .skip(new_start)
+                .take(new_end - new_start)
+                .collect::<String>(),
+            "two"
+        );
     }
 
     #[test]

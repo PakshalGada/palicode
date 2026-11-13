@@ -9,22 +9,55 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SubagentRequest {
     pub description: String,
     pub prompt: String,
+    /// Named agent definition from `.palicode/agents/*.md`.
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// Overrides the agent definition's tool list for this run.
+    pub allowed_tools: Vec<String>,
+    /// Optional system prompt override (skills/agents).
+    pub system_prompt: Option<String>,
+    pub background: bool,
+    /// Continue an earlier sidechain by id instead of starting fresh.
+    pub continue_from: Option<String>,
+    /// Run in a throwaway git worktree.
+    pub worktree: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SubagentOutput {
     pub summary: String,
     pub steps: usize,
     pub tool_calls: usize,
+    pub id: String,
+    pub background: bool,
+    pub transcript_path: Option<String>,
 }
 
 #[async_trait]
 pub trait SubagentRunner: Send + Sync {
     async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput>;
+
+    /// Completed background agents since the last call.
+    fn take_notifications(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Continue a sidechain with another prompt.
+    async fn continue_agent(&self, id: &str, prompt: &str) -> Result<SubagentOutput> {
+        let _ = (id, prompt);
+        bail!("this subagent runner does not support continuation")
+    }
+
+    /// Read a persisted sidechain transcript.
+    #[allow(dead_code)]
+    fn transcript(&self, id: &str) -> Option<Vec<String>> {
+        let _ = id;
+        None
+    }
 }
 
 pub struct TaskTool;
@@ -51,6 +84,26 @@ impl Tool for TaskTool {
                 "prompt": {
                     "type": "string",
                     "description": "Complete task for the subagent, including paths and what to report."
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional named agent definition from .palicode/agents."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override for this subagent."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Start the agent in the background and return an id immediately."
+                },
+                "continue_from": {
+                    "type": "string",
+                    "description": "Continue an earlier sidechain by agent id."
+                },
+                "worktree": {
+                    "type": "boolean",
+                    "description": "Run in a throwaway git worktree; the main tree is untouched."
                 }
             }),
             &["description", "prompt"],
@@ -72,21 +125,72 @@ impl Tool for TaskTool {
             .subagent
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("subagents are not available in this context"))?;
-        let result = runner
-            .run(SubagentRequest {
-                description: description.clone(),
-                prompt,
-            })
-            .await?;
+        let background = args
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let worktree = args
+            .get("worktree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let request = SubagentRequest {
+            description: description.clone(),
+            prompt,
+            agent: args
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            model: args
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            allowed_tools: args
+                .get("allowed_tools")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            background,
+            continue_from: args
+                .get("continue_from")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            worktree,
+            ..SubagentRequest::default()
+        };
+        let result = if let Some(id) = &request.continue_from {
+            runner.continue_agent(id, &request.prompt).await?
+        } else {
+            runner.run(request).await?
+        };
 
+        if result.background {
+            return Ok(ToolOutput::text(format!(
+                "Started background agent '{}' (id {}). It will report back when finished; use task with continue_from=\"{}\" for a follow-up.",
+                description, result.id, result.id
+            )));
+        }
         let summary = if result.summary.trim().is_empty() {
             "(subagent produced no final answer)".to_string()
         } else {
             result.summary.trim().to_string()
         };
+        let mut suffix = if result.id.is_empty() {
+            String::new()
+        } else {
+            format!(" id={}", result.id)
+        };
+        if let Some(path) = &result.transcript_path {
+            suffix.push_str(&format!(" transcript={path}"));
+        }
         Ok(ToolOutput::text(format!(
-            "Subagent '{description}' finished ({} steps, {} tool calls):\n{summary}",
-            result.steps, result.tool_calls
+            "Subagent '{description}' finished ({} steps, {} tool calls{}):\n{summary}",
+            result.steps, result.tool_calls, suffix
         )))
     }
 }
@@ -110,6 +214,7 @@ mod tests {
                 summary: "Found it in src/a.rs".to_string(),
                 steps: 2,
                 tool_calls: 3,
+                ..SubagentOutput::default()
             })
         }
     }
@@ -149,6 +254,7 @@ mod tests {
                 summary: format!("finished {}", request.description),
                 steps: 1,
                 tool_calls: 0,
+                ..SubagentOutput::default()
             })
         }
     }
@@ -345,6 +451,7 @@ impl Tool for TaskDagTool {
                 let request = SubagentRequest {
                     description: task.description.clone(),
                     prompt: task.prompt.clone(),
+                    ..SubagentRequest::default()
                 };
                 async move {
                     let result = runner.run(request).await.map_err(|err| format!("{err:#}"));

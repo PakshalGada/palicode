@@ -1,10 +1,13 @@
-//! Provider abstraction: OpenAI-compatible chat completions with streaming.
+//! Provider abstraction: OpenAI-compatible and Anthropic chat completions with streaming.
 
+pub mod anthropic;
 pub mod openai;
+pub mod presets;
 pub mod types;
 
 pub use types::{
-    ChatRequest, ChatResponse, Message, Provider, StreamEvent, ToolCall, ToolSpec, Usage,
+    ChatRequest, ChatResponse, ImageContent, Message, Provider, StreamEvent, ToolCall, ToolSpec,
+    Usage,
 };
 
 use crate::config::{Config, ProviderConfig};
@@ -57,6 +60,10 @@ pub fn build(config: &ProviderConfig, client: &reqwest::Client) -> Result<Arc<dy
             let provider = openai::OpenAiCompatible::new(config, client.clone())?;
             Ok(Arc::new(provider))
         }
+        "anthropic" | "claude" => {
+            let provider = anthropic::Anthropic::new(config, client.clone())?;
+            Ok(Arc::new(provider))
+        }
         other => bail!("unsupported provider type '{other}'"),
     }
 }
@@ -89,20 +96,23 @@ pub async fn probe_all(config: &Config) -> Vec<ProviderProbe> {
         } else {
             // Some gateways (OpenCode Console) expose their model catalog
             // publicly, so list even when no key is configured.
-            match build(cfg, &client) {
-                Ok(provider) => match timeout(PROBE_TIMEOUT, provider.list_models()).await {
-                    Ok(Ok(models)) => Ok(models),
-                    Ok(Err(err)) if !has_credentials => Err(format!(
-                        "missing API key (set ${}): {err:#}",
-                        cfg.api_key_env
-                    )),
-                    Ok(Err(err)) => Err(format!("{err:#}")),
-                    Err(_) if !has_credentials => {
-                        Err(format!("missing API key (set ${})", cfg.api_key_env))
-                    }
-                    Err(_) => Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())),
-                },
+            match crate::oauth::ensure_fresh(&cfg.name, &client).await {
                 Err(err) => Err(format!("{err:#}")),
+                Ok(()) => match build(cfg, &client) {
+                    Ok(provider) => match timeout(PROBE_TIMEOUT, provider.list_models()).await {
+                        Ok(Ok(models)) => Ok(models),
+                        Ok(Err(err)) if !has_credentials => Err(format!(
+                            "missing API key (set ${}): {err:#}",
+                            cfg.api_key_env
+                        )),
+                        Ok(Err(err)) => Err(format!("{err:#}")),
+                        Err(_) if !has_credentials => {
+                            Err(format!("missing API key (set ${})", cfg.api_key_env))
+                        }
+                        Err(_) => Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())),
+                    },
+                    Err(err) => Err(format!("{err:#}")),
+                },
             }
         };
         probes.push(ProviderProbe {
@@ -132,14 +142,25 @@ pub async fn resolve(
         .map(str::to_string)
         .or_else(|| config.general.default_provider.clone());
 
+    // A preset may be selected by name without a config block. The local
+    // binding must live until the end of the function so `candidates` can
+    // borrow it.
+    let preset_provider;
     let candidates: Vec<&ProviderConfig> = if let Some(name) = &requested_provider {
-        let provider = config
-            .provider(name)
-            .with_context(|| format!("unknown provider '{name}'"))?;
-        if !provider.enabled {
-            bail!("provider '{name}' is disabled in config");
+        if let Some(provider) = config.provider(name) {
+            if !provider.enabled {
+                bail!("provider '{name}' is disabled in config");
+            }
+            vec![provider]
+        } else if let Some(provider) = presets::get(name) {
+            preset_provider = provider;
+            vec![&preset_provider]
+        } else {
+            bail!(
+                "unknown provider '{name}' (built-in presets: {}); configure it under [[providers.list]]",
+                presets::names().join(", ")
+            );
         }
-        vec![provider]
     } else {
         let mut list: Vec<&ProviderConfig> = config.enabled_providers().collect();
         // Prefer providers that have credentials, stable within that ordering.
@@ -150,10 +171,27 @@ pub async fn resolve(
     let mut failures = Vec::new();
     for cfg in candidates {
         if !cfg.has_credentials() {
-            failures.push(format!(
-                "{}: missing API key (set ${})",
-                cfg.name, cfg.api_key_env
-            ));
+            if presets::oauth_for(&cfg.name).is_some() {
+                failures.push(format!(
+                    "{}: not signed in (run `palicode auth login {}`)",
+                    cfg.name, cfg.name
+                ));
+            } else if cfg.api_key_env.trim().is_empty() {
+                failures.push(format!("{}: no credentials configured", cfg.name));
+            } else {
+                failures.push(format!(
+                    "{}: missing API key (set ${})",
+                    cfg.name, cfg.api_key_env
+                ));
+            }
+            continue;
+        }
+        if let Err(err) = crate::oauth::ensure_fresh(&cfg.name, &client).await {
+            let reason = format!("{}: {err:#}", cfg.name);
+            if requested_provider.is_some() {
+                bail!("{reason}");
+            }
+            failures.push(reason);
             continue;
         }
         let provider = build(cfg, &client)

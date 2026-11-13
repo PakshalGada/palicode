@@ -1,0 +1,5 @@
+{"type":"summary","summary":"Fix the parser","sessionId":"claude-fixture","cwd":"/tmp/palicode-import-fixture"}
+{"type":"user","sessionId":"claude-fixture","cwd":"/tmp/palicode-import-fixture","message":{"role":"user","content":[{"type":"text","text":"Please fix the parser in src/parser.rs"}]}}
+{"type":"assistant","sessionId":"claude-fixture","cwd":"/tmp/palicode-import-fixture","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"I will inspect it."},{"type":"tool_use","id":"tool-1","name":"read_file","input":{"path":"src/parser.rs"}}]}}
+{"type":"user","sessionId":"claude-fixture","cwd":"/tmp/palicode-import-fixture","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"text","text":"fn parse() { todo!() }"}]}]}}
+{"type":"assistant","sessionId":"claude-fixture","cwd":"/tmp/palicode-import-fixture","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"The parser is fixed."}]}}

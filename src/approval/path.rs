@@ -12,16 +12,14 @@
 
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobMatcher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct PathPattern {
-    raw: String,
     negated: bool,
     matcher: GlobMatcher,
     /// Match against the absolute path instead of the workspace-relative path.
     absolute: bool,
-    base: Option<PathBuf>,
 }
 
 impl PathPattern {
@@ -34,8 +32,8 @@ impl PathPattern {
             Some(rest) => (true, rest.trim()),
             None => (false, raw),
         };
-        let (pattern, absolute, base) = if let Some(rest) = raw.strip_prefix("//") {
-            (format!("/{rest}"), true, None)
+        let (pattern, absolute) = if let Some(rest) = raw.strip_prefix("//") {
+            (format!("/{rest}"), true)
         } else if raw == "~" || raw.starts_with("~/") {
             let home = dirs::home_dir().context("cannot determine home directory")?;
             let joined = if raw == "~" {
@@ -43,11 +41,11 @@ impl PathPattern {
             } else {
                 home.join(&raw[2..])
             };
-            (joined.to_string_lossy().to_string(), true, Some(home))
+            (joined.to_string_lossy().to_string(), true)
         } else if let Some(rest) = raw.strip_prefix("./") {
-            (rest.to_string(), false, None)
+            (rest.to_string(), false)
         } else {
-            (raw.to_string(), false, None)
+            (raw.to_string(), false)
         };
         let matcher = GlobBuilder::new(&pattern)
             .literal_separator(false)
@@ -56,16 +54,10 @@ impl PathPattern {
             .with_context(|| format!("invalid path pattern '{raw}'"))?
             .compile_matcher();
         Ok(Self {
-            raw: raw.to_string(),
             negated,
             matcher,
             absolute,
-            base,
         })
-    }
-
-    pub fn raw(&self) -> &str {
-        &self.raw
     }
 
     pub fn matches(&self, path: &Path, cwd: &Path) -> bool {
@@ -74,8 +66,13 @@ impl PathPattern {
         } else {
             cwd.join(path)
         };
-        let canonical = lexical.canonicalize().unwrap_or_else(|_| lexical.clone());
-        let hit = self.matches_one(&lexical, cwd) || self.matches_one(&canonical, cwd);
+        let canonical = lexical.canonicalize();
+        let hit = match canonical {
+            // When the path resolves through a symlink, the real path decides.
+            // This prevents `src/link -> /etc` from satisfying `./src/**`.
+            Ok(canonical) if canonical != lexical => self.matches_one(&canonical, cwd),
+            _ => self.matches_one(&lexical, cwd),
+        };
         if self.negated { !hit } else { hit }
     }
 
@@ -84,25 +81,21 @@ impl PathPattern {
             let value = path.to_string_lossy().replace('\\', "/");
             self.matcher.is_match(value)
         } else {
-            let relative = path.strip_prefix(cwd).unwrap_or(path);
+            let Ok(relative) = path.strip_prefix(cwd) else {
+                return false;
+            };
             let value = relative.to_string_lossy().replace('\\', "/");
             if self.matcher.is_match(&value) {
                 return true;
             }
             // Also match against the basename for patterns such as `*.pem`.
-            if let Some(name) = relative.file_name() {
-                if self.matcher.is_match(name) {
-                    return true;
-                }
+            if let Some(name) = relative.file_name()
+                && self.matcher.is_match(name)
+            {
+                return true;
             }
-            // And the absolute form, for patterns written that way.
-            let absolute = path.to_string_lossy().replace('\\', "/");
-            self.matcher.is_match(absolute)
+            false
         }
-    }
-
-    pub fn base(&self) -> Option<&Path> {
-        self.base.as_deref()
     }
 }
 
@@ -147,6 +140,19 @@ mod tests {
         let pattern = PathPattern::compile("//etc/**").unwrap();
         assert!(pattern.matches(Path::new("/etc/hosts"), &cwd));
         assert!(!pattern.matches(&cwd.join("etc/hosts"), &cwd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_decides_matching() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), cwd.join("link")).unwrap();
+        let pattern = PathPattern::compile("./**").unwrap();
+        // The lexical path is under cwd, but the real path is outside it.
+        assert!(!pattern.matches(&cwd.join("link"), &cwd));
     }
 
     #[test]

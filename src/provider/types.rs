@@ -38,10 +38,18 @@ pub struct ToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageContent {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageContent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,6 +61,7 @@ impl Message {
         Self {
             role: Role::System,
             content: Some(content.into()),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -62,6 +71,17 @@ impl Message {
         Self {
             role: Role::User,
             content: Some(content.into()),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageContent>) -> Self {
+        Self {
+            role: Role::User,
+            content: Some(content.into()),
+            images,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -71,6 +91,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             content,
+            images: Vec::new(),
             tool_calls,
             tool_call_id: None,
         }
@@ -80,6 +101,7 @@ impl Message {
         Self {
             role: Role::Tool,
             content: Some(content.into()),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
         }
@@ -122,6 +144,14 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// Prompt tokens served from a provider cache (OpenAI cached_tokens,
+    /// Anthropic cache_read_input_tokens).
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to a provider cache (Anthropic
+    /// cache_creation_input_tokens).
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +161,10 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// Optional reasoning effort (low, medium, high, xhigh, max).
+    pub effort: Option<String>,
+    /// Request provider-side prompt caching where supported (Anthropic).
+    pub prompt_cache: bool,
 }
 
 #[derive(Debug, Clone, Default)]

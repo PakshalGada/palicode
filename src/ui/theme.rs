@@ -7,7 +7,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
@@ -36,6 +36,8 @@ pub struct Palette {
     pub input_bg: Color,
     pub added_bg: Color,
     pub removed_bg: Color,
+    pub word_added_bg: Color,
+    pub word_removed_bg: Color,
     pub status_bg: Color,
     // Semantic colors used only by rendered Markdown answers.
     pub heading: Color,
@@ -52,22 +54,249 @@ pub struct Palette {
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub mode: ThemeMode,
+    pub name: &'static str,
     pub palette: Palette,
 }
 
 impl Theme {
     pub fn from_name(name: &str) -> Self {
-        if name.to_ascii_lowercase().contains("light") {
-            Self::light()
-        } else {
-            Self::dark()
+        let key = name.trim().to_ascii_lowercase();
+        if key == "auto" {
+            let light = std::env::var("COLORFGBG").is_ok_and(|value| {
+                value
+                    .rsplit(';')
+                    .next()
+                    .and_then(|background| background.parse::<u8>().ok())
+                    .is_some_and(|background| background >= 8)
+            });
+            return if light { Self::light() } else { Self::dark() };
         }
+        match key.as_str() {
+            "light" | "mono-light" | "solarized-light" => Self::light(),
+            "tokyo-night" | "tokyonight" | "tokyo" => Self::tokyo_night(),
+            "catppuccin" | "catppuccin-mocha" | "mocha" => Self::catppuccin(),
+            "gruvbox" | "gruvbox-dark" => Self::gruvbox(),
+            "dracula" => Self::dracula(),
+            "solarized" | "solarized-dark" => Self::solarized_dark(),
+            "high-contrast" | "contrast" => Self::high_contrast(),
+            _ if key.contains("light") => Self::light(),
+            _ => Self::dark(),
+        }
+    }
+
+    /// Names accepted by `theme` in config and `palicode theme list`.
+    pub fn available() -> &'static [&'static str] {
+        &[
+            "mono-dark",
+            "mono-light",
+            "tokyo-night",
+            "catppuccin",
+            "gruvbox",
+            "dracula",
+            "solarized-dark",
+            "solarized-light",
+            "high-contrast",
+        ]
+    }
+
+    fn dark_variant(name: &'static str, apply: impl FnOnce(&mut Palette)) -> Self {
+        let mut theme = Self::dark();
+        theme.name = name;
+        apply(&mut theme.palette);
+        theme
+    }
+
+    pub fn tokyo_night() -> Self {
+        Self::dark_variant("tokyo-night", |p| {
+            p.bg = Color::Rgb(26, 27, 38);
+            p.fg = Color::Rgb(192, 202, 245);
+            p.dim = Color::Rgb(86, 95, 137);
+            p.accent = Color::Rgb(122, 162, 247);
+            p.accent2 = Color::Rgb(187, 154, 247);
+            p.success = Color::Rgb(158, 206, 106);
+            p.error = Color::Rgb(247, 118, 142);
+            p.warning = Color::Rgb(224, 175, 104);
+            p.user = Color::Rgb(192, 202, 245);
+            p.tool = Color::Rgb(125, 207, 255);
+            p.border = Color::Rgb(59, 66, 97);
+            p.border_focus = Color::Rgb(122, 162, 247);
+            p.selection_bg = Color::Rgb(40, 52, 87);
+            p.input_bg = Color::Rgb(22, 22, 30);
+            p.added_bg = Color::Rgb(32, 48, 58);
+            p.removed_bg = Color::Rgb(58, 32, 48);
+            p.status_bg = Color::Rgb(22, 22, 30);
+            p.heading = Color::Rgb(122, 162, 247);
+            p.link = Color::Rgb(125, 207, 255);
+            p.inline_code = Color::Rgb(224, 175, 104);
+            p.inline_code_bg = Color::Rgb(36, 40, 59);
+            p.quote = Color::Rgb(115, 122, 162);
+            p.code_border = Color::Rgb(59, 66, 97);
+            p.code_bg = Color::Rgb(22, 22, 30);
+            p.table_border = Color::Rgb(59, 66, 97);
+            p.table_header = Color::Rgb(192, 202, 245);
+        })
+    }
+
+    pub fn catppuccin() -> Self {
+        Self::dark_variant("catppuccin", |p| {
+            p.bg = Color::Rgb(30, 30, 46);
+            p.fg = Color::Rgb(205, 214, 244);
+            p.dim = Color::Rgb(127, 132, 156);
+            p.accent = Color::Rgb(203, 166, 247);
+            p.accent2 = Color::Rgb(137, 180, 250);
+            p.success = Color::Rgb(166, 227, 161);
+            p.error = Color::Rgb(243, 139, 168);
+            p.warning = Color::Rgb(249, 226, 175);
+            p.user = Color::Rgb(205, 214, 244);
+            p.tool = Color::Rgb(148, 226, 213);
+            p.border = Color::Rgb(69, 71, 90);
+            p.border_focus = Color::Rgb(203, 166, 247);
+            p.selection_bg = Color::Rgb(49, 50, 68);
+            p.input_bg = Color::Rgb(24, 24, 37);
+            p.added_bg = Color::Rgb(36, 52, 45);
+            p.removed_bg = Color::Rgb(58, 34, 48);
+            p.status_bg = Color::Rgb(24, 24, 37);
+            p.heading = Color::Rgb(137, 180, 250);
+            p.link = Color::Rgb(137, 220, 235);
+            p.inline_code = Color::Rgb(249, 226, 175);
+            p.inline_code_bg = Color::Rgb(49, 50, 68);
+            p.quote = Color::Rgb(147, 153, 178);
+            p.code_border = Color::Rgb(69, 71, 90);
+            p.code_bg = Color::Rgb(24, 24, 37);
+            p.table_border = Color::Rgb(69, 71, 90);
+            p.table_header = Color::Rgb(205, 214, 244);
+        })
+    }
+
+    pub fn gruvbox() -> Self {
+        Self::dark_variant("gruvbox", |p| {
+            p.bg = Color::Rgb(40, 40, 40);
+            p.fg = Color::Rgb(235, 219, 178);
+            p.dim = Color::Rgb(146, 131, 116);
+            p.accent = Color::Rgb(250, 189, 47);
+            p.accent2 = Color::Rgb(131, 165, 152);
+            p.success = Color::Rgb(184, 187, 38);
+            p.error = Color::Rgb(251, 73, 52);
+            p.warning = Color::Rgb(250, 189, 47);
+            p.user = Color::Rgb(235, 219, 178);
+            p.tool = Color::Rgb(131, 165, 152);
+            p.border = Color::Rgb(80, 73, 69);
+            p.border_focus = Color::Rgb(250, 189, 47);
+            p.selection_bg = Color::Rgb(60, 56, 54);
+            p.input_bg = Color::Rgb(29, 32, 33);
+            p.added_bg = Color::Rgb(50, 58, 38);
+            p.removed_bg = Color::Rgb(68, 42, 38);
+            p.status_bg = Color::Rgb(29, 32, 33);
+            p.heading = Color::Rgb(131, 165, 152);
+            p.link = Color::Rgb(142, 192, 124);
+            p.inline_code = Color::Rgb(250, 189, 47);
+            p.inline_code_bg = Color::Rgb(60, 56, 54);
+            p.quote = Color::Rgb(168, 153, 132);
+            p.code_border = Color::Rgb(80, 73, 69);
+            p.code_bg = Color::Rgb(29, 32, 33);
+            p.table_border = Color::Rgb(80, 73, 69);
+            p.table_header = Color::Rgb(235, 219, 178);
+        })
+    }
+
+    pub fn dracula() -> Self {
+        Self::dark_variant("dracula", |p| {
+            p.bg = Color::Rgb(40, 42, 54);
+            p.fg = Color::Rgb(248, 248, 242);
+            p.dim = Color::Rgb(98, 114, 164);
+            p.accent = Color::Rgb(189, 147, 249);
+            p.accent2 = Color::Rgb(255, 121, 198);
+            p.success = Color::Rgb(80, 250, 123);
+            p.error = Color::Rgb(255, 85, 85);
+            p.warning = Color::Rgb(241, 250, 140);
+            p.user = Color::Rgb(248, 248, 242);
+            p.tool = Color::Rgb(139, 233, 253);
+            p.border = Color::Rgb(68, 71, 90);
+            p.border_focus = Color::Rgb(189, 147, 249);
+            p.selection_bg = Color::Rgb(68, 71, 90);
+            p.input_bg = Color::Rgb(33, 34, 44);
+            p.added_bg = Color::Rgb(38, 58, 46);
+            p.removed_bg = Color::Rgb(62, 38, 46);
+            p.status_bg = Color::Rgb(33, 34, 44);
+            p.heading = Color::Rgb(139, 233, 253);
+            p.link = Color::Rgb(139, 233, 253);
+            p.inline_code = Color::Rgb(241, 250, 140);
+            p.inline_code_bg = Color::Rgb(68, 71, 90);
+            p.quote = Color::Rgb(129, 140, 180);
+            p.code_border = Color::Rgb(68, 71, 90);
+            p.code_bg = Color::Rgb(33, 34, 44);
+            p.table_border = Color::Rgb(68, 71, 90);
+            p.table_header = Color::Rgb(248, 248, 242);
+        })
+    }
+
+    pub fn solarized_dark() -> Self {
+        Self::dark_variant("solarized-dark", |p| {
+            p.bg = Color::Rgb(0, 43, 54);
+            p.fg = Color::Rgb(131, 148, 150);
+            p.dim = Color::Rgb(88, 110, 117);
+            p.accent = Color::Rgb(38, 139, 210);
+            p.accent2 = Color::Rgb(42, 161, 152);
+            p.success = Color::Rgb(133, 153, 0);
+            p.error = Color::Rgb(220, 50, 47);
+            p.warning = Color::Rgb(181, 137, 0);
+            p.user = Color::Rgb(147, 161, 161);
+            p.tool = Color::Rgb(42, 161, 152);
+            p.border = Color::Rgb(7, 54, 66);
+            p.border_focus = Color::Rgb(38, 139, 210);
+            p.selection_bg = Color::Rgb(7, 54, 66);
+            p.input_bg = Color::Rgb(0, 43, 54);
+            p.added_bg = Color::Rgb(7, 54, 46);
+            p.removed_bg = Color::Rgb(54, 43, 43);
+            p.status_bg = Color::Rgb(7, 54, 66);
+            p.heading = Color::Rgb(38, 139, 210);
+            p.link = Color::Rgb(42, 161, 152);
+            p.inline_code = Color::Rgb(181, 137, 0);
+            p.inline_code_bg = Color::Rgb(7, 54, 66);
+            p.quote = Color::Rgb(88, 110, 117);
+            p.code_border = Color::Rgb(7, 54, 66);
+            p.code_bg = Color::Rgb(0, 43, 54);
+            p.table_border = Color::Rgb(7, 54, 66);
+            p.table_header = Color::Rgb(147, 161, 161);
+        })
+    }
+
+    pub fn high_contrast() -> Self {
+        Self::dark_variant("high-contrast", |p| {
+            p.bg = Color::Rgb(0, 0, 0);
+            p.fg = Color::Rgb(255, 255, 255);
+            p.dim = Color::Rgb(200, 200, 200);
+            p.accent = Color::Rgb(255, 255, 0);
+            p.accent2 = Color::Rgb(0, 255, 255);
+            p.success = Color::Rgb(0, 255, 0);
+            p.error = Color::Rgb(255, 80, 80);
+            p.warning = Color::Rgb(255, 255, 0);
+            p.user = Color::Rgb(255, 255, 255);
+            p.tool = Color::Rgb(0, 255, 255);
+            p.border = Color::Rgb(255, 255, 255);
+            p.border_focus = Color::Rgb(255, 255, 0);
+            p.selection_bg = Color::Rgb(0, 80, 120);
+            p.input_bg = Color::Rgb(0, 0, 0);
+            p.added_bg = Color::Rgb(0, 60, 0);
+            p.removed_bg = Color::Rgb(80, 0, 0);
+            p.status_bg = Color::Rgb(20, 20, 20);
+            p.heading = Color::Rgb(0, 255, 255);
+            p.link = Color::Rgb(0, 255, 255);
+            p.inline_code = Color::Rgb(255, 255, 0);
+            p.inline_code_bg = Color::Rgb(40, 40, 40);
+            p.quote = Color::Rgb(220, 220, 220);
+            p.code_border = Color::Rgb(255, 255, 255);
+            p.code_bg = Color::Rgb(0, 0, 0);
+            p.table_border = Color::Rgb(255, 255, 255);
+            p.table_header = Color::Rgb(255, 255, 0);
+        })
     }
 
     /// Black background, white/gray chrome, muted Markdown accents.
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
+            name: "mono-dark",
             palette: Palette {
                 bg: Color::Rgb(0, 0, 0),
                 fg: Color::Rgb(245, 245, 245),
@@ -85,6 +314,8 @@ impl Theme {
                 input_bg: Color::Rgb(10, 10, 10),
                 added_bg: Color::Rgb(32, 32, 32),
                 removed_bg: Color::Rgb(52, 52, 52),
+                word_added_bg: Color::Rgb(55, 70, 55),
+                word_removed_bg: Color::Rgb(80, 52, 52),
                 status_bg: Color::Rgb(16, 16, 16),
                 heading: Color::Rgb(122, 162, 247),
                 link: Color::Rgb(97, 175, 239),
@@ -103,6 +334,7 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
+            name: "mono-light",
             palette: Palette {
                 bg: Color::Rgb(255, 255, 255),
                 fg: Color::Rgb(10, 10, 10),
@@ -120,6 +352,8 @@ impl Theme {
                 input_bg: Color::Rgb(245, 245, 245),
                 added_bg: Color::Rgb(232, 232, 232),
                 removed_bg: Color::Rgb(210, 210, 210),
+                word_added_bg: Color::Rgb(200, 225, 200),
+                word_removed_bg: Color::Rgb(235, 205, 205),
                 status_bg: Color::Rgb(240, 240, 240),
                 heading: Color::Rgb(30, 80, 180),
                 link: Color::Rgb(0, 90, 180),
@@ -155,18 +389,26 @@ type CacheKey = (String, String, bool, bool);
 /// Loads syntect defaults lazily and highlights individual lines.
 /// Results are cached per (extension, text, mode, colored) so redraws stay cheap.
 pub struct SyntaxEngine {
-    set: SyntaxSet,
-    themes: ThemeSet,
+    set: OnceLock<SyntaxSet>,
+    themes: OnceLock<ThemeSet>,
     cache: Mutex<HashMap<CacheKey, Vec<(Style, String)>>>,
 }
 
 impl SyntaxEngine {
     pub fn new() -> Self {
         Self {
-            set: SyntaxSet::load_defaults_newlines(),
-            themes: ThemeSet::load_defaults(),
+            set: OnceLock::new(),
+            themes: OnceLock::new(),
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn set(&self) -> &SyntaxSet {
+        self.set.get_or_init(SyntaxSet::load_defaults_newlines)
+    }
+
+    fn themes(&self) -> &ThemeSet {
+        self.themes.get_or_init(ThemeSet::load_defaults)
     }
 
     /// Grayscale highlighting for diff panes and other chrome.
@@ -230,22 +472,22 @@ impl SyntaxEngine {
             ThemeMode::Dark => "base16-ocean.dark",
             ThemeMode::Light => "base16-ocean.light",
         };
-        let Some(theme) = self
-            .themes
+        let themes = self.themes();
+        let Some(theme) = themes
             .themes
             .get(theme_name)
-            .or_else(|| self.themes.themes.values().next())
+            .or_else(|| themes.themes.values().next())
         else {
             return fallback;
         };
 
-        let syntax = self
-            .set
+        let set = self.set();
+        let syntax = set
             .find_syntax_by_extension(extension)
-            .unwrap_or_else(|| self.set.find_syntax_plain_text());
+            .unwrap_or_else(|| set.find_syntax_plain_text());
 
         let mut highlighter = HighlightLines::new(syntax, theme);
-        match highlighter.highlight_line(text, &self.set) {
+        match highlighter.highlight_line(text, set) {
             Ok(ranges) => {
                 let spans: Vec<(Style, String)> = ranges
                     .into_iter()
@@ -378,5 +620,19 @@ mod tests {
     fn from_name_defaults_to_dark() {
         assert_eq!(Theme::from_name("minimal-dark").mode, ThemeMode::Dark);
         assert_eq!(Theme::from_name("mono-light").mode, ThemeMode::Light);
+    }
+
+    #[test]
+    fn named_themes_are_registered_and_distinct() {
+        for name in Theme::available() {
+            let theme = Theme::from_name(name);
+            assert!(!theme.name.is_empty(), "{name}");
+        }
+        let dark = Theme::dark();
+        let tokyo = Theme::from_name("tokyo-night");
+        assert_eq!(tokyo.name, "tokyo-night");
+        assert_ne!(tokyo.palette.bg, dark.palette.bg);
+        assert_eq!(Theme::from_name("gruvbox").name, "gruvbox");
+        assert_eq!(Theme::from_name("high-contrast").name, "high-contrast");
     }
 }
