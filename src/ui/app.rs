@@ -3864,7 +3864,8 @@ impl App {
     }
 
     fn estimated_cost(&self) -> f64 {
-        crate::model_catalog::estimate_cost(
+        crate::model_catalog::estimate_cost_for(
+            Some(&self.provider),
             &self.model,
             crate::model_catalog::TokenUsage {
                 input: self.tokens_in,
@@ -3881,6 +3882,7 @@ impl App {
         let cost = self.estimated_cost();
         let used = self.tokens_in.saturating_add(self.tokens_out);
         let window = crate::token::context_window_with_override(
+            &self.provider,
             &self.model,
             self.config.general.context_window,
         );
@@ -3889,7 +3891,8 @@ impl App {
             .checked_div(window)
             .unwrap_or(0)
             .min(100);
-        let pricing = crate::model_catalog::format_pricing(
+        let pricing = crate::model_catalog::format_pricing_for(
+            Some(&self.provider),
             &self.model,
             self.config.general.input_cost_per_mtok,
             self.config.general.output_cost_per_mtok,
@@ -3928,6 +3931,7 @@ impl App {
         );
         let used = self.tokens_in.saturating_add(self.tokens_out);
         let window = crate::token::context_window_with_override(
+            &self.provider,
             &self.model,
             self.config.general.context_window,
         );

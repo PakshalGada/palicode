@@ -388,9 +388,12 @@ local Ollama server. `--effort low|medium|high|xhigh|max` (or
 `general.reasoning_effort`) is forwarded to providers that support reasoning
 effort. Anthropic prompt caching is enabled by default
 (`general.prompt_cache = true`). Model context limits, capabilities, and reference prices
-come from the embedded `assets/models.json` plus an optional models.dev cache
-written by `palicode models --refresh`; the cache is used for context meters and
-`/cost`, and a missing or malformed cache falls back to the embedded catalog.
+come from the embedded `assets/models.json` plus a models.dev cache that is
+refreshed in the background at startup when missing or older than 24 hours
+(`palicode models --refresh` forces it); lookup is provider-aware, so bare ids
+such as `claude-sonnet-5-5` resolve to the active provider's entry. The cache is
+used for context meters and `/cost`, and a missing or malformed cache falls back
+to the embedded catalog. `palicode models` prints each model's context window.
 Override rates with
 `general.input_cost_per_mtok` / `general.output_cost_per_mtok`, or force a
 window with `general.context_window`.

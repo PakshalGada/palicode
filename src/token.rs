@@ -24,12 +24,20 @@ pub fn context_window(model: &str) -> u64 {
     crate::model_catalog::context_window(model).unwrap_or(128_000)
 }
 
+/// Provider-aware context window.
+///
+/// A catalog may contain one entry per provider (models.dev does), so pass the
+/// active provider when it is known to avoid picking another provider's limit.
+pub fn context_window_for(provider: &str, model: &str) -> u64 {
+    crate::model_catalog::context_window_for(Some(provider), model).unwrap_or(128_000)
+}
+
 /// Catalog value, or a positive explicit override from configuration.
-pub fn context_window_with_override(model: &str, override_window: u64) -> u64 {
+pub fn context_window_with_override(provider: &str, model: &str, override_window: u64) -> u64 {
     if override_window > 0 {
         override_window
     } else {
-        context_window(model)
+        context_window_for(provider, model)
     }
 }
 
@@ -94,11 +102,20 @@ mod tests {
     #[test]
     fn knows_common_context_windows() {
         assert_eq!(context_window("anthropic/claude-opus-5-5"), 1_000_000);
-        assert_eq!(context_window("deepseek-v4.1-flash"), 128_000);
+        assert_eq!(context_window("deepseek-v4.1-flash"), 1_000_000);
         assert_eq!(context_window("qwen3.5:9b"), 1_000_000);
         assert_eq!(context_window("openai/gpt-4.1"), 1_047_576);
         assert_eq!(context_window("openai/gpt-5"), 400_000);
         assert_eq!(context_window("unknown-model"), 128_000);
+        assert_eq!(
+            context_window_for("opencode", "longcat-2.5-free"),
+            1_000_000
+        );
+        assert_eq!(
+            context_window_for("opencode", "claude-sonnet-5-5"),
+            1_000_000
+        );
+        assert_eq!(context_window_for("opencode", "gpt-5.5"), 1_050_000);
     }
 
     #[test]

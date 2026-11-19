@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Automatic models.dev catalog refresh (24-hour TTL, background, offline-safe)
+  and provider-aware model matching, so context windows, pricing, and
+  capabilities match models.dev for bare and provider-prefixed model ids.
+  `palicode models` now prints each model's context window.
 - Shared background session service behind `palicode serve`, with queued turns,
   goals, SSE snapshots, and the `palicode pair` browser dashboard.
 - Multi-session dashboard, goal loops, and dependency-aware workflows.

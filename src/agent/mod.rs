@@ -713,6 +713,7 @@ impl AgentSession {
             .sum();
         ContextUsage {
             window: crate::token::context_window_with_override(
+                self.provider.name(),
                 &self.model,
                 self.config.general.context_window,
             ),
@@ -741,10 +742,13 @@ impl AgentSession {
             crate::token::format_meter(&usage)
         );
         let mut lines = vec![bar, format!("model: {}", self.model)];
-        let max_output = crate::model_catalog::max_output(&self.model);
+        let max_output =
+            crate::model_catalog::max_output_for(Some(self.provider.name()), &self.model);
         let source = if self.config.general.context_window > 0 {
             "config override"
-        } else if crate::model_catalog::lookup(&self.model).is_some() {
+        } else if crate::model_catalog::lookup_for(Some(self.provider.name()), &self.model)
+            .is_some()
+        {
             "catalog"
         } else {
             "fallback"
@@ -889,7 +893,8 @@ impl AgentSession {
             cache_read: self.total_cache_read_tokens,
             cache_write: self.total_cache_write_tokens,
         };
-        let mut cost = crate::model_catalog::estimate_cost(
+        let mut cost = crate::model_catalog::estimate_cost_for(
+            Some(self.provider.name()),
             &self.model,
             usage,
             self.config.general.input_cost_per_mtok,
@@ -906,7 +911,8 @@ impl AgentSession {
 
     /// `$3.00/M in · $15.00/M out · $0.30/M cache read` for `/cost`.
     pub fn pricing_summary(&self) -> String {
-        crate::model_catalog::format_pricing(
+        crate::model_catalog::format_pricing_for(
+            Some(self.provider.name()),
             &self.model,
             self.config.general.input_cost_per_mtok,
             self.config.general.output_cost_per_mtok,

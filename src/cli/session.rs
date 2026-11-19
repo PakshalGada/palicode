@@ -833,6 +833,7 @@ async fn handle_command(
             let cache_write = session.total_cache_write_tokens();
             let used = input.saturating_add(output);
             let window = crate::token::context_window_with_override(
+                session.provider().name(),
                 session.model(),
                 config.general.context_window,
             );

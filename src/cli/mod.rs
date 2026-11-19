@@ -508,6 +508,12 @@ pub async fn run() -> Result<i32> {
         );
     }
     init_logging(&config, cli.verbose);
+    // Keep context/pricing fresh like OpenCode: refresh models.dev in the
+    // background when the cache is missing or older than a day. `models
+    // --refresh` performs its own synchronous refresh.
+    if !matches!(&command, Command::Models { refresh: true }) {
+        crate::model_catalog::spawn_auto_refresh();
+    }
     let ctx = ToolContext::from_config_full(
         &cwd,
         &config.tools,
@@ -1075,7 +1081,13 @@ async fn list_models(config: &Config, refresh: bool) {
             Ok(models) if models.is_empty() => println!("  (no models advertised)"),
             Ok(models) => {
                 for model in models {
-                    println!("  - {model}");
+                    match crate::model_catalog::context_window_for(Some(&probe.name), &model) {
+                        Some(context) => println!(
+                            "  - {model}  ({} ctx)",
+                            crate::token::format_tokens(context)
+                        ),
+                        None => println!("  - {model}"),
+                    }
                 }
             }
             Err(reason) => println!("  ! {reason}"),

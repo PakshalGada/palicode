@@ -15,12 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a models.dev cache stays fresh before a background refresh runs.
+pub const AUTO_REFRESH_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelInfo {
@@ -106,6 +109,59 @@ pub fn cache_path() -> Result<PathBuf> {
     }
     let base = dirs::data_local_dir().context("cannot determine local data directory")?;
     Ok(base.join("palicode").join("models.dev.json"))
+}
+
+/// True when the cache is missing, malformed, or older than `max_age`.
+///
+/// Uses the file's modification time so startup never has to parse the
+/// multi-megabyte models.dev document just to decide whether to refresh.
+fn cache_is_stale_at(path: &Path, max_age: Duration) -> bool {
+    let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return true;
+    };
+    match SystemTime::now().duration_since(modified) {
+        Ok(age) => age > max_age,
+        // A modification time in the future is clock skew, not a stale cache.
+        Err(_) => false,
+    }
+}
+
+/// True when the models.dev cache should be refreshed before it is trusted.
+pub fn cache_is_stale(max_age: Duration) -> bool {
+    cache_path().map_or(true, |path| cache_is_stale_at(&path, max_age))
+}
+
+/// Refresh models.dev in the background when the cache is missing or stale.
+///
+/// This never blocks startup and never fails the command: an offline or
+/// rate-limited refresh leaves the cached/embedded catalog in place. Once the
+/// fetch succeeds, [`reload_catalog`] swaps in the new data so later frames,
+/// context meters, and `/cost` reports use it.
+pub fn spawn_auto_refresh() {
+    if !cache_is_stale(AUTO_REFRESH_AGE) {
+        return;
+    }
+    static SPAWNED: AtomicBool = AtomicBool::new(false);
+    if SPAWNED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let client = match crate::provider::build_client() {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(error = %err, "cannot build HTTP client for the model catalog refresh");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        match refresh_models_dev(&client).await {
+            Ok(report) => info!(
+                models = report.models,
+                path = %report.cache_path.display(),
+                "refreshed the model catalog from models.dev"
+            ),
+            Err(err) => warn!(error = %err, "background model catalog refresh failed"),
+        }
+    });
 }
 
 pub fn models_dev_url() -> String {
@@ -296,7 +352,7 @@ fn parse_models_dev(value: &Value) -> Vec<ModelInfo> {
     prefixed
 }
 
-fn read_cache(path: &Path) -> Result<Option<Vec<ModelInfo>>> {
+fn read_cache_file(path: &Path) -> Result<Option<CatalogCache>> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -304,7 +360,11 @@ fn read_cache(path: &Path) -> Result<Option<Vec<ModelInfo>>> {
         .with_context(|| format!("cannot read model catalog cache {}", path.display()))?;
     let cache: CatalogCache = serde_json::from_str(&text)
         .with_context(|| format!("invalid model catalog cache {}", path.display()))?;
-    Ok(Some(cache.models))
+    Ok(Some(cache))
+}
+
+fn read_cache(path: &Path) -> Result<Option<Vec<ModelInfo>>> {
+    Ok(read_cache_file(path)?.map(|cache| cache.models))
 }
 
 fn save_cache(path: &Path, source: &str, models: &[ModelInfo]) -> Result<()> {
@@ -346,27 +406,84 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
-fn find<'a>(models: &'a [ModelInfo], model: &str) -> Option<&'a ModelInfo> {
+fn find<'a>(models: &'a [ModelInfo], provider: Option<&str>, model: &str) -> Option<&'a ModelInfo> {
     let needle = model.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return None;
     }
-    models.iter().find(|info| needle.contains(&info.pattern))
+    // Model ids are commonly bare (`claude-sonnet-5-5`) while the catalog also
+    // stores provider-prefixed patterns from models.dev
+    // (`opencode/claude-sonnet-5-5`). Compare the model part separately so
+    // either form resolves.
+    let bare = needle.rsplit('/').next().unwrap_or(&needle);
+    let provider = provider
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+
+    let mut best: Option<(u8, usize, &'a ModelInfo)> = None;
+    for info in models {
+        let pattern = info.pattern.as_str();
+        let pattern_bare = pattern.rsplit('/').next().unwrap_or(pattern);
+        let score = if pattern == needle {
+            0
+        } else if provider
+            .as_deref()
+            .is_some_and(|name| pattern == format!("{name}/{bare}"))
+        {
+            1
+        } else if pattern_bare == bare {
+            2
+        } else if pattern_bare.ends_with(bare) || bare.ends_with(pattern_bare) {
+            3
+        } else if bare.contains(pattern_bare) {
+            4
+        } else {
+            continue;
+        };
+        // Lower scores are more specific. Break ties toward the longer pattern
+        // so `claude-sonnet-5-5` wins over `claude-sonnet-5` and `claude`.
+        let better = match best {
+            None => true,
+            Some((best_score, best_len, _)) => {
+                score < best_score || (score == best_score && pattern.len() > best_len)
+            }
+        };
+        if better {
+            best = Some((score, pattern.len(), info));
+        }
+    }
+    best.map(|(_, _, info)| info)
 }
 
 pub fn lookup(model: &str) -> Option<ModelInfo> {
+    lookup_for(None, model)
+}
+
+/// Catalog lookup that prefers the entry for a known provider.
+///
+/// models.dev stores one pattern per provider, so an explicit provider avoids
+/// guessing which provider's context limit applies to a bare model id.
+pub fn lookup_for(provider: Option<&str>, model: &str) -> Option<ModelInfo> {
     CATALOG
         .read()
         .ok()
-        .and_then(|catalog| find(&catalog, model).cloned())
+        .and_then(|catalog| find(&catalog, provider, model).cloned())
 }
 
 pub fn context_window(model: &str) -> Option<u64> {
     lookup(model).map(|info| info.context)
 }
 
+pub fn context_window_for(provider: Option<&str>, model: &str) -> Option<u64> {
+    lookup_for(provider, model).map(|info| info.context)
+}
+
 pub fn max_output(model: &str) -> Option<u64> {
     lookup(model).map(|info| info.max_output)
+}
+
+pub fn max_output_for(provider: Option<&str>, model: &str) -> Option<u64> {
+    lookup_for(provider, model).map(|info| info.max_output)
 }
 
 pub fn supports_tools(model: &str) -> bool {
@@ -382,7 +499,11 @@ pub fn supports_reasoning(model: &str) -> bool {
 }
 
 pub fn pricing(model: &str) -> Option<Pricing> {
-    lookup(model).map(|info| Pricing {
+    pricing_for(None, model)
+}
+
+pub fn pricing_for(provider: Option<&str>, model: &str) -> Option<Pricing> {
+    lookup_for(provider, model).map(|info| Pricing {
         input_per_mtok: info.input,
         output_per_mtok: info.output,
         cache_read_per_mtok: info.cache_read,
@@ -398,7 +519,17 @@ pub fn estimate_cost(
     input_override: f64,
     output_override: f64,
 ) -> f64 {
-    let catalog_pricing = pricing(model);
+    estimate_cost_for(None, model, usage, input_override, output_override)
+}
+
+pub fn estimate_cost_for(
+    provider: Option<&str>,
+    model: &str,
+    usage: TokenUsage,
+    input_override: f64,
+    output_override: f64,
+) -> f64 {
+    let catalog_pricing = pricing_for(provider, model);
     let input_rate = if input_override > 0.0 {
         input_override
     } else {
@@ -423,7 +554,16 @@ pub fn estimate_cost(
 
 /// Human-readable rates for `/cost` and the status line.
 pub fn format_pricing(model: &str, input_override: f64, output_override: f64) -> String {
-    match pricing(model) {
+    format_pricing_for(None, model, input_override, output_override)
+}
+
+pub fn format_pricing_for(
+    provider: Option<&str>,
+    model: &str,
+    input_override: f64,
+    output_override: f64,
+) -> String {
+    match pricing_for(provider, model) {
         Some(pricing) => {
             let input = if input_override > 0.0 {
                 input_override
@@ -457,7 +597,23 @@ mod tests {
     use tempfile::tempdir;
 
     fn embedded_lookup(model: &str) -> Option<&'static ModelInfo> {
-        find(embedded_catalog(), model)
+        find(embedded_catalog(), None, model)
+    }
+
+    fn info(pattern: &str, context: u64) -> ModelInfo {
+        ModelInfo {
+            pattern: pattern.to_string(),
+            provider: "test".to_string(),
+            context,
+            max_output: 1_000,
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            tools: true,
+            vision: false,
+            reasoning: false,
+        }
     }
 
     #[test]
@@ -544,6 +700,91 @@ mod tests {
             embedded_lookup("totally-unknown-model").map(|info| info.context),
             None
         );
+    }
+
+    #[test]
+    fn provider_prefixed_patterns_match_bare_model_ids() {
+        let models = vec![
+            info("opencode/longcat-2.5-free", 1_000_000),
+            info("opencode/claude-sonnet-5-5", 1_000_000),
+            info("anthropic/claude-sonnet-5-5", 1_000_000),
+        ];
+        assert_eq!(
+            find(&models, Some("opencode"), "longcat-2.5-free").map(|info| info.context),
+            Some(1_000_000)
+        );
+        // A known provider picks its own entry even when the id is bare.
+        assert_eq!(
+            find(&models, Some("opencode"), "claude-sonnet-5-5").map(|info| info.context),
+            Some(1_000_000)
+        );
+        // Without a provider hint the suffix still resolves.
+        assert_eq!(
+            find(&models, None, "longcat-2.5-free").map(|info| info.context),
+            Some(1_000_000)
+        );
+    }
+
+    #[test]
+    fn specific_patterns_beat_generic_families() {
+        let models = vec![
+            info("claude", 200_000),
+            info("claude-fable-5", 1_000_000),
+            info("gpt-5", 400_000),
+            info("gpt-5.5", 1_050_000),
+        ];
+        assert_eq!(
+            find(&models, None, "claude-fable-5-2").map(|info| info.context),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            find(&models, None, "gpt-5.5").map(|info| info.context),
+            Some(1_050_000)
+        );
+        assert_eq!(
+            find(&models, None, "gpt-5").map(|info| info.context),
+            Some(400_000)
+        );
+    }
+
+    #[test]
+    fn embedded_catalog_covers_current_cloud_models() {
+        for (model, context) in [
+            ("claude-sonnet-5-5", 1_000_000),
+            ("claude-haiku-5-5", 1_000_000),
+            ("claude-fable-5-2", 1_000_000),
+            ("gpt-5.5", 1_050_000),
+            ("gpt-6-sol", 1_050_000),
+            ("grok-4.7", 500_000),
+            ("glm-5.3", 1_000_000),
+            ("kimi-k3", 1_048_576),
+            ("deepseek-v4.1-flash", 1_000_000),
+            ("longcat-2.5-free", 1_000_000),
+            ("minimax-m3", 512_000),
+            ("mistral-large-4", 524_288),
+            ("qwen3.8-max", 262_144),
+        ] {
+            assert_eq!(
+                embedded_lookup(model).map(|info| info.context),
+                Some(context),
+                "wrong context for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_cache_is_detected() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("models.dev.json");
+        assert!(cache_is_stale_at(&path, Duration::from_secs(60)));
+
+        save_cache(&path, "mock", &[]).unwrap();
+        assert!(!cache_is_stale_at(&path, Duration::from_secs(60)));
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        assert!(cache_is_stale_at(&path, Duration::from_secs(60)));
     }
 
     #[test]
@@ -640,7 +881,7 @@ mod tests {
         }];
         let merged = merge_catalogs(cached, embedded);
         assert_eq!(merged[0].pattern, "claude-sonnet-4-5");
-        let found = find(&merged, "claude-sonnet-4-5-20260101").unwrap();
+        let found = find(&merged, None, "claude-sonnet-4-5-20260101").unwrap();
         assert_eq!(found.context, 1_000_000);
     }
 
