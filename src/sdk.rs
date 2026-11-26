@@ -160,6 +160,20 @@ impl Client {
         decode(response).await
     }
 
+    /// Switch the primary agent for a session.
+    pub async fn set_agent(&self, session_id: &str, agent: &str) -> Result<Value> {
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{session_id}/agent"),
+            )
+            .json(&serde_json::json!({"agent": agent}))
+            .send()
+            .await
+            .context("set agent request failed")?;
+        decode(response).await
+    }
+
     pub async fn interrupt(&self, session_id: &str) -> Result<Value> {
         let response = self
             .request(

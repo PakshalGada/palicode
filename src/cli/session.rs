@@ -29,6 +29,7 @@ pub struct RunOptions {
     pub max_turns: Option<usize>,
     pub max_budget_usd: Option<f64>,
     pub json_schema: Option<String>,
+    pub agent: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -46,6 +47,7 @@ impl Default for RunOptions {
             max_turns: None,
             max_budget_usd: None,
             json_schema: None,
+            agent: None,
         }
     }
 }
@@ -155,16 +157,21 @@ pub async fn build_session(
     ctx: &ToolContext,
     provider_name: Option<&str>,
     model: Option<&str>,
+    agent: Option<&str>,
 ) -> Result<AgentSession> {
     let resolved = provider::resolve(config, provider_name, model).await?;
     let registry = ToolRegistry::for_config_at(config, &ctx.cwd);
-    Ok(AgentSession::new(
+    let mut session = AgentSession::new(
         resolved.provider,
         resolved.model,
         registry,
         ctx.clone(),
         config,
-    ))
+    );
+    if let Some(agent) = agent {
+        session.set_primary_agent_by_name(agent)?;
+    }
+    Ok(session)
 }
 
 pub async fn repl(
@@ -172,9 +179,16 @@ pub async fn repl(
     ctx: ToolContext,
     provider_name: Option<String>,
     model: Option<String>,
+    agent: Option<String>,
 ) -> Result<()> {
-    let mut session =
-        build_session(&config, &ctx, provider_name.as_deref(), model.as_deref()).await?;
+    let mut session = build_session(
+        &config,
+        &ctx,
+        provider_name.as_deref(),
+        model.as_deref(),
+        agent.as_deref(),
+    )
+    .await?;
     let input = SharedInput::new();
     session.set_approver(Arc::new(PromptApprover::new(input.clone())));
     session.set_asker(Arc::new(PromptAsker::new(input.clone())));
@@ -341,6 +355,9 @@ pub async fn run_once(
         ctx,
         &config,
     );
+    if let Some(agent) = options.agent.as_deref() {
+        session.set_primary_agent_by_name(agent)?;
+    }
     session.set_approver(Arc::new(NonInteractiveApprover::default()));
     session.set_max_budget(options.max_budget_usd);
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -647,11 +664,19 @@ pub async fn plan_only(
     model: Option<String>,
     task: String,
     json: bool,
+    agent: Option<String>,
 ) -> Result<()> {
     if task.trim().is_empty() {
         bail!("task must not be empty");
     }
-    let session = build_session(&config, &ctx, provider_name.as_deref(), model.as_deref()).await?;
+    let session = build_session(
+        &config,
+        &ctx,
+        provider_name.as_deref(),
+        model.as_deref(),
+        agent.as_deref(),
+    )
+    .await?;
     let plan = session
         .planner()
         .create(&task, &session.context().cwd, &session.registry().names())

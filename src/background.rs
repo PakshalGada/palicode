@@ -105,6 +105,7 @@ pub struct SessionSnapshot {
     pub provider: String,
     pub model: String,
     pub cwd: String,
+    pub agent: String,
     pub status: SessionStatus,
     pub queue: usize,
     pub turns: usize,
@@ -133,6 +134,7 @@ pub struct NewSessionOptions {
 
 struct SessionShared {
     title: RwLock<String>,
+    agent: RwLock<String>,
     status: RwLock<SessionStatus>,
     queue: AtomicUsize,
     turns: AtomicUsize,
@@ -160,6 +162,7 @@ impl ManagedSession {
             provider: self.provider.clone(),
             model: self.model.clone(),
             cwd: self.cwd.clone(),
+            agent: self.shared.agent.read().await.clone(),
             status: *self.shared.status.read().await,
             queue: self.shared.queue.load(Ordering::Relaxed),
             turns: self.shared.turns.load(Ordering::Relaxed),
@@ -179,6 +182,7 @@ impl ManagedSession {
 
 enum SessionCommand {
     Prompt(String),
+    SetAgent(String),
     Stop,
 }
 
@@ -345,9 +349,17 @@ impl SessionManager {
         if !messages.is_empty() {
             session.import_messages(messages);
         }
+        if let Some(store) = &self.store
+            && let Ok(Some(saved)) = store.session_agent(&id)
+            && session.active_agent() != Some(saved.as_str())
+        {
+            let _ = session.set_primary_agent_by_name(&saved);
+        }
+        let agent = session.active_agent().unwrap_or("build").to_string();
 
         let shared = Arc::new(SessionShared {
             title: RwLock::new(title.clone()),
+            agent: RwLock::new(agent),
             status: RwLock::new(SessionStatus::Idle),
             queue: AtomicUsize::new(0),
             turns: AtomicUsize::new(
@@ -428,6 +440,26 @@ impl SessionManager {
         }
         if session.tx.send(SessionCommand::Prompt(prompt)).is_err() {
             session.shared.queue.fetch_sub(1, Ordering::SeqCst);
+            bail!("session '{id}' is stopped");
+        }
+        let _ = self.events.send(SessionEvent::Changed(id.to_string()));
+        Ok(())
+    }
+
+    /// Switch the primary agent for a background session.
+    pub async fn set_agent(&self, id: &str, name: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .with_context(|| format!("unknown session '{id}'"))?;
+        if session
+            .tx
+            .send(SessionCommand::SetAgent(name.to_string()))
+            .is_err()
+        {
             bail!("session '{id}' is stopped");
         }
         let _ = self.events.send(SessionEvent::Changed(id.to_string()));
@@ -660,6 +692,22 @@ async fn run_session(
                 }
                 interrupt.store(false, Ordering::SeqCst);
             }
+            SessionCommand::SetAgent(name) => match session.set_primary_agent_by_name(&name) {
+                Ok(()) => {
+                    let active = session.active_agent().unwrap_or("build").to_string();
+                    *shared.agent.write().await = active.clone();
+                    if let Some(store) = &store {
+                        let _ = store.set_session_agent(&id, &active);
+                    }
+                    let _ = events.send(SessionEvent::Changed(id.clone()));
+                }
+                Err(err) => {
+                    let _ = events.send(SessionEvent::Error {
+                        id: id.clone(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            },
             SessionCommand::Stop => {
                 session.finish().await;
                 *shared.status.write().await = SessionStatus::Stopped;

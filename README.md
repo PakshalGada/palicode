@@ -74,6 +74,8 @@ palicode resume <session-id>   # resume a specific durable session
 # Discovery & configuration
 palicode models                # all provider models
 palicode models --refresh      # sync context/pricing from models.dev (cached)
+palicode agents                # primary and subagent definitions
+palicode --agent plan          # start with the read-only plan agent
 palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
 palicode index query <text>    # query files/symbols from the repo map
 palicode bench --suite smoke --check  # validate the eval suite without a model

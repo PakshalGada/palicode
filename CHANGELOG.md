@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Phase 2 agents: built-in `build` and `plan` primaries, primary/subagent modes,
+  `deny`, per-agent approval modes, exact-path `write_allow` for the read-only
+  plan agent, and custom primaries from `.palicode/agents/*.md`. Switching agents
+  preserves the conversation, updates tools/prompt/mode/model, and persists the
+  choice per session across restarts.
+- Tab switches primary agents in normal mode (Ctrl+Tab moves panes/views);
+  `/agent`, `/agent <name>`, and `/agent next|prev` work in the TUI; `--agent`
+  works for `run`, `repl`, `plan`, and the TUI. `palicode agents [--json]` lists
+  all definitions. ACP (`session/agents`, `session/set_agent`) and the HTTP
+  SDK (`POST /v1/sessions/:id/agent`, `Client::set_agent`) expose the same.
+- TUI productivity: agent/model/context/cost/git-branch in the status line,
+  activity text while working, a turn summary card (files, diff stat, tools,
+  duration), tool-card fix hints, diff pending-hunk navigation (`n`/`N`), a
+  review-complete commit gate (`C`), agent actions in the command palette,
+  refreshed help, welcome onboarding with detected verify command, session
+  rename (`/rename`), and `PALICODE_PLAIN` for a monochrome, no-motion mode.
+
 - Deterministic recovery: per-tool failure playbooks, a loop guard that blocks
   an identical failing call after it has failed twice (and stops the turn after
   three detections), a shared `run_verify()` used by plan execution and the turn

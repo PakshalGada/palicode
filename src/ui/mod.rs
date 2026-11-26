@@ -40,6 +40,7 @@ pub async fn run(
     provider_name: Option<String>,
     model: Option<String>,
     resume_id: Option<String>,
+    agent: Option<String>,
 ) -> Result<()> {
     crate::trace::mark("startup:enter");
     let (command_tx, command_rx) = mpsc::unbounded_channel::<worker::AgentCommand>();
@@ -129,6 +130,9 @@ pub async fn run(
     app.set_pending_hydration(store.is_some());
     app.set_connecting(fast);
     app.set_interrupt_token(interrupt);
+    if let Some(agent) = agent {
+        let _ = command_tx.send(worker::AgentCommand::SetAgent(agent));
+    }
 
     // Opening the terminal before the database read means first paint never
     // waits on session history.

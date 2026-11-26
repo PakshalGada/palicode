@@ -384,10 +384,59 @@ impl DiffPane {
             DiffMode::Unified => "unified",
             DiffMode::Split => "split",
         };
+        let pending = self.pending_hunks();
+        let review = if self.files.is_empty() {
+            String::new()
+        } else if pending == 0 {
+            " · all reviewed · C commit".to_string()
+        } else {
+            format!(" · {pending} pending · n/N next")
+        };
         truncate_chars(
-            &format!("j/k hunk · h/l file · a/A accept · r/R reject · u {mode} · ←/→ scroll"),
+            &format!(
+                "j/k hunk · h/l file · a/A accept · r/R reject · u {mode} · ←/→ scroll{review}"
+            ),
             width,
         )
+    }
+
+    /// Pending (unreviewed) hunks across all files.
+    pub fn pending_hunks(&self) -> usize {
+        self.files
+            .iter()
+            .flat_map(|file| file.hunks.iter())
+            .filter(|hunk| hunk.status == HunkStatus::Pending)
+            .count()
+    }
+
+    /// Select the next/previous pending hunk, wrapping around.
+    pub fn next_pending(&mut self, forward: bool) -> bool {
+        let positions: Vec<(usize, usize)> = self
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file_index, file)| {
+                file.hunks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, hunk)| hunk.status == HunkStatus::Pending)
+                    .map(move |(hunk_index, _)| (file_index, hunk_index))
+            })
+            .collect();
+        if positions.is_empty() {
+            return false;
+        }
+        let current = positions
+            .iter()
+            .position(|(file, hunk)| *file == self.selected_file && *hunk == self.selected_hunk);
+        let next = match (current, forward) {
+            (Some(index), true) => (index + 1) % positions.len(),
+            (Some(index), false) => (index + positions.len() - 1) % positions.len(),
+            (None, true) => 0,
+            (None, false) => positions.len() - 1,
+        };
+        (self.selected_file, self.selected_hunk) = positions[next];
+        true
     }
 
     pub fn build_lines(
@@ -917,6 +966,22 @@ mod tests {
         assert_eq!(pane.selected_file, 1);
         assert_eq!(pane.files[1].path(), "b.txt");
         assert_eq!(pane.files[1].hunks.len(), 1);
+    }
+
+    #[test]
+    fn tracks_pending_hunks_and_ready_state() {
+        let patch =
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n@@ -10 +10 @@\n-ten\n+eleven\n";
+        let mut pane = DiffPane::new();
+        pane.ingest("edit_file", patch).unwrap();
+        assert_eq!(pane.pending_hunks(), 2);
+        pane.accept_hunk();
+        assert_eq!(pane.pending_hunks(), 1);
+        assert!(pane.next_pending(true));
+        assert_eq!(pane.selected_hunk, 1);
+        pane.accept_hunk();
+        assert_eq!(pane.pending_hunks(), 0);
+        assert!(pane.hint(120).contains("all reviewed"));
     }
 
     #[test]

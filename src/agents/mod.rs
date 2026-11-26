@@ -1,6 +1,7 @@
 //! Custom agent definitions from `.palicode/agents/*.md` and the user agents
 //! directory.
 
+use crate::config::ApprovalMode;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,10 +14,46 @@ pub struct AgentDefinition {
     pub model: Option<String>,
     pub prompt: String,
     pub source: AgentSource,
+    /// Primary agents are selectable with Tab / `--agent`; subagents are
+    /// delegatable through the `task` tool.
+    pub mode: AgentMode,
+    /// Tools explicitly denied for this agent.
+    pub deny: Vec<String>,
+    /// Approval mode applied while this agent is active.
+    pub approval: Option<ApprovalMode>,
+    /// Paths the agent may write even in a read-only mode (exact matches).
+    pub write_allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentMode {
+    /// Delegate-only agent, hidden from the primary cycle.
+    #[default]
+    Subagent,
+    /// Selectable with Tab, the `/agent` command, and `--agent`.
+    Primary,
+}
+
+impl AgentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentMode::Primary => "primary",
+            AgentMode::Subagent => "subagent",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "primary" | "main" | "build" => Some(AgentMode::Primary),
+            "subagent" | "sub" | "delegate" => Some(AgentMode::Subagent),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSource {
+    BuiltIn,
     Project,
     Plugin,
     User,
@@ -25,9 +62,10 @@ pub enum AgentSource {
 impl AgentSource {
     fn priority(self) -> u8 {
         match self {
-            AgentSource::User => 0,
-            AgentSource::Plugin => 1,
-            AgentSource::Project => 2,
+            AgentSource::BuiltIn => 0,
+            AgentSource::User => 1,
+            AgentSource::Plugin => 2,
+            AgentSource::Project => 3,
         }
     }
 }
@@ -41,6 +79,7 @@ pub struct AgentRegistry {
 impl AgentRegistry {
     pub fn load(cwd: &Path, trusted: bool) -> Self {
         let mut registry = Self::default();
+        registry.insert_builtins();
         if let Some(user) = user_agents_dir() {
             registry.load_dir(&user, AgentSource::User);
         }
@@ -52,6 +91,12 @@ impl AgentRegistry {
             registry.load_dir(&cwd.join(".palicode").join("agents"), AgentSource::Project);
         }
         registry
+    }
+
+    fn insert_builtins(&mut self) {
+        for agent in builtin_agents() {
+            self.agents.insert(agent.name.clone(), agent);
+        }
     }
 
     fn load_path(&mut self, path: &Path, source: AgentSource) {
@@ -107,12 +152,53 @@ impl AgentRegistry {
         self.agents.get(name)
     }
 
+    /// Primary agents in stable name order.
+    pub fn primary_agents(&self) -> Vec<&AgentDefinition> {
+        self.agents
+            .values()
+            .filter(|agent| agent.mode == AgentMode::Primary)
+            .collect()
+    }
+
+    /// Delegate-only agents (the ones advertised to the `task` tool).
+    pub fn subagents(&self) -> Vec<&AgentDefinition> {
+        self.agents
+            .values()
+            .filter(|agent| agent.mode == AgentMode::Subagent)
+            .collect()
+    }
+
+    /// Next primary agent name, wrapping around.
+    pub fn next_primary(&self, current: &str, forward: bool) -> Option<String> {
+        let primaries = self.primary_agents();
+        if primaries.is_empty() {
+            return None;
+        }
+        let index = primaries
+            .iter()
+            .position(|agent| agent.name == current)
+            .unwrap_or(0);
+        let next = if forward {
+            (index + 1) % primaries.len()
+        } else {
+            (index + primaries.len() - 1) % primaries.len()
+        };
+        Some(primaries[next].name.clone())
+    }
+
+    /// The primary used when none is selected.
+    pub fn default_primary(&self) -> Option<&AgentDefinition> {
+        self.get("build")
+            .or_else(|| self.primary_agents().first().copied())
+    }
+
     pub fn prompt_index(&self) -> String {
-        if self.agents.is_empty() {
+        let subagents = self.subagents();
+        if subagents.is_empty() {
             return String::new();
         }
         let mut lines = vec!["<agents>".to_string()];
-        for agent in self.agents.values() {
+        for agent in subagents {
             let tools = if agent.tools.is_empty() {
                 "default".to_string()
             } else {
@@ -138,11 +224,13 @@ impl AgentRegistry {
                 AgentSource::Project => "project",
                 AgentSource::Plugin => "plugin",
                 AgentSource::User => "user",
+                AgentSource::BuiltIn => "built-in",
             };
             lines.push(format!(
-                "{:<18} [{}] tools={} model={} {}",
+                "{:<18} [{} {}] tools={} model={} {}",
                 agent.name,
                 source,
+                agent.mode.label(),
                 if agent.tools.is_empty() {
                     "default".to_string()
                 } else {
@@ -159,6 +247,55 @@ impl AgentRegistry {
         );
         lines.join("\n")
     }
+}
+
+fn builtin_agents() -> Vec<AgentDefinition> {
+    vec![
+        AgentDefinition {
+            name: "build".to_string(),
+            description: "Make changes: edit files, run commands, and verify.".to_string(),
+            tools: Vec::new(),
+            model: None,
+            prompt: "You are the build agent. Complete the user's task by editing the workspace, \
+                     running tools, and verifying the result. Read before editing, keep changes \
+                     focused, and report what changed."
+                .to_string(),
+            source: AgentSource::BuiltIn,
+            mode: AgentMode::Primary,
+            deny: Vec::new(),
+            approval: None,
+            write_allow: Vec::new(),
+        },
+        AgentDefinition {
+            name: "plan".to_string(),
+            description: "Research the repository and write a concrete plan to .palicode/PLAN.md."
+                .to_string(),
+            tools: [
+                "read_file",
+                "grep",
+                "glob",
+                "list_dir",
+                "repo_map",
+                "todo_write",
+                "write_file",
+            ]
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+            model: None,
+            prompt: "You are the plan agent. This session is read-only except for the single file \
+                     .palicode/PLAN.md. Inspect the repository with read-only tools, identify the \
+                     relevant files and risks, then write a concrete, ordered plan to that file. \
+                     Include goals, steps with file paths, verification commands, and open questions. \
+                     Do not modify any other file and do not run mutating shell commands."
+                .to_string(),
+            source: AgentSource::BuiltIn,
+            mode: AgentMode::Primary,
+            deny: Vec::new(),
+            approval: Some(ApprovalMode::Plan),
+            write_allow: vec![".palicode/PLAN.md".to_string()],
+        },
+    ]
 }
 
 fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
@@ -195,6 +332,40 @@ fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
         .and_then(|values| values.first())
         .cloned()
         .filter(|model| !model.is_empty());
+    let mode = fields
+        .get("mode")
+        .and_then(|values| values.first())
+        .and_then(|value| AgentMode::parse(value))
+        .unwrap_or(AgentMode::Subagent);
+    let deny = fields
+        .get("deny")
+        .map(|values| {
+            values
+                .iter()
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let approval = fields
+        .get("approval")
+        .and_then(|values| values.first())
+        .and_then(|value| ApprovalMode::parse(value));
+    let write_allow = fields
+        .get("write_allow")
+        .or_else(|| fields.get("write-allow"))
+        .map(|values| {
+            values
+                .iter()
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let prompt = fields
         .get("prompt")
         .and_then(|values| values.first())
@@ -211,6 +382,10 @@ fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
         model,
         prompt,
         source,
+        mode,
+        deny,
+        approval,
+        write_allow,
     })
 }
 
@@ -306,6 +481,61 @@ mod tests {
             AgentRegistry::load(dir.path(), false)
                 .get("reviewer")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn builtins_include_build_and_plan() {
+        let dir = tempdir().unwrap();
+        let registry = AgentRegistry::load(dir.path(), true);
+        let primaries = registry.primary_agents();
+        let names: Vec<&str> = primaries.iter().map(|agent| agent.name.as_str()).collect();
+        assert!(names.contains(&"build"));
+        assert!(names.contains(&"plan"));
+        let plan = registry.get("plan").unwrap();
+        assert_eq!(plan.mode, AgentMode::Primary);
+        assert_eq!(plan.approval, Some(ApprovalMode::Plan));
+        assert!(plan.write_allow.contains(&".palicode/PLAN.md".to_string()));
+        assert!(!registry.prompt_index().contains("build"));
+    }
+
+    #[test]
+    fn project_files_override_builtins() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/agents/build.md"),
+            "---\nmode: primary\ndescription: Custom build\n---\nCustom build prompt.",
+        )
+        .unwrap();
+        let registry = AgentRegistry::load(dir.path(), true);
+        let build = registry.get("build").unwrap();
+        assert_eq!(build.description, "Custom build");
+        assert_eq!(build.source, AgentSource::Project);
+    }
+
+    #[test]
+    fn parses_primary_agent_fields() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/agents/reviewer.md"),
+            "---\nmode: primary\ndeny: [run_shell, write_file]\napproval: plan\nwrite_allow: [.palicode/review.md]\n---\nReview the diff.",
+        )
+        .unwrap();
+        let registry = AgentRegistry::load(dir.path(), true);
+        let agent = registry.get("reviewer").unwrap();
+        assert_eq!(agent.mode, AgentMode::Primary);
+        assert_eq!(agent.deny, vec!["run_shell", "write_file"]);
+        assert_eq!(agent.approval, Some(ApprovalMode::Plan));
+        assert_eq!(agent.write_allow, vec![".palicode/review.md"]);
+        assert_eq!(
+            registry.next_primary("build", true).as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            registry.next_primary("plan", false).as_deref(),
+            Some("build")
         );
     }
 }

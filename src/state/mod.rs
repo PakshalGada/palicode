@@ -238,6 +238,28 @@ impl StateStore {
         Ok(())
     }
 
+    /// Primary agent saved for a session (empty/missing means default).
+    pub fn session_agent(&self, id: &str) -> Result<Option<String>> {
+        let connection = self.lock()?;
+        let agent: Option<String> = connection
+            .query_row(
+                "SELECT active_agent FROM sessions WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(agent.filter(|agent| !agent.is_empty()))
+    }
+
+    pub fn set_session_agent(&self, id: &str, agent: &str) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE sessions SET active_agent=?2, updated_at=?3 WHERE id=?1",
+            params![id, agent, now_epoch()],
+        )?;
+        Ok(())
+    }
+
     pub fn set_active_session(&self, id: &str) -> Result<()> {
         {
             let connection = self.lock()?;
@@ -1024,6 +1046,15 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         connection.execute_batch("PRAGMA user_version = 6;")?;
         debug!(version = 6, "applied state database migration");
     }
+    if version < 7 {
+        if !column_exists(connection, "sessions", "active_agent")? {
+            connection.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN active_agent TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        connection.execute_batch("PRAGMA user_version = 7;")?;
+        debug!(version = 7, "applied state database migration");
+    }
     Ok(())
 }
 
@@ -1370,6 +1401,17 @@ mod tests {
             .save_checkpoint("s", &messages[..2], "turn_end")
             .unwrap();
         assert_eq!(store.load_messages("s").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn session_agent_persists() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("s", SESSION_ACTIVE))
+            .unwrap();
+        assert!(store.session_agent("s").unwrap().is_none());
+        store.set_session_agent("s", "plan").unwrap();
+        assert_eq!(store.session_agent("s").unwrap().as_deref(), Some("plan"));
     }
 
     #[test]

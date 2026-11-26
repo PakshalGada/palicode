@@ -92,6 +92,7 @@ enum Action {
     ToggleDiffMode,
     ToggleTheme,
     Mode(ApprovalMode),
+    Agent(String),
     Provider(String),
     CustomCommand(String),
     Skill(String),
@@ -120,6 +121,7 @@ impl Action {
             Action::ToggleDiffMode => "Diff: toggle unified/split".to_string(),
             Action::ToggleTheme => "Theme: toggle dark/light".to_string(),
             Action::Mode(mode) => format!("Approval mode: {mode}"),
+            Action::Agent(name) => format!("Agent: {name}"),
             Action::Provider(name) => format!("Switch provider: {name}"),
             Action::CustomCommand(name) => format!("Command: /{name}"),
             Action::Skill(name) => format!("Skill: /{name}"),
@@ -146,6 +148,7 @@ impl Action {
             Action::ToggleDiffMode => "unified/split",
             Action::ToggleTheme => "dark/light",
             Action::Mode(_) => "approval policy",
+            Action::Agent(_) => "switch primary agent",
             Action::Provider(_) => "switch provider",
             Action::CustomCommand(_) => "project/user command",
             Action::Skill(_) => "reusable workflow",
@@ -382,12 +385,15 @@ pub struct App {
     ui_rx: UnboundedReceiver<UiMessage>,
     provider: String,
     model: String,
+    active_agent: String,
+    git_branch: Option<String>,
     mode: ApprovalMode,
     effort: Option<String>,
     tokens_in: u64,
     tokens_out: u64,
     cache_read: u64,
     cache_write: u64,
+    cost_usd: f64,
     status_line: Option<String>,
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     current_session: String,
@@ -425,8 +431,15 @@ impl App {
         agent_tx: UnboundedSender<AgentCommand>,
         ui_rx: UnboundedReceiver<UiMessage>,
     ) -> Self {
+        let mut config = config;
+        let plain = std::env::var_os("PALICODE_PLAIN").is_some();
+        if plain {
+            config.tui.motion = crate::config::MotionMode::Off;
+            config.tui.spinner = crate::config::SpinnerMode::None;
+        }
         let mut theme = Theme::from_name(&config.general.theme);
-        if config.tui.color == crate::config::ColorMode::Never
+        if plain
+            || config.tui.color == crate::config::ColorMode::Never
             || std::env::var_os("NO_COLOR").is_some()
         {
             theme = match theme.mode {
@@ -470,6 +483,11 @@ impl App {
             });
         }
         let current_session = bootstrap.session_id.clone();
+        let git_branch = git_branch(&ctx.cwd);
+        let active_agent = store
+            .as_ref()
+            .and_then(|store| store.session_agent(&current_session).ok().flatten())
+            .unwrap_or_else(|| "build".to_string());
         let mut plan = PlanPane::new();
         if let Some(saved_plan) = bootstrap.plan.clone() {
             plan.set_plan(saved_plan);
@@ -521,12 +539,15 @@ impl App {
             ui_rx,
             provider,
             model,
+            active_agent,
+            git_branch,
             mode,
             effort,
             tokens_in: 0,
             tokens_out: 0,
             cache_read: 0,
             cache_write: 0,
+            cost_usd: 0.0,
             status_line: None,
             interrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             current_session,
@@ -1039,41 +1060,46 @@ impl App {
             return;
         }
 
-        if key.code == KeyCode::Tab {
+        // Ctrl+Tab moves panes/views; plain Tab switches primary agents.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        {
+            let forward = key.code == KeyCode::Tab;
             if self.config.tui.layout == crate::config::LayoutMode::Focus {
                 self.main_view = match self.main_view {
                     MainView::Chat => MainView::Diff,
                     MainView::Diff => MainView::Chat,
                 };
-                self.dirty = true;
-                return;
-            }
-            let mut next = self.focus.next();
-            if next == Focus::Plan && !self.plan_visible() {
-                next = next.next();
-            }
-            self.focus_pane(next, false);
-            return;
-        }
-        if key.code == KeyCode::BackTab {
-            if self.config.tui.layout == crate::config::LayoutMode::Focus {
-                self.main_view = match self.main_view {
-                    MainView::Chat => MainView::Diff,
-                    MainView::Diff => MainView::Chat,
+            } else {
+                let mut next = if forward {
+                    self.focus.next()
+                } else {
+                    self.focus.previous()
                 };
-                self.dirty = true;
-                return;
+                if next == Focus::Plan && !self.plan_visible() {
+                    next = if forward {
+                        next.next()
+                    } else {
+                        next.previous()
+                    };
+                }
+                self.focus_pane(next, false);
             }
-            let mut previous = self.focus.previous();
-            if previous == Focus::Plan && !self.plan_visible() {
-                previous = previous.previous();
-            }
-            self.focus_pane(previous, false);
+            self.dirty = true;
             return;
         }
 
         if self.focus == Focus::Chat && self.chat_insert {
             self.handle_chat_insert(key);
+            return;
+        }
+
+        if key.code == KeyCode::Tab {
+            self.cycle_agent(true);
+            return;
+        }
+        if key.code == KeyCode::BackTab {
+            self.cycle_agent(false);
             return;
         }
 
@@ -1107,6 +1133,10 @@ impl App {
                 }
             }
             KeyCode::Enter => self.submit_input(),
+            KeyCode::Tab => {
+                self.input.insert(' ');
+                self.input.insert(' ');
+            }
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
             KeyCode::Left => self.input.left(),
@@ -1361,6 +1391,32 @@ impl App {
             KeyCode::Left => self.diff.scroll_horizontal(-4),
             KeyCode::Right => self.diff.scroll_horizontal(4),
             KeyCode::Char('u') => self.diff.toggle_mode(),
+            KeyCode::Char('n') => {
+                if !self.diff.next_pending(true) {
+                    self.notify("No pending hunks", self.theme.palette.success);
+                }
+            }
+            KeyCode::Char('N') => {
+                if !self.diff.next_pending(false) {
+                    self.notify("No pending hunks", self.theme.palette.success);
+                }
+            }
+            KeyCode::Char('C') => {
+                if self.diff.files.is_empty() {
+                    self.notify("No diffs to commit", self.theme.palette.warning);
+                } else if self.diff.pending_hunks() > 0 {
+                    self.notify(
+                        format!("{} hunk(s) still need review", self.diff.pending_hunks()),
+                        self.theme.palette.warning,
+                    );
+                } else {
+                    self.main_view = MainView::Chat;
+                    self.chat_insert = true;
+                    self.input
+                        .set("Commit the reviewed changes with a concise message.");
+                    self.notify("Ready to commit — press Enter", self.theme.palette.success);
+                }
+            }
             KeyCode::Char('a') => {
                 if let Some(message) = self.diff.accept_hunk() {
                     self.notify(message, self.theme.palette.success);
@@ -2569,6 +2625,57 @@ impl App {
             }
             return;
         }
+        if value == "/rename" {
+            self.notify("Usage: /rename <title>", self.theme.palette.warning);
+            return;
+        }
+        if let Some(title) = value.strip_prefix("/rename ") {
+            let title = title.trim();
+            if title.is_empty() {
+                self.notify("Usage: /rename <title>", self.theme.palette.warning);
+                return;
+            }
+            if let Some(store) = &self.store {
+                let turns = self
+                    .session_meta
+                    .iter()
+                    .find(|meta| meta.id == self.current_session)
+                    .map(|meta| meta.turns)
+                    .unwrap_or(0);
+                if let Err(err) = store.update_session_meta(&self.current_session, title, turns) {
+                    self.error(format!("cannot rename session: {err:#}"));
+                    return;
+                }
+            }
+            if let Some(meta) = self
+                .session_meta
+                .iter_mut()
+                .find(|meta| meta.id == self.current_session)
+            {
+                meta.title = title.to_string();
+            }
+            self.notify("Session renamed", self.theme.palette.success);
+            return;
+        }
+        if value == "/agent" {
+            let summary = self
+                .ctx
+                .agents
+                .lock()
+                .map(|agents| agents.summary())
+                .unwrap_or_else(|_| "Agents unavailable.".to_string());
+            self.chat
+                .push_info(format!("Agents (active: {})\n{summary}", self.active_agent));
+            return;
+        }
+        if let Some(rest) = value.strip_prefix("/agent ") {
+            match rest.trim() {
+                "next" => self.cycle_agent(true),
+                "prev" | "previous" => self.cycle_agent(false),
+                name => self.send(AgentCommand::SetAgent(name.to_string())),
+            }
+            return;
+        }
         if value == "/plan" {
             self.notify("Usage: /plan <task>", self.theme.palette.warning);
             return;
@@ -2702,6 +2809,26 @@ impl App {
                 ),
                 self.theme.palette.warning,
             ),
+        }
+    }
+
+    fn cycle_agent(&mut self, forward: bool) {
+        if self.busy {
+            self.notify(
+                "Wait for the current turn to finish",
+                self.theme.palette.warning,
+            );
+            return;
+        }
+        let next = self
+            .ctx
+            .agents
+            .lock()
+            .ok()
+            .and_then(|agents| agents.next_primary(&self.active_agent, forward));
+        match next {
+            Some(name) => self.send(AgentCommand::SetAgent(name)),
+            None => self.notify("No primary agents", self.theme.palette.warning),
         }
     }
 
@@ -3369,6 +3496,20 @@ impl App {
                     self.theme.palette.dim,
                 );
             }
+            Action::Agent(name) => {
+                if self.busy {
+                    self.notify(
+                        "Wait for the current turn to finish",
+                        self.theme.palette.warning,
+                    );
+                } else {
+                    self.send(AgentCommand::SetAgent(name.clone()));
+                    self.notify(
+                        format!("Switching agent to {name}…"),
+                        self.theme.palette.accent,
+                    );
+                }
+            }
             Action::Provider(name) => {
                 if self.busy {
                     self.notify(
@@ -3419,6 +3560,13 @@ impl App {
         }
         for skill in self.skills.list() {
             actions.push(Action::Skill(skill.name.clone()));
+        }
+        if let Ok(agents) = self.ctx.agents.lock() {
+            for agent in agents.primary_agents() {
+                if agent.name != self.active_agent {
+                    actions.push(Action::Agent(agent.name.clone()));
+                }
+            }
         }
         for provider in self.config.enabled_providers() {
             if provider.name != self.provider {
@@ -3630,9 +3778,19 @@ impl App {
                 }
                 self.dirty = true;
             }
+            UiMessage::AgentChanged { name, model, mode } => {
+                self.active_agent = name.clone();
+                self.model = model;
+                self.mode = mode;
+                self.recompute_cost();
+                self.chat.push_info(format!("Agent: {name} · mode {mode}"));
+                self.notify(format!("Agent: {name}"), self.theme.palette.accent);
+                self.dirty = true;
+            }
             UiMessage::ModelChanged { provider, model } => {
                 self.provider = provider;
                 self.model = model;
+                self.recompute_cost();
                 self.overlay = None;
                 self.chat
                     .push_info(format!("Model: {} / {}", self.provider, self.model));
@@ -3641,6 +3799,7 @@ impl App {
             UiMessage::ProviderChanged { provider, model } => {
                 self.provider = provider;
                 self.model = model;
+                self.recompute_cost();
                 self.overlay = None;
                 self.chat
                     .push_info(format!("Provider: {} / {}", self.provider, self.model));
@@ -3669,6 +3828,17 @@ impl App {
             }
             UiMessage::TurnFinished => {
                 self.terminal_notify();
+                let elapsed = self
+                    .turn_started
+                    .map(|started| started.elapsed().as_secs())
+                    .unwrap_or(0);
+                if self.turn_files > 0 || self.turn_tools > 0 {
+                    let (added, removed) = self.diff_stat();
+                    self.chat.push_info(format!(
+                        "turn summary: {} file(s) · +{added}/−{removed} lines · {} tool(s) · {}s",
+                        self.turn_files, self.turn_tools, elapsed
+                    ));
+                }
                 self.busy = false;
                 self.turn_started = None;
                 self.chat.end_streaming();
@@ -3805,6 +3975,7 @@ impl App {
                 self.tokens_out = self.tokens_out.saturating_add(usage.completion_tokens);
                 self.cache_read = self.cache_read.saturating_add(usage.cache_read_tokens);
                 self.cache_write = self.cache_write.saturating_add(usage.cache_write_tokens);
+                self.recompute_cost();
             }
             AgentEvent::ResponseStats {
                 duration_ms,
@@ -4269,6 +4440,11 @@ impl App {
                 truncate_chars(&toast.text, area.width.saturating_sub(14) as usize),
                 Style::default().fg(toast.color),
             )
+        } else if self.busy && !self.status_text.is_empty() && self.status_text != "ready" {
+            (
+                truncate_chars(&self.status_text, area.width.saturating_sub(14) as usize),
+                Style::default().fg(palette.accent),
+            )
         } else {
             (
                 truncate_chars(hints, area.width.saturating_sub(14) as usize),
@@ -4306,6 +4482,21 @@ impl App {
             spans.push(Span::styled(
                 "  connecting… ",
                 Style::default().fg(palette.warning),
+            ));
+        }
+        if area.width >= 100 {
+            let branch = self.git_branch.as_deref().unwrap_or("no git");
+            spans.push(Span::styled(
+                format!(
+                    "  · {} · {}/{} · {} · ${:.3} · {} ",
+                    self.active_agent,
+                    self.provider,
+                    self.model,
+                    self.context_meter(),
+                    self.estimated_cost(),
+                    branch
+                ),
+                Style::default().fg(palette.dim),
             ));
         }
         frame.render_widget(
@@ -4437,6 +4628,7 @@ impl App {
             Constraint::Fill(1),
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Length(queue_height),
             Constraint::Length(input_height),
             Constraint::Fill(1),
@@ -4466,13 +4658,29 @@ impl App {
             .alignment(ratatui::layout::Alignment::Center),
             rows[2],
         );
+        let verify = detected_verify(&self.ctx.cwd)
+            .map(|command| format!(" · verify: {command}"))
+            .unwrap_or_default();
+        let onboarding = if self.config_path.is_file() {
+            format!("Tab: agents · /agent <name> · /plan <task> · ? help{verify}")
+        } else {
+            format!("No config yet · F2 settings to connect a provider · /plan <task>{verify}")
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&onboarding, content.width as usize),
+                self.theme.faint(),
+            )))
+            .alignment(ratatui::layout::Alignment::Center),
+            rows[3],
+        );
         if queue_height > 0 {
-            self.render_queue_chip(frame, rows[3]);
+            self.render_queue_chip(frame, rows[4]);
         }
-        self.layout.input = rows[4];
+        self.layout.input = rows[5];
         self.render_composer(
             frame,
-            rows[4],
+            rows[5],
             self.focus == Focus::Chat && self.chat_insert,
             "Ask palicode…  (/plan <task>)",
         );
@@ -4482,7 +4690,7 @@ impl App {
                 self.theme.faint(),
             )))
             .alignment(ratatui::layout::Alignment::Center),
-            rows[5],
+            rows[6],
         );
     }
 
@@ -4958,8 +5166,26 @@ impl App {
         self.render_input_meta(frame, meta[1]);
     }
 
-    fn estimated_cost(&self) -> f64 {
-        crate::model_catalog::estimate_cost_for(
+    /// Added/removed line counts across the diff pane.
+    fn diff_stat(&self) -> (usize, usize) {
+        let mut added = 0;
+        let mut removed = 0;
+        for file in &self.diff.files {
+            for hunk in &file.hunks {
+                for line in &hunk.hunk.lines {
+                    match line.kind {
+                        '+' => added += 1,
+                        '-' => removed += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (added, removed)
+    }
+
+    fn recompute_cost(&mut self) {
+        self.cost_usd = crate::model_catalog::estimate_cost_for(
             Some(&self.provider),
             &self.model,
             crate::model_catalog::TokenUsage {
@@ -4970,7 +5196,11 @@ impl App {
             },
             self.config.general.input_cost_per_mtok,
             self.config.general.output_cost_per_mtok,
-        )
+        );
+    }
+
+    fn estimated_cost(&self) -> f64 {
+        self.cost_usd
     }
 
     fn cost_report(&self) -> String {
@@ -5288,7 +5518,11 @@ impl App {
                 .add_modifier(Modifier::BOLD),
         )];
         spans.push(Span::styled(
-            format!("· {} ", truncate_chars(&self.current_session_title(), 28)),
+            format!(
+                "· {} · {} ",
+                self.active_agent,
+                truncate_chars(&self.current_session_title(), 24)
+            ),
             Style::default().fg(palette.dim),
         ));
 
@@ -5397,12 +5631,12 @@ impl App {
         let text = vec![
             help_line(
                 "Global",
-                "Ctrl+K palette · Ctrl+B sidebar · Ctrl+E rail · F1 help · F2 settings · F12 perf · Ctrl+C quit",
+                "Ctrl+K palette · Ctrl+B sidebar · Ctrl+E rail · Tab agents · Ctrl+Tab panes · F1 help · F2 settings · F12 perf · Ctrl+C quit",
                 &self.theme,
             ),
             help_line(
                 "Chat",
-                "Esc normal · i/Enter insert · Enter send · j/k scroll · g/G top/bottom · z thinking",
+                "Esc normal · i/Enter insert · Enter send · j/k scroll · g/G top/bottom · z thinking · Tab agent (normal)",
                 &self.theme,
             ),
             help_line(
@@ -5422,7 +5656,7 @@ impl App {
             ),
             help_line(
                 "Diff",
-                "j/k hunk · h/l file · a/A accept hunk/file · r/R reject · u unified/split · ←/→ scroll",
+                "j/k hunk · h/l file · a/A accept · r/R reject · n/N pending · C commit when reviewed · u unified/split",
                 &self.theme,
             ),
             help_line(
@@ -5432,7 +5666,7 @@ impl App {
             ),
             help_line(
                 "Chat commands",
-                "/plan · /mode · /effort · /cost · /todos · /fork · /share · /undo · /redo · /rewind · /init · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
+                "/plan · /agent [name|next|prev] · /rename <title> · /mode · /effort · /cost · /todos · /fork · /share · /undo · /redo · /rewind · /init · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
                 &self.theme,
             ),
             help_line(
@@ -6285,6 +6519,37 @@ fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     Some(score)
 }
 
+fn detected_verify(cwd: &std::path::Path) -> Option<&'static str> {
+    if cwd.join("Cargo.toml").is_file() {
+        Some("cargo test")
+    } else if cwd.join("package.json").is_file() {
+        Some("npm test")
+    } else if cwd.join("pyproject.toml").is_file()
+        || cwd.join("requirements.txt").is_file()
+        || cwd.join("setup.py").is_file()
+    {
+        Some("pytest")
+    } else if cwd.join("go.mod").is_file() {
+        Some("go test ./...")
+    } else {
+        None
+    }
+}
+
+fn git_branch(cwd: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!branch.is_empty() && branch != "HEAD").then_some(branch)
+}
+
 fn marquee_text(text: &str, tick: usize, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -6917,6 +7182,62 @@ mod tests {
             Some(Overlay::Models(ref picker)) if !picker.loading && picker.entries.len() == 1
         ));
         assert!(rx.try_recv().is_err(), "cached models must not probe again");
+    }
+
+    #[test]
+    fn detects_a_verify_command_from_the_stack() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        assert_eq!(detected_verify(dir.path()), Some("cargo test"));
+        let empty = tempdir().unwrap();
+        assert_eq!(detected_verify(empty.path()), None);
+    }
+
+    #[test]
+    fn tab_cycles_primary_agents_in_normal_mode() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.chat_insert = false;
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "plan"));
+        // The worker reports the change asynchronously; simulate it.
+        app.active_agent = "plan".to_string();
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "build"));
+    }
+
+    #[test]
+    fn tab_never_switches_agents_while_typing() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        assert!(app.chat_insert);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(
+            rx.try_recv().is_err(),
+            "Tab must not switch agents in insert mode"
+        );
+        assert_eq!(app.input.value(), "  ");
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_panes() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::Diff);
+    }
+
+    #[test]
+    fn agent_command_lists_and_switches() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.input.set("/agent next");
+        app.submit_input();
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "plan"));
+        app.input.set("/agent");
+        app.submit_input();
+        let text = format!("{:?}", app.chat.items);
+        assert!(text.contains("agents") || text.contains("Agents"));
     }
 
     #[test]

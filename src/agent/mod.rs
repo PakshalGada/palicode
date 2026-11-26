@@ -157,6 +157,16 @@ pub struct AgentSession {
     model: String,
     /// Capability profile resolved from the provider/model at construction.
     profile: ModelProfile,
+    /// Currently selected primary agent, if any.
+    active_agent: Option<String>,
+    /// Exact paths writable even in read-only mode (plan agent).
+    write_allow: Vec<String>,
+    /// Model to restore when switching back to an agent without a model.
+    previous_model: Option<String>,
+    /// Approval mode to restore when switching back to an agent without one.
+    previous_approval: Option<ApprovalMode>,
+    /// The user/default base prompt, restored for the built-in build agent.
+    default_base_system_prompt: String,
     /// The registry before profile filtering, so provider switches can widen it.
     full_registry: ToolRegistry,
     base_max_read_lines: usize,
@@ -333,6 +343,11 @@ impl AgentSession {
             provider,
             model,
             profile,
+            active_agent: Some("build".to_string()),
+            write_allow: Vec::new(),
+            previous_model: None,
+            previous_approval: None,
+            default_base_system_prompt: base_system_prompt.clone(),
             full_registry,
             base_max_read_lines,
             base_max_output_bytes,
@@ -410,6 +425,167 @@ impl AgentSession {
         self.profile
     }
 
+    /// Name of the active primary agent, if one has been selected.
+    pub fn active_agent(&self) -> Option<&str> {
+        self.active_agent.as_deref()
+    }
+
+    fn agent_definition(&self, name: &str) -> Option<crate::agents::AgentDefinition> {
+        self.ctx
+            .agents
+            .lock()
+            .ok()
+            .and_then(|agents| agents.get(name).cloned())
+    }
+
+    fn active_registry(&self) -> ToolRegistry {
+        let base = self.full_registry.clone();
+        let Some(agent) = self
+            .active_agent
+            .as_deref()
+            .and_then(|name| self.agent_definition(name))
+        else {
+            return base.for_profile(self.profile);
+        };
+        let mut registry = if agent.tools.is_empty() {
+            base
+        } else {
+            base.subset(&agent.tools)
+        };
+        if !agent.deny.is_empty() {
+            registry = registry.without(&agent.deny);
+        }
+        registry.for_profile(self.profile)
+    }
+
+    /// Switch the primary agent without clearing the conversation.
+    pub fn set_primary_agent(&mut self, agent: &crate::agents::AgentDefinition) -> bool {
+        if agent.mode != crate::agents::AgentMode::Primary {
+            return false;
+        }
+        let same = self.active_agent.as_deref() == Some(agent.name.as_str());
+        self.active_agent = Some(agent.name.clone());
+
+        if let Some(model) = &agent.model {
+            if self.previous_model.is_none() {
+                self.previous_model = Some(self.model.clone());
+            }
+            self.model = model.clone();
+        } else if let Some(previous) = self.previous_model.take() {
+            self.model = previous;
+        }
+
+        if let Some(mode) = agent.approval {
+            if self.previous_approval.is_none() {
+                self.previous_approval = Some(self.approval_mode());
+            }
+            self.set_approval_mode(mode);
+        } else if let Some(previous) = self.previous_approval.take() {
+            self.set_approval_mode(previous);
+        }
+
+        self.base_system_prompt =
+            if agent.name == "build" && agent.source == crate::agents::AgentSource::BuiltIn {
+                self.default_base_system_prompt.clone()
+            } else {
+                agent.prompt.clone()
+            };
+        self.write_allow = agent.write_allow.clone();
+        self.refresh_profile();
+        if !same {
+            self.pending_reminders.push(format!(
+                "Primary agent switched to '{}'. Follow its role and tool restrictions.",
+                agent.name
+            ));
+        }
+        self.bus
+            .publish(Event::Status(format!("agent: {}", agent.name)));
+        true
+    }
+
+    /// Switch by name, returning a helpful error for unknown/subagent names.
+    pub fn set_primary_agent_by_name(&mut self, name: &str) -> Result<()> {
+        let Some(agent) = self.agent_definition(name) else {
+            let available: Vec<String> = self
+                .ctx
+                .agents
+                .lock()
+                .map(|agents| {
+                    agents
+                        .primary_agents()
+                        .iter()
+                        .map(|agent| agent.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            bail!(
+                "unknown agent '{name}' (primary agents: {})",
+                available.join(", ")
+            );
+        };
+        if agent.mode != crate::agents::AgentMode::Primary {
+            bail!("'{name}' is a subagent; delegate to it with the task tool");
+        }
+        if self.set_primary_agent(&agent) {
+            Ok(())
+        } else {
+            bail!("cannot activate agent '{name}'")
+        }
+    }
+
+    /// Exact-path write allowance (used by the read-only plan agent).
+    fn write_allowed(&self, name: &str, args: &Value) -> bool {
+        if name != "write_file" || self.write_allow.is_empty() {
+            return false;
+        }
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        if std::path::Path::new(path)
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        let Ok(resolved) = self.ctx.resolve(path) else {
+            return false;
+        };
+        let cwd = self
+            .ctx
+            .cwd
+            .canonicalize()
+            .unwrap_or_else(|_| self.ctx.cwd.clone());
+        for entry in &self.write_allow {
+            let relative = std::path::Path::new(entry);
+            if relative
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+            {
+                continue;
+            }
+            let target = cwd.join(relative);
+            if resolved != target {
+                continue;
+            }
+            // Reject symlinked components anywhere along the allowed path.
+            let mut current = cwd.clone();
+            let mut symlink = false;
+            for component in relative.components() {
+                current.push(component);
+                if let Ok(metadata) = std::fs::symlink_metadata(&current)
+                    && metadata.file_type().is_symlink()
+                {
+                    symlink = true;
+                    break;
+                }
+            }
+            if !symlink {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.model = model.into();
         self.refresh_profile();
@@ -423,7 +599,7 @@ impl AgentSession {
             &self.model,
         );
         self.profile = profile;
-        self.registry = self.full_registry.for_profile(profile);
+        self.registry = self.active_registry();
         let (read_lines, output_bytes) = profile::context_limits(
             profile,
             self.base_max_read_lines,
@@ -1799,6 +1975,9 @@ impl AgentSession {
         allowed_tools: &[String],
         emit: EventSink<'_>,
     ) -> std::result::Result<(), String> {
+        if self.write_allowed(name, args) {
+            return Ok(());
+        }
         let decision = self
             .permissions
             .check(name, args, read_only, plan_step.is_some());
@@ -3715,6 +3894,118 @@ mod tests {
             &full_config,
         );
         assert!(!full.system_prompt().contains("<repo_map>"));
+    }
+
+    #[tokio::test]
+    async fn switching_to_plan_agent_restricts_tools_and_preserves_history() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.import_messages(vec![
+            Message::user("earlier task"),
+            Message::assistant(Some("working".to_string()), Vec::new()),
+        ]);
+        let before = session.messages().len();
+        session.set_primary_agent_by_name("plan").unwrap();
+        assert_eq!(session.active_agent(), Some("plan"));
+        assert_eq!(session.approval_mode(), ApprovalMode::Plan);
+        assert!(session.registry().get("run_shell").is_none());
+        assert!(session.registry().get("write_file").is_some());
+        assert_eq!(session.messages().len(), before);
+        assert!(session.system_prompt().contains("plan agent"));
+    }
+
+    #[tokio::test]
+    async fn plan_agent_can_write_only_the_plan_file() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "plan_write".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({
+                        "path": ".palicode/PLAN.md",
+                        "content": "# Plan\n1. Do the thing."
+                    })
+                    .to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "planned".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.set_primary_agent_by_name("plan").unwrap();
+        session.run_turn("plan it", &mut |_| {}).await.unwrap();
+        let plan = std::fs::read_to_string(dir.path().join(".palicode/PLAN.md")).unwrap();
+        assert!(plan.contains("# Plan"));
+    }
+
+    #[tokio::test]
+    async fn plan_agent_cannot_write_other_files() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "escape".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "other.txt", "content": "nope"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "blocked".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.set_primary_agent_by_name("plan").unwrap();
+        session.run_turn("plan it", &mut |_| {}).await.unwrap();
+        assert!(!dir.path().join("other.txt").exists());
+        assert!(transcript(&session).contains("permission denied"));
+    }
+
+    #[tokio::test]
+    async fn unknown_primary_agents_are_rejected_with_a_list() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let error = session.set_primary_agent_by_name("missing").unwrap_err();
+        assert!(format!("{error:#}").contains("primary agents"));
     }
 
     #[tokio::test]

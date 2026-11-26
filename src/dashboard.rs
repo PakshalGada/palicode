@@ -432,6 +432,7 @@ mod tests {
             provider: "echo".to_string(),
             model: "echo".to_string(),
             cwd: "/tmp".to_string(),
+            agent: "build".to_string(),
             status,
             queue: 0,
             turns: 1,

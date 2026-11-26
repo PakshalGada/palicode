@@ -130,6 +130,14 @@ impl SessionSubagentRunner {
                 request.agent.as_deref().unwrap_or("")
             );
         }
+        if let Some(agent) = &definition
+            && agent.mode == crate::agents::AgentMode::Primary
+        {
+            bail!(
+                "'{}' is a primary agent; switch to it with /agent or --agent instead of delegating",
+                agent.name
+            );
+        }
         let model = request
             .model
             .clone()

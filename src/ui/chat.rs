@@ -686,6 +686,15 @@ impl ChatState {
                             let prefix = if line_index == 0 { "  ⎿ " } else { "     " };
                             lines.extend(wrapped(line, width, prefix, "     ", style));
                         }
+                        if tool.is_error {
+                            lines.extend(wrapped(
+                                &format!("hint: {}", tool_fix_hint(&tool.name)),
+                                width,
+                                "     ",
+                                "     ",
+                                theme.faint(),
+                            ));
+                        }
                         if !tool.expanded && output_lines.len() > limit {
                             lines.extend(wrapped(
                                 &format!(
@@ -774,6 +783,21 @@ impl ChatState {
                 self.pending = 0;
             }
         }
+    }
+}
+
+fn tool_fix_hint(name: &str) -> &'static str {
+    match name {
+        "read_file" => "check the path with glob/list_dir, then retry with offset/limit",
+        "edit_file" | "multi_edit" => {
+            "re-read the file; old_string must match exactly and be unique"
+        }
+        "apply_patch" => "use ---/+++ headers and valid @@ hunk ranges; re-read the file first",
+        "write_file" => "check the path and parent directory permissions",
+        "run_shell" => "check the command, cwd, and exit code; avoid interactive commands",
+        "test_runner" => "read the first failing test, fix it, then rerun the narrowest test",
+        "grep" | "glob" => "broaden the pattern or path before concluding it is absent",
+        _ => "read the error and change the call instead of retrying it unchanged",
     }
 }
 

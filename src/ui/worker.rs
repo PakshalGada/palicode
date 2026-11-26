@@ -43,6 +43,7 @@ pub enum AgentCommand {
     },
     ListAllModels,
     SetMode(ApprovalMode),
+    SetAgent(String),
     SetEffort(Option<String>),
     ClearHistory,
     InitMemory {
@@ -128,6 +129,12 @@ pub enum UiMessage {
         model: String,
         groups: Vec<ModelGroup>,
     },
+    /// The active primary agent changed.
+    AgentChanged {
+        name: String,
+        model: String,
+        mode: ApprovalMode,
+    },
 }
 
 struct StateCheckpointer {
@@ -161,6 +168,12 @@ pub fn spawn(
     ui: mpsc::UnboundedSender<UiMessage>,
 ) -> tokio::task::JoinHandle<()> {
     session.set_session_id(&initial_session);
+    if let Some(store) = &store
+        && let Ok(Some(agent)) = store.session_agent(&initial_session)
+        && session.active_agent() != Some(agent.as_str())
+    {
+        let _ = session.set_primary_agent_by_name(&agent);
+    }
     let session_id = Arc::new(Mutex::new(initial_session.clone()));
     let mut checkpoints = None;
     if let Some(store) = &store {
@@ -487,6 +500,22 @@ async fn run(
                 session.set_approval_mode(mode);
                 let _ = ui.send(UiMessage::ModeChanged(mode));
             }
+            AgentCommand::SetAgent(name) => match session.set_primary_agent_by_name(&name) {
+                Ok(()) => {
+                    let active = session.active_agent().unwrap_or("build").to_string();
+                    if let Some(store) = &store {
+                        let _ = store.set_session_agent(&current_session, &active);
+                    }
+                    let _ = ui.send(UiMessage::AgentChanged {
+                        name: active,
+                        model: session.model().to_string(),
+                        mode: session.approval_mode(),
+                    });
+                }
+                Err(err) => {
+                    let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                }
+            },
             AgentCommand::SetEffort(effort) => {
                 session.set_effort(effort.clone());
                 let _ = ui.send(UiMessage::Status(match effort {
@@ -730,6 +759,17 @@ async fn run(
                 session.set_session_id(&id);
                 current_session = id;
                 session.reset();
+                if session.active_agent() != Some("build") {
+                    let _ = session.set_primary_agent_by_name("build");
+                }
+                if let Some(store) = &store {
+                    let _ = store.set_session_agent(&current_session, "build");
+                }
+                let _ = ui.send(UiMessage::AgentChanged {
+                    name: session.active_agent().unwrap_or("build").to_string(),
+                    model: session.model().to_string(),
+                    mode: session.approval_mode(),
+                });
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::SwitchSession(id) => {
@@ -753,6 +793,18 @@ async fn run(
                         Some(messages) => session.load_history(messages),
                         None => session.reset(),
                     }
+                    let agent = store
+                        .as_ref()
+                        .and_then(|store| store.session_agent(&current_session).ok().flatten())
+                        .unwrap_or_else(|| "build".to_string());
+                    if session.active_agent() != Some(agent.as_str()) {
+                        let _ = session.set_primary_agent_by_name(&agent);
+                    }
+                    let _ = ui.send(UiMessage::AgentChanged {
+                        name: session.active_agent().unwrap_or("build").to_string(),
+                        model: session.model().to_string(),
+                        mode: session.approval_mode(),
+                    });
                 }
                 let _ = ui.send(UiMessage::TurnFinished);
             }
@@ -892,6 +944,67 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    async fn next_agent_change(
+        rx: &mut mpsc::UnboundedReceiver<UiMessage>,
+    ) -> std::result::Result<String, String> {
+        loop {
+            let message = timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("worker timed out")
+                .expect("worker channel closed");
+            match message {
+                UiMessage::AgentChanged { name, .. } => return Ok(name),
+                UiMessage::Error(error) => return Err(error),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn switches_agents_and_persists_the_choice() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open_at(&dir.path().join("state.db")).unwrap();
+        let now = now_epoch();
+        store
+            .insert_session(&SessionRecord {
+                id: "default".to_string(),
+                title: "Test".to_string(),
+                provider: "echo".to_string(),
+                model: "echo".to_string(),
+                cwd: dir.path().display().to_string(),
+                status: SESSION_ACTIVE.to_string(),
+                turns: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let worker = spawn(
+            session(dir.path()),
+            Config::default(),
+            Some(store.clone()),
+            "default".to_string(),
+            command_rx,
+            ui_tx,
+        );
+        command_tx
+            .send(AgentCommand::SetAgent("plan".to_string()))
+            .unwrap();
+        assert_eq!(next_agent_change(&mut ui_rx).await.unwrap(), "plan");
+        assert_eq!(
+            store.session_agent("default").unwrap().as_deref(),
+            Some("plan")
+        );
+
+        command_tx
+            .send(AgentCommand::SetAgent("missing".to_string()))
+            .unwrap();
+        let error = next_agent_change(&mut ui_rx).await.unwrap_err();
+        assert!(error.contains("primary agents"), "{error}");
+        worker.abort();
     }
 
     #[tokio::test]

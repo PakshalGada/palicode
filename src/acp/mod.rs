@@ -213,6 +213,53 @@ where
                     }
                 }
             }
+            "session/agents" => {
+                let registry =
+                    crate::agents::AgentRegistry::load(&base_ctx.cwd, config.project_trusted);
+                let agents: Vec<Value> = registry
+                    .primary_agents()
+                    .into_iter()
+                    .chain(registry.subagents())
+                    .map(|agent| {
+                        json!({
+                            "name": agent.name,
+                            "mode": agent.mode.label(),
+                            "description": agent.description,
+                        })
+                    })
+                    .collect();
+                let _ = out_tx.send(success_response(id, json!({"agents": agents})));
+            }
+            "session/set_agent" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let agent = params
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let Some(session) = sessions.get_mut(session_id) else {
+                    let _ = out_tx.send(error_response(id, -32602, "unknown session"));
+                    continue;
+                };
+                match session.set_primary_agent_by_name(agent) {
+                    Ok(()) => {
+                        let _ = out_tx.send(success_response(
+                            id,
+                            json!({
+                                "agent": session.active_agent().unwrap_or("build"),
+                                "model": session.model(),
+                                "mode": session.approval_mode().as_str(),
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(error_response(id, -32602, &format!("{err:#}")));
+                    }
+                }
+            }
             "session/load" => {
                 let _ = out_tx.send(error_response(id, -32601, "session/load is not supported"));
             }

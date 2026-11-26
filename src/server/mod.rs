@@ -120,6 +120,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/messages", post(send_message))
         .route("/v1/sessions/{id}/interrupt", post(interrupt_session))
+        .route("/v1/sessions/{id}/agent", post(set_agent))
         .route("/v1/sessions/{id}/goal", post(set_goal).delete(clear_goal))
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/events", get(all_events))
@@ -264,6 +265,33 @@ async fn get_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetAgent {
+    agent: String,
+}
+
+async fn set_agent(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SetAgent>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = body.agent.trim();
+    if agent.is_empty() {
+        return Err(ApiError::bad_request("agent must not be empty"));
+    }
+    state
+        .manager
+        .set_agent(&id, agent)
+        .await
+        .map_err(ApiError::from)?;
     let snapshot = state
         .manager
         .get(&id)

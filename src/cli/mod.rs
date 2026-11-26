@@ -1,5 +1,6 @@
 //! CLI entry point and command dispatch.
 
+mod agents;
 mod bench;
 mod doctor;
 mod index;
@@ -57,6 +58,10 @@ struct Cli {
     /// Model override
     #[arg(long, global = true, value_name = "MODEL")]
     model: Option<String>,
+
+    /// Primary agent name (build, plan, or a .palicode/agents/*.md file)
+    #[arg(long, global = true, value_name = "NAME")]
+    agent: Option<String>,
 
     /// Approval mode: suggest | auto-edit | full-auto | plan | dont-ask | bypass-permissions
     #[arg(long, global = true, value_name = "MODE", value_parser = parse_approval_mode)]
@@ -351,6 +356,12 @@ enum Command {
     },
     /// List built-in tools
     Tools,
+    /// List built-in and custom agents
+    Agents {
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the effective config, or write an example config
     Config {
         /// Write the commented example config to the config path
@@ -571,7 +582,16 @@ pub async fn run() -> Result<i32> {
             if let Some(server) = server {
                 run_remote_dashboard(&server, token.as_deref(), session, config.tui.mouse).await?;
             } else {
-                crate::ui::run(config, config_path, ctx, cli.provider, cli.model, None).await?;
+                crate::ui::run(
+                    config,
+                    config_path,
+                    ctx,
+                    cli.provider,
+                    cli.model,
+                    None,
+                    cli.agent,
+                )
+                .await?;
             }
             0
         }
@@ -613,7 +633,16 @@ pub async fn run() -> Result<i32> {
             0
         }
         Command::Resume { id } => {
-            crate::ui::run(config, config_path, ctx, cli.provider, cli.model, id).await?;
+            crate::ui::run(
+                config,
+                config_path,
+                ctx,
+                cli.provider,
+                cli.model,
+                id,
+                cli.agent,
+            )
+            .await?;
             0
         }
         Command::Sessions { action } => {
@@ -694,7 +723,7 @@ pub async fn run() -> Result<i32> {
             0
         }
         Command::Repl => {
-            session::repl(config, ctx, cli.provider, cli.model).await?;
+            session::repl(config, ctx, cli.provider, cli.model, cli.agent).await?;
             0
         }
         Command::Run {
@@ -730,6 +759,7 @@ pub async fn run() -> Result<i32> {
                 max_turns,
                 max_budget_usd,
                 json_schema,
+                agent: cli.agent.clone(),
             };
             session::run_once(config, ctx, cli.provider, cli.model, prompt, options).await?
         }
@@ -763,7 +793,7 @@ pub async fn run() -> Result<i32> {
         }
         Command::Plan { json, task } => {
             let task = collect_prompt(task).await?;
-            session::plan_only(config, ctx, cli.provider, cli.model, task, json).await?;
+            session::plan_only(config, ctx, cli.provider, cli.model, task, json, cli.agent).await?;
             0
         }
         Command::Models { refresh } => {
@@ -854,6 +884,10 @@ pub async fn run() -> Result<i32> {
         }
         Command::Tools => {
             list_tools(&cwd, &config);
+            0
+        }
+        Command::Agents { json } => {
+            agents::run(&config, &cwd, json)?;
             0
         }
         Command::Config { init, force, show } => {
