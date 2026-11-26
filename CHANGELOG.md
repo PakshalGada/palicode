@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Skills schema v2: typed inputs, required skills, success criteria, artifacts,
+  triggers, background execution, and per-skill tests in `tests.toml`. Legacy
+  SKILL.md files keep loading; invalid v2 skills are rejected with a clear error
+  and `palicode skill lint` reports them.
+- Skill platform commands: `skill list|lint|test|install|remove|health`, plus
+  `skill pack list|install` for the 12 embedded starter skills (review,
+  security-audit, test-gaps, perf-profile, tdd, refactor, upgrade-deps, ci-fix,
+  commit, pr-describe, changelog, onboard). Installs record a version/checksum
+  manifest (`skills.lock.json`), support starter names, local directories, and
+  git URLs.
+- Skill composition and discovery: required skills are rendered into the
+  prompt, trigger/when-to-use matches are suggested to the model, fork skills
+  can run in the background, and local per-model success/failure stats power a
+  flaky-skill health report.
+- `palicode record` turns a finished session into a reviewable v2 SKILL.md plus
+  a transcript fixture and smoke test.
+- `palicode conventions --refresh` detects stack, test layout, naming, and
+  commit style, writes `.palicode/conventions.md`, injects it into prompts and
+  the self-review pass, and can be edited by the user.
+
 - Best-of-N: headless text runs can generate up to five diff-only candidates in
   isolated workspace copies (default three for local profiles), rank them
   statically (applies cleanly, no conflict markers, no test deletions, smaller

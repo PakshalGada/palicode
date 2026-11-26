@@ -289,6 +289,7 @@ impl AgentSession {
         let full_registry = registry.clone();
         let registry = registry.for_profile(profile);
         let mut ctx = ctx;
+        ctx.model = model.clone();
         let base_max_read_lines = ctx.max_read_lines;
         let base_max_output_bytes = ctx.max_output_bytes;
         profile::apply_context_limits(&mut ctx, profile);
@@ -324,6 +325,10 @@ impl AgentSession {
                 )
                 .unwrap_or_else(|| crate::context::repo_map::hint().to_string()),
             );
+        }
+        if let Some(conventions) = crate::context::conventions::prompt_section(&ctx.cwd) {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&conventions);
         }
         let memory_tokens =
             crate::token::estimate_message_tokens(provider.name(), &model, &memory.render_prompt());
@@ -717,14 +722,19 @@ impl AgentSession {
     /// Review the turn's diffs before claiming the task is done.
     async fn critique_turn(&mut self) -> Result<String> {
         let diff = truncate_middle(&self.turn_diffs.join("\n\n"), 24_000);
+        let mut review_prompt = String::from(
+            "You are a strict code reviewer. Review the diff for concrete bugs, missing tests, \
+             or broken verification. Reply with short bullets, or exactly OK when the change \
+             is sound.",
+        );
+        if let Some(conventions) = crate::context::conventions::load(&self.ctx.cwd) {
+            review_prompt.push_str("\n\nProject conventions:\n");
+            review_prompt.push_str(&conventions);
+        }
         let request = ChatRequest {
             model: self.model.clone(),
             messages: vec![
-                Message::system(
-                    "You are a strict code reviewer. Review the diff for concrete bugs, missing tests, \
-                     or broken verification. Reply with short bullets, or exactly OK when the change \
-                     is sound.",
-                ),
+                Message::system(review_prompt),
                 Message::user(format!("Diff:\n{diff}")),
             ],
             tools: Vec::new(),
@@ -1124,6 +1134,10 @@ impl AgentSession {
                 "- Use the task tool for read-only research that would otherwise flood the conversation.\n",
                 "",
             );
+        }
+        if let Some(conventions) = crate::context::conventions::prompt_section(&self.ctx.cwd) {
+            self.system_prompt.push_str("\n\n");
+            self.system_prompt.push_str(&conventions);
         }
         if let Some(system) = self.messages.first_mut() {
             system.content = Some(self.system_prompt.clone());
@@ -1549,6 +1563,19 @@ impl AgentSession {
             ));
         }
         self.messages.push(Message::user(input));
+        if let Ok(skills) = self.ctx.skills.lock() {
+            let suggestions: Vec<(String, String)> = skills
+                .suggest(input, 2)
+                .into_iter()
+                .map(|skill| (skill.name.clone(), skill.description.clone()))
+                .collect();
+            drop(skills);
+            for (name, description) in suggestions {
+                self.pending_reminders.push(format!(
+                    "Relevant skill '{name}': {description}. Use the skill tool if it fits the task."
+                ));
+            }
+        }
         self.checkpoint("turn_start");
         self.bus.publish(Event::Status("thinking".to_string()));
 

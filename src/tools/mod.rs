@@ -78,6 +78,8 @@ pub struct ToolContext {
     pub processes: ProcessRegistry,
     pub spill_root: PathBuf,
     pub session_id: String,
+    /// Active model id (set by the agent for local skill telemetry).
+    pub model: String,
     pub skills: Arc<Mutex<crate::skills::SkillRegistry>>,
     pub agents: Arc<Mutex<crate::agents::AgentRegistry>>,
     /// Session todo list shared by `todo_write`, `todo_read`, and the TUI.
@@ -329,6 +331,7 @@ impl ToolContext {
             processes: ProcessRegistry::new(),
             spill_root,
             session_id: "default".to_string(),
+            model: String::new(),
             skills,
             agents,
             todos: Arc::new(Mutex::new(Vec::new())),

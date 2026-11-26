@@ -46,6 +46,10 @@ jobs:
           ./target/release/palicode tools | grep run_shell
           ./target/release/palicode doctor --offline
           ./target/release/palicode bench --suite smoke --check
+          tmp_skills="$(mktemp -d)"
+          XDG_CONFIG_HOME="$tmp_skills" ./target/release/palicode skill pack install --user
+          XDG_CONFIG_HOME="$tmp_skills" ./target/release/palicode skill test --all
+          XDG_CONFIG_HOME="$tmp_skills" ./target/release/palicode skill lint
 
   perf:
     runs-on: ubuntu-latest

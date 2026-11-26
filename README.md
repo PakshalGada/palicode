@@ -79,6 +79,12 @@ palicode --agent plan          # start with the read-only plan agent
 palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
 palicode index query <text>    # query files/symbols from the repo map
 palicode codemod rename-symbol old_name new_name  # identifier-only rename
+palicode skill list            # loaded skills (version, tests, inputs)
+palicode skill pack install --user  # install the 12 starter skills
+palicode skill test --all      # run skill tests (CI gate)
+palicode skill install review  # starter, local dir, or git URL
+palicode conventions --refresh # detect and save project conventions
+palicode record                # turn the last session into a SKILL.md
 palicode bench --suite smoke --check  # validate the eval suite without a model
 palicode update --check        # compare with the latest GitHub Release
 palicode update                # download, checksum-verify, and replace this binary

@@ -9,8 +9,10 @@ mod maintenance;
 mod perf;
 mod plan;
 mod print;
+mod record;
 mod schema;
 mod session;
+mod skill;
 
 use crate::config::{ApprovalMode, Config};
 use crate::provider;
@@ -361,6 +363,38 @@ enum Command {
     },
     /// List built-in tools
     Tools,
+    /// Turn a finished session into a reviewable skill
+    Record {
+        /// Session id (default: most recent in this project)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Skill name (default: recorded-<session prefix>)
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Output directory (default: .palicode/skills/<name>)
+        #[arg(long, value_name = "DIR")]
+        output: Option<PathBuf>,
+        /// Replace an existing output directory
+        #[arg(long)]
+        force: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or regenerate the repo conventions profile
+    Conventions {
+        /// Regenerate .palicode/conventions.md
+        #[arg(long)]
+        refresh: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage reusable skills
+    Skill {
+        #[command(subcommand)]
+        action: skill::SkillAction,
+    },
     /// List built-in and custom agents
     Agents {
         /// Print as JSON
@@ -896,6 +930,51 @@ pub async fn run() -> Result<i32> {
             list_tools(&cwd, &config);
             0
         }
+        Command::Record {
+            session,
+            name,
+            output,
+            force,
+            json,
+        } => record::run(
+            &cwd,
+            record::RecordOptions {
+                session,
+                name,
+                output,
+                force,
+                json,
+            },
+        )?,
+        Command::Conventions { refresh, json } => {
+            if refresh {
+                let path = crate::context::conventions::refresh(&cwd)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"path": path.display().to_string()})
+                    );
+                } else {
+                    println!("wrote {}", path.display());
+                }
+            } else if let Some(text) = crate::context::conventions::load(&cwd) {
+                if json {
+                    println!("{}", serde_json::json!({"text": text}));
+                } else {
+                    print!("{text}");
+                }
+            } else {
+                let text = crate::context::conventions::detect(&cwd);
+                if json {
+                    println!("{}", serde_json::json!({"text": text, "saved": false}));
+                } else {
+                    println!("# Not saved yet; run `palicode conventions --refresh`");
+                    print!("{text}");
+                }
+            }
+            0
+        }
+        Command::Skill { action } => skill::run(action, &config, &cwd).await?,
         Command::Agents { json } => {
             agents::run(&config, &cwd, json)?;
             0

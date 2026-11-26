@@ -4,9 +4,13 @@
 //! Skills can be invoked by the model through the `skill` tool or directly with
 //! `/<skill-name>`.
 
+pub mod starters;
+pub mod telemetry;
+
 use crate::tools::{SkillActivation, Tool, ToolContext, ToolOutput, required_str, schema_object};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +31,88 @@ pub struct Skill {
     pub context: SkillContext,
     pub body: String,
     pub source: SkillSource,
+    /// Schema version (1 for legacy SKILL.md, 2 for the extended schema).
+    pub version: u32,
+    pub inputs: Vec<SkillInput>,
+    pub requires: Vec<String>,
+    pub success_criteria: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub triggers: Vec<String>,
+    pub tests: Vec<SkillTest>,
+    pub background: bool,
+    /// Directory containing SKILL.md (for fixtures and tests).
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillInput {
+    pub name: String,
+    pub kind: String,
+    pub required: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SkillTest {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub fixture: Option<String>,
+    #[serde(default)]
+    pub expected_exit: i32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TestsFile {
+    #[serde(default, rename = "test")]
+    tests: Vec<SkillTest>,
+}
+
+impl Skill {
+    /// Validate the schema. Empty means valid.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty() {
+            errors.push("name must not be empty".to_string());
+        }
+        if self.version > 2 || self.version == 0 {
+            errors.push(format!("unsupported schema version {}", self.version));
+        }
+        if self.version >= 2 {
+            if self.description.trim().is_empty() {
+                errors.push("v2 skills need a description".to_string());
+            }
+            if self.body.trim().is_empty() {
+                errors.push("v2 skills need instructions in the body".to_string());
+            }
+            if self.success_criteria.is_empty() {
+                errors.push("v2 skills need at least one success_criteria entry".to_string());
+            }
+            for input in &self.inputs {
+                if !matches!(
+                    input.kind.as_str(),
+                    "string" | "number" | "boolean" | "path" | "enum" | ""
+                ) {
+                    errors.push(format!(
+                        "input '{}' has unknown type '{}'",
+                        input.name, input.kind
+                    ));
+                }
+                if input.name.trim().is_empty() {
+                    errors.push("input name must not be empty".to_string());
+                }
+            }
+            for test in &self.tests {
+                if test.name.trim().is_empty() || test.command.trim().is_empty() {
+                    errors.push("tests need a name and command".to_string());
+                }
+            }
+        }
+        if self.requires.iter().any(|require| require == &self.name) {
+            errors.push("a skill cannot require itself".to_string());
+        }
+        errors
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +207,13 @@ impl SkillRegistry {
         }
     }
 
+    /// Load every SKILL.md under one directory (tooling and tests).
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let mut registry = Self::default();
+        registry.load_dir(dir, SkillSource::Project);
+        registry
+    }
+
     pub fn get(&self, name: &str) -> Option<&Skill> {
         self.skills.get(name.trim_start_matches('/'))
     }
@@ -196,9 +289,151 @@ impl SkillRegistry {
         }
         body.replace("$ARGUMENTS", arguments)
     }
+
+    /// Render a skill together with the bodies of skills it requires.
+    pub fn render_with_deps(&self, skill: &Skill, arguments: &str) -> String {
+        let mut output = String::new();
+        let mut visited = std::collections::HashSet::new();
+        self.append_dependencies(skill, &mut visited, &mut output, 0);
+        output.push_str(&self.render(skill, arguments));
+        output
+    }
+
+    fn append_dependencies(
+        &self,
+        skill: &Skill,
+        visited: &mut std::collections::HashSet<String>,
+        output: &mut String,
+        depth: usize,
+    ) {
+        if depth >= 3 || !visited.insert(skill.name.clone()) {
+            return;
+        }
+        for require in &skill.requires {
+            let Some(dep) = self.skills.get(require) else {
+                continue;
+            };
+            self.append_dependencies(dep, visited, output, depth + 1);
+            output.push_str(&format!(
+                "\n\n[required skill: {}]\n{}\n",
+                dep.name, dep.body
+            ));
+        }
+    }
+
+    /// Skills whose triggers/when-to-use match the prompt, best first.
+    pub fn suggest(&self, input: &str, limit: usize) -> Vec<&Skill> {
+        let words: std::collections::HashSet<String> = input
+            .to_ascii_lowercase()
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| word.len() >= 3)
+            .map(str::to_string)
+            .collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(i32, &Skill)> = Vec::new();
+        for skill in self.skills.values() {
+            let mut score = 0;
+            for trigger in &skill.triggers {
+                let trigger = trigger.to_ascii_lowercase();
+                if words.contains(&trigger) {
+                    score += 6;
+                } else if trigger.split_whitespace().any(|word| words.contains(word)) {
+                    score += 3;
+                }
+            }
+            if let Some(when) = &skill.when_to_use {
+                let when = when.to_ascii_lowercase();
+                score += when
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .filter(|word| word.len() >= 4 && words.contains(*word))
+                    .count() as i32;
+            }
+            if score >= 4 {
+                scored.push((score, skill));
+            }
+        }
+        scored.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.name.cmp(&right.1.name))
+        });
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, skill)| skill)
+            .collect()
+    }
 }
 
 pub struct SkillTool;
+
+impl SkillTool {
+    async fn run(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        let name = required_str(&args, "name")?.trim();
+        let arguments = args
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let skill = {
+            let registry = ctx.skills.lock().unwrap();
+            registry
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("unknown skill '{name}'"))?
+        };
+        let rendered = {
+            let registry = ctx.skills.lock().unwrap();
+            registry.render_with_deps(&skill, arguments)
+        };
+        if skill.context == SkillContext::Fork {
+            let runner = ctx
+                .subagent
+                .as_ref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("fork skills need subagents, which are unavailable")
+                })?
+                .clone();
+            let result = runner
+                .run(crate::tools::task::SubagentRequest {
+                    description: format!("skill:{}", skill.name),
+                    prompt: rendered,
+                    model: skill.model.clone(),
+                    allowed_tools: skill.allowed_tools.clone(),
+                    system_prompt: Some(
+                        "You are a focused subagent executing a reusable skill. Follow the skill instructions exactly. Work only in the workspace, verify changes, and return a concise report.".to_string(),
+                    ),
+                    background: skill.background,
+                    ..Default::default()
+                })
+                .await?;
+            if result.background {
+                return Ok(ToolOutput::text(format!(
+                    "Skill '{}' started in the background ({}). Results will be reported when it finishes.",
+                    skill.name, result.id
+                )));
+            }
+            return Ok(ToolOutput::text(format!(
+                "Skill '{}' (fork) finished ({} steps, {} tool calls):\n{}",
+                skill.name, result.steps, result.tool_calls, result.summary
+            )));
+        }
+        if rendered.trim().is_empty() {
+            bail!("skill '{}' has an empty body", skill.name);
+        }
+        Ok(ToolOutput::text(format!(
+            "Skill '{}' loaded. Follow these instructions for the rest of this turn:\n\n{rendered}",
+            skill.name
+        ))
+        .with_activation(SkillActivation {
+            allowed_tools: skill.allowed_tools.clone(),
+            model: skill.model.clone(),
+        }))
+    }
+}
 
 #[async_trait]
 impl Tool for SkillTool {
@@ -229,59 +464,15 @@ impl Tool for SkillTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let name = required_str(&args, "name")?.trim();
-        let arguments = args
-            .get("arguments")
+        let name = args
+            .get("name")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .trim();
-        let skill = {
-            let registry = ctx.skills.lock().unwrap();
-            registry
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("unknown skill '{name}'"))?
-        };
-        let rendered = {
-            let registry = ctx.skills.lock().unwrap();
-            registry.render(&skill, arguments)
-        };
-        if skill.context == SkillContext::Fork {
-            let runner = ctx
-                .subagent
-                .as_ref()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("fork skills need subagents, which are unavailable")
-                })?
-                .clone();
-            let result = runner
-                .run(crate::tools::task::SubagentRequest {
-                    description: format!("skill:{}", skill.name),
-                    prompt: rendered,
-                    model: skill.model.clone(),
-                    allowed_tools: skill.allowed_tools.clone(),
-                    system_prompt: Some(
-                        "You are a focused subagent executing a reusable skill. Follow the skill instructions exactly. Work only in the workspace, verify changes, and return a concise report.".to_string(),
-                    ),
-                    ..Default::default()
-                })
-                .await?;
-            return Ok(ToolOutput::text(format!(
-                "Skill '{}' (fork) finished ({} steps, {} tool calls):\n{}",
-                skill.name, result.steps, result.tool_calls, result.summary
-            )));
-        }
-        if rendered.trim().is_empty() {
-            bail!("skill '{}' has an empty body", skill.name);
-        }
-        Ok(ToolOutput::text(format!(
-            "Skill '{}' loaded. Follow these instructions for the rest of this turn:\n\n{rendered}",
-            skill.name
-        ))
-        .with_activation(SkillActivation {
-            allowed_tools: skill.allowed_tools.clone(),
-            model: skill.model.clone(),
-        }))
+            .trim()
+            .to_string();
+        let result = self.run(args, ctx).await;
+        telemetry::record(&name, &ctx.model, result.is_ok());
+        result
     }
 }
 
@@ -326,7 +517,52 @@ fn parse_skill(path: &Path, source: SkillSource) -> Result<Skill> {
         Some("fork") => SkillContext::Fork,
         _ => SkillContext::Inline,
     };
-    Ok(Skill {
+    let version = fields
+        .get("version")
+        .and_then(|values| values.first())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    let inputs = fields
+        .get("inputs")
+        .map(|values| split_list(values))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|input| parse_input(input))
+        .collect::<Vec<_>>();
+    let requires = fields
+        .get("requires")
+        .map(|values| split_list(values))
+        .unwrap_or_default();
+    let success_criteria = fields
+        .get("success_criteria")
+        .or_else(|| fields.get("success-criteria"))
+        .map(|values| split_list(values))
+        .unwrap_or_default();
+    let artifacts = fields
+        .get("artifacts")
+        .map(|values| split_list(values))
+        .unwrap_or_default();
+    let triggers = fields
+        .get("triggers")
+        .map(|values| split_list(values))
+        .unwrap_or_default();
+    let background = fields
+        .get("background")
+        .and_then(|values| values.first())
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let tests = match std::fs::read_to_string(dir.join("tests.toml")) {
+        Ok(text) => {
+            toml::from_str::<TestsFile>(&text)
+                .with_context(|| format!("invalid tests.toml in {}", dir.display()))?
+                .tests
+        }
+        Err(_) => Vec::new(),
+    };
+    let skill = Skill {
         name,
         description,
         when_to_use,
@@ -335,10 +571,42 @@ fn parse_skill(path: &Path, source: SkillSource) -> Result<Skill> {
         context,
         body: body.trim().to_string(),
         source,
+        version,
+        inputs,
+        requires,
+        success_criteria,
+        artifacts,
+        triggers,
+        tests,
+        background,
+        dir,
+    };
+    let errors = skill.validate();
+    if !errors.is_empty() {
+        bail!("invalid skill: {}", errors.join("; "));
+    }
+    Ok(skill)
+}
+
+fn parse_input(input: &str) -> Option<SkillInput> {
+    let mut parts = input.split(':');
+    let name = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let kind = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let flags: Vec<&str> = parts.collect();
+    Some(SkillInput {
+        name: name.to_string(),
+        kind,
+        required: flags
+            .iter()
+            .any(|flag| matches!(flag.trim(), "required" | "yes" | "!")),
+        description: String::new(),
     })
 }
 
-fn user_skills_dir() -> Option<PathBuf> {
+pub fn user_skills_dir() -> Option<PathBuf> {
     let base = dirs::config_dir()?;
     Some(base.join(crate::config::APP_NAME).join("skills"))
 }
@@ -472,6 +740,78 @@ mod tests {
         let activation = output.activation.unwrap();
         assert_eq!(activation.model.as_deref(), Some("fast"));
         assert_eq!(activation.allowed_tools, vec!["run_shell", "read_file"]);
+    }
+
+    #[test]
+    fn suggests_skills_by_trigger_and_when_to_use() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(".palicode/skills/review/SKILL.md"),
+            "---
+version: 2
+description: Review a diff
+when_to_use: before a commit
+triggers: [review, diff]
+success_criteria: [findings]
+---
+Review the diff.",
+        );
+        let registry = SkillRegistry::load(dir.path(), true);
+        let suggested: Vec<&str> = registry
+            .suggest("please review this diff before a commit", 3)
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert!(suggested.contains(&"review"));
+        assert!(registry.suggest("unrelated database work", 3).is_empty());
+    }
+
+    #[test]
+    fn composed_skills_include_required_bodies() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(".palicode/skills/base/SKILL.md"),
+            "---
+description: Base checklist
+---
+BASE-CHECKLIST",
+        );
+        write(
+            &dir.path().join(".palicode/skills/review/SKILL.md"),
+            "---
+version: 2
+description: Review
+requires: [base]
+success_criteria: [ok]
+---
+REVIEW-STEPS",
+        );
+        let registry = SkillRegistry::load(dir.path(), true);
+        let review = registry.get("review").unwrap();
+        let rendered = registry.render_with_deps(review, "src/lib.rs");
+        assert!(rendered.contains("BASE-CHECKLIST"));
+        assert!(rendered.contains("REVIEW-STEPS"));
+    }
+
+    #[test]
+    fn invalid_v2_skills_are_rejected_with_a_warning() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(".palicode/skills/broken/SKILL.md"),
+            "---
+version: 2
+description: Missing criteria
+---
+Do something.",
+        );
+        let registry = SkillRegistry::load(dir.path(), true);
+        assert!(registry.get("broken").is_none());
+        assert!(
+            registry
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("success_criteria"))
+        );
     }
 
     #[test]

@@ -1,0 +1,7 @@
+[[test]]
+name = "frontmatter"
+command = "grep -q 'version: 2' SKILL.md"
+
+[[test]]
+name = "has-workflow"
+command = "grep -q '## ' SKILL.md"
