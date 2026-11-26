@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Product flows: `palicode review --diff|--pr` (read-only review, optional PR
+  comment), `palicode issue <ref>` (clean-worktree check, branch, implement,
+  verify, commit, push, PR), and `palicode ci fix --run|--log` for failing CI.
+  GitHub operations require `gh`; nothing is pushed or commented without
+  `--yes` or confirmation. GitHub Actions examples are in
+  `docs/github-actions.md`.
+- `palicode health` scores format, lint, tests, dependency audits, docs, and CI
+  configuration with a fix list, JSON output, and a local score history.
+- `palicode architecture` renders a Mermaid graph from the symbol/import graph;
+  `palicode explain [path] --diff` describes files, symbols, imports, and calls.
+- `palicode release` bumps the version, groups commits into a changelog, and
+  commits/tags/pushes behind `--yes`; dry-run by default.
+- Architecture decision records: `palicode adr new|list|show|search`, stored in
+  `.palicode/adr/` with the commit id and injected into agent prompts.
+- `palicode init --template rust-cli|next-app|python-api|go-service` scaffolds a
+  project and writes project config (verify command, formatter), conventions,
+  and a starter review skill.
+- Dashboard shows last-turn cost and a needs-attention count alongside goals,
+  queues, and background sessions.
+
 - Retrieval: opt-in local semantic index (Ollama embeddings, content-hashed
   symbol/window chunks, incremental SQLite cache) with a strict local-only
   default and no off-box calls unless `[semantic] allow_remote = true`.

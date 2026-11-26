@@ -1,15 +1,21 @@
 //! CLI entry point and command dispatch.
 
+mod adr;
 mod agents;
+mod architecture;
 mod bench;
 mod doctor;
+mod forge;
+mod health;
 mod index;
+mod init;
 mod input;
 mod maintenance;
 mod perf;
 mod plan;
 mod print;
 mod record;
+pub(crate) mod release;
 mod schema;
 mod search;
 mod semantic;
@@ -82,6 +88,23 @@ struct Cli {
     /// Increase log verbosity (-v = debug, -vv = trace)
     #[arg(short = 'v', long, global = true, action = ArgAction::Count)]
     verbose: u8,
+}
+
+#[derive(Debug, Subcommand)]
+enum CiAction {
+    /// Fix a failing run
+    Fix {
+        /// GitHub Actions run id
+        #[arg(long, value_name = "ID")]
+        run: Option<String>,
+        /// CI log file (default: stdin)
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -385,6 +408,109 @@ enum Command {
         /// Print JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Review a diff or pull request
+    Review {
+        /// Pull request number or URL
+        #[arg(long, value_name = "PR")]
+        pr: Option<String>,
+        /// Diff file to review (default: stdin)
+        #[arg(long, value_name = "FILE")]
+        diff: Option<PathBuf>,
+        /// Post the review as a PR comment (requires --pr and --yes or confirmation)
+        #[arg(long)]
+        comment: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Implement a GitHub issue on a branch and open a PR
+    Issue {
+        /// Issue number, URL, or owner/repo#number
+        reference: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        dry_run: bool,
+        /// Commit and push but do not open a PR
+        #[arg(long)]
+        no_pr: bool,
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fix a CI failure from a log or GitHub Actions run
+    Ci {
+        #[command(subcommand)]
+        action: CiAction,
+    },
+    /// Scaffold a project and write a working project config
+    Init {
+        /// rust-cli | next-app | python-api | go-service
+        #[arg(long, value_enum)]
+        template: Option<init::Template>,
+        /// Directory to initialize (default: current directory)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Overwrite existing scaffold files
+        #[arg(long)]
+        force: bool,
+    },
+    /// Architecture decision records
+    Adr {
+        #[command(subcommand)]
+        action: adr::AdrAction,
+    },
+    /// Render the repo map as a Mermaid architecture graph
+    Architecture {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain a file, module, or the current diff
+    Explain {
+        /// File or module path
+        path: Option<String>,
+        /// Explain files changed in the worktree
+        #[arg(long)]
+        diff: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bump the version, write a changelog, commit, and tag
+    Release {
+        /// major | minor | patch | none
+        #[arg(long, default_value = "patch")]
+        bump: String,
+        /// Explicit version (overrides --bump)
+        #[arg(long, value_name = "X.Y.Z")]
+        version: Option<String>,
+        /// Show the plan without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply the changes, commit, and tag (required for writes)
+        #[arg(long)]
+        yes: bool,
+        /// Push the commit and tag after releasing
+        #[arg(long)]
+        push: bool,
+        /// Prepend the generated section to CHANGELOG.md
+        #[arg(long)]
+        changelog: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Score lint, tests, docs, security, and CI health
+    Health {
+        #[arg(long)]
+        json: bool,
+        /// Skip slow test suites
+        #[arg(long)]
+        quick: bool,
+        /// Append the score to .palicode/cache/health.json
+        #[arg(long)]
+        save: bool,
     },
     /// Show or regenerate the repo conventions profile
     Conventions {
@@ -961,6 +1087,105 @@ pub async fn run() -> Result<i32> {
                 json,
             },
         )?,
+        Command::Release {
+            bump,
+            version,
+            dry_run,
+            yes,
+            push,
+            changelog,
+            json,
+        } => release::run(
+            &cwd,
+            release::ReleaseOptions {
+                bump,
+                version,
+                dry_run,
+                yes,
+                push,
+                changelog,
+                json,
+            },
+        )?,
+        Command::Review {
+            pr,
+            diff,
+            comment,
+            yes,
+            json,
+        } => {
+            forge::review(
+                config,
+                &ctx,
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                forge::ReviewOptions {
+                    pr,
+                    diff,
+                    comment,
+                    yes,
+                    json,
+                },
+            )
+            .await?
+        }
+        Command::Issue {
+            reference,
+            yes,
+            dry_run,
+            no_pr,
+            branch,
+            json,
+        } => {
+            forge::issue(
+                config,
+                &ctx,
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                forge::IssueOptions {
+                    reference,
+                    yes,
+                    dry_run,
+                    no_pr,
+                    branch,
+                    json,
+                },
+            )
+            .await?
+        }
+        Command::Ci { action } => match action {
+            CiAction::Fix {
+                run,
+                log,
+                yes,
+                json,
+            } => {
+                forge::ci_fix(
+                    config,
+                    &ctx,
+                    cli.provider.as_deref(),
+                    cli.model.as_deref(),
+                    forge::CiOptions {
+                        run,
+                        log,
+                        yes,
+                        json,
+                    },
+                )
+                .await?
+            }
+        },
+        Command::Init {
+            template,
+            dir,
+            force,
+        } => init::run(&cwd, template, dir, force)?,
+        Command::Adr { action } => adr::run(action, &cwd)?,
+        Command::Architecture { json } => architecture::run_architecture(&cwd, json)?,
+        Command::Explain { path, diff, json } => {
+            architecture::run_explain(&cwd, path.as_deref(), diff, json)?
+        }
+        Command::Health { json, quick, save } => health::run(&cwd, json, quick, save).await?,
         Command::Conventions { refresh, json } => {
             if refresh {
                 let path = crate::context::conventions::refresh(&cwd)?;

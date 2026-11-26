@@ -337,6 +337,11 @@ impl AgentSession {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&conventions);
         }
+        let decisions = crate::context::adr::prompt_index(&ctx.cwd);
+        if !decisions.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&decisions);
+        }
         let memory_tokens =
             crate::token::estimate_message_tokens(provider.name(), &model, &memory.render_prompt());
         let messages = vec![Message::system(system_prompt.clone())];
@@ -1151,6 +1156,11 @@ impl AgentSession {
         if let Some(conventions) = crate::context::conventions::prompt_section(&self.ctx.cwd) {
             self.system_prompt.push_str("\n\n");
             self.system_prompt.push_str(&conventions);
+        }
+        let decisions = crate::context::adr::prompt_index(&self.ctx.cwd);
+        if !decisions.is_empty() {
+            self.system_prompt.push_str("\n\n");
+            self.system_prompt.push_str(&decisions);
         }
         if let Some(system) = self.messages.first_mut() {
             system.content = Some(self.system_prompt.clone());

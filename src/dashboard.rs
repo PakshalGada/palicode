@@ -297,9 +297,13 @@ impl DashboardApp {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "  {} sessions · {} running",
+                    "  {} sessions · {} running · {} need attention",
                     self.sessions.len(),
-                    running
+                    running,
+                    self.sessions
+                        .iter()
+                        .filter(|session| session.status == SessionStatus::Failed)
+                        .count()
                 )),
             ])),
             chunks[0],
@@ -312,6 +316,7 @@ impl DashboardApp {
             "TURNS",
             "GOAL",
             "MODEL",
+            "COST",
             "LAST ACTIVITY",
         ])
         .style(Style::default().add_modifier(Modifier::BOLD));
@@ -335,6 +340,13 @@ impl DashboardApp {
                         .unwrap_or_default(),
                 ),
                 Cell::from(session.model.clone()),
+                Cell::from(
+                    session
+                        .last_turn
+                        .as_ref()
+                        .map(|turn| format!("${:.3}", turn.cost_usd))
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
                 Cell::from(crate::util::text::one_line(&session.last_activity, 100)),
             ])
         });
@@ -347,6 +359,7 @@ impl DashboardApp {
                 Constraint::Length(5),
                 Constraint::Length(14),
                 Constraint::Length(18),
+                Constraint::Length(8),
                 Constraint::Min(10),
             ],
         )

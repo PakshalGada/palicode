@@ -83,6 +83,15 @@ palicode skill list            # loaded skills (version, tests, inputs)
 palicode skill pack install --user  # install the 12 starter skills
 palicode skill test --all      # run skill tests (CI gate)
 palicode skill install review  # starter, local dir, or git URL
+palicode review --diff <file> # review a diff (or --pr <number>)
+palicode issue <number|url>   # implement an issue on a branch and open a PR
+palicode ci fix --run <id>    # diagnose and fix a failing GitHub Actions run
+palicode health               # lint/test/docs/security score + fixes
+palicode architecture         # Mermaid graph from the symbol map
+palicode explain src/agent    # symbols, imports, and calls for a module
+palicode release --dry-run    # version/changelog/tag plan
+palicode adr new "Title"      # architecture decision record
+palicode init --template rust-cli --dir ./app
 palicode semantic index       # opt-in local embeddings (Ollama)
 palicode semantic search "where is auth checked"
 palicode search --kind code|symbol|session|all <query>
