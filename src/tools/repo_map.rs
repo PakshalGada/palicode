@@ -105,6 +105,7 @@ mod tests {
                     signature: None,
                 }],
                 imports: Vec::new(),
+                calls: Vec::new(),
             }],
         };
         std::fs::write(&path, serde_json::to_vec(&map).unwrap()).unwrap();

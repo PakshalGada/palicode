@@ -274,3 +274,22 @@ tool_tail_lines = 3
 code_wrap = true
 queue = true
 color = "auto"          # auto | always | never
+
+[semantic]
+# Opt-in local embeddings for retrieval. Uses Ollama by default.
+enabled = false
+provider = "ollama"
+model = "nomic-embed-text"
+base_url = "http://127.0.0.1:11434"
+# Refuse non-local embedding endpoints unless explicitly allowed.
+allow_remote = false
+max_files = 10000
+max_chunks = 20000
+chunk_lines = 80
+
+[retrieval]
+enabled = true
+# Inject a small retrieval context at the start of turns (needs a built index).
+auto = false
+top_k = 8
+budget_tokens = 1200

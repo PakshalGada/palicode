@@ -32,6 +32,8 @@ pub struct Config {
     pub retention: RetentionConfig,
     pub sandbox: SandboxConfig,
     pub tui: TuiConfig,
+    pub semantic: SemanticConfig,
+    pub retrieval: RetrievalConfig,
     /// False when `.palicode/` exists but the workspace has not been trusted.
     /// Project config, rules, and imports are ignored while this is false.
     #[serde(skip)]
@@ -55,6 +57,8 @@ impl Default for Config {
             retention: RetentionConfig::default(),
             sandbox: SandboxConfig::default(),
             tui: TuiConfig::default(),
+            semantic: SemanticConfig::default(),
+            retrieval: RetrievalConfig::default(),
             project_trusted: true,
         }
     }
@@ -930,6 +934,60 @@ impl TuiConfig {
                     "reduced" | "reduce"
                 )
             })
+    }
+}
+
+/// Opt-in semantic index (local embeddings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SemanticConfig {
+    /// Build/use the semantic index. Off by default (opt-in).
+    pub enabled: bool,
+    /// `ollama` is the only built-in embedding provider.
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    /// Allow a non-local embedding endpoint. Off by default: no off-box calls.
+    pub allow_remote: bool,
+    pub max_files: usize,
+    pub max_chunks: usize,
+    pub chunk_lines: usize,
+}
+
+impl Default for SemanticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "ollama".to_string(),
+            model: "nomic-embed-text".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            allow_remote: false,
+            max_files: 10_000,
+            max_chunks: 20_000,
+            chunk_lines: 80,
+        }
+    }
+}
+
+/// Hybrid retrieval settings (semantic + keyword).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetrievalConfig {
+    pub enabled: bool,
+    /// Inject a small retrieval context at the start of turns.
+    pub auto: bool,
+    pub top_k: usize,
+    pub budget_tokens: usize,
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto: false,
+            top_k: 8,
+            budget_tokens: 1_200,
+        }
     }
 }
 

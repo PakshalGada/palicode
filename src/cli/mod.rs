@@ -11,6 +11,8 @@ mod plan;
 mod print;
 mod record;
 mod schema;
+mod search;
+mod semantic;
 mod session;
 mod skill;
 
@@ -139,7 +141,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Search stored messages across sessions in this project
+    /// Search sessions, symbols, or code in this project
     Search {
         /// Text to search for
         #[arg(
@@ -154,6 +156,9 @@ enum Command {
         /// Maximum hits. Default 50.
         #[arg(long, value_name = "N", default_value_t = 50)]
         limit: usize,
+        /// session | symbol | code | all
+        #[arg(long, value_enum, default_value_t = search::SearchKind::Session)]
+        kind: search::SearchKind,
     },
     /// Build or query the repo map (requires the palicode-index binary)
     Index {
@@ -389,6 +394,11 @@ enum Command {
         /// Print JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Build or query the local semantic index
+    Semantic {
+        #[command(subcommand)]
+        action: semantic::SemanticAction,
     },
     /// Manage reusable skills
     Skill {
@@ -726,12 +736,17 @@ pub async fn run() -> Result<i32> {
             }
             0
         }
-        Command::Search { query, json, limit } => {
+        Command::Search {
+            query,
+            json,
+            limit,
+            kind,
+        } => {
             let query = query.join(" ");
             if query.trim().is_empty() {
                 bail!("search requires a query");
             }
-            search_sessions(&cwd, query.trim(), limit.clamp(1, 500), json)?;
+            search::run(&cwd, query.trim(), kind, limit, json)?;
             0
         }
         Command::Serve { host, port, token } => {
@@ -974,6 +989,7 @@ pub async fn run() -> Result<i32> {
             }
             0
         }
+        Command::Semantic { action } => semantic::run(action, &config, &cwd).await?,
         Command::Skill { action } => skill::run(action, &config, &cwd).await?,
         Command::Agents { json } => {
             agents::run(&config, &cwd, json)?;
@@ -1368,40 +1384,6 @@ fn share_session(cwd: &Path, id: &str, format: ShareFormat, output: Option<&Path
             println!("wrote {}", path.display());
         }
         None => print!("{text}"),
-    }
-    Ok(())
-}
-
-fn search_sessions(cwd: &Path, query: &str, limit: usize, json: bool) -> Result<()> {
-    let store = crate::state::StateStore::open().context("cannot open state database")?;
-    let cwd = cwd.display().to_string();
-    let hits = store.search_messages(&cwd, query, limit)?;
-    if json {
-        let values: Vec<serde_json::Value> = hits
-            .iter()
-            .map(|hit| {
-                serde_json::json!({
-                    "session_id": hit.session_id,
-                    "title": hit.title,
-                    "role": hit.role,
-                    "seq": hit.seq,
-                    "content": hit.content,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&values)?);
-        return Ok(());
-    }
-    if hits.is_empty() {
-        println!("No matches for '{query}' in this project.");
-        return Ok(());
-    }
-    for hit in hits {
-        let snippet = crate::util::text::one_line(&hit.content, 160);
-        println!(
-            "{}  {:<9}  {}  ·  {}",
-            hit.session_id, hit.role, hit.title, snippet
-        );
     }
     Ok(())
 }

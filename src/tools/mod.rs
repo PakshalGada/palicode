@@ -16,6 +16,7 @@ pub mod media;
 pub mod patch;
 pub mod process;
 pub mod repo_map;
+pub mod retrieve;
 pub mod sandbox;
 pub mod search;
 pub mod shell;
@@ -80,6 +81,10 @@ pub struct ToolContext {
     pub session_id: String,
     /// Active model id (set by the agent for local skill telemetry).
     pub model: String,
+    /// Semantic index settings (set by the agent).
+    pub semantic: crate::config::SemanticConfig,
+    /// Hybrid retrieval settings (set by the agent).
+    pub retrieval: crate::config::RetrievalConfig,
     pub skills: Arc<Mutex<crate::skills::SkillRegistry>>,
     pub agents: Arc<Mutex<crate::agents::AgentRegistry>>,
     /// Session todo list shared by `todo_write`, `todo_read`, and the TUI.
@@ -332,6 +337,8 @@ impl ToolContext {
             spill_root,
             session_id: "default".to_string(),
             model: String::new(),
+            semantic: crate::config::SemanticConfig::default(),
+            retrieval: crate::config::RetrievalConfig::default(),
             skills,
             agents,
             todos: Arc::new(Mutex::new(Vec::new())),
@@ -560,7 +567,7 @@ fn category_for(name: &str) -> ToolCategory {
         | "read_media"
         | "replace_symbol"
         | "insert_after_symbol" => ToolCategory::Filesystem,
-        "grep" | "glob" => ToolCategory::Search,
+        "grep" | "glob" | "retrieve" => ToolCategory::Search,
         "run_shell" | "process_output" | "process_stop" | "test_runner" => ToolCategory::Shell,
         "git_status" | "git_diff" | "git_log" | "git_show" | "git_blame" | "git_commit"
         | "git_branch" | "git_pr" => ToolCategory::Git,
@@ -599,6 +606,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "todo_write",
     "repo_map",
     "replace_symbol",
+    "retrieve",
     "ask_user",
 ];
 
@@ -716,6 +724,7 @@ impl ToolRegistry {
         registry.register(todo::TodoWrite);
         registry.register(todo::TodoRead);
         registry.register(repo_map::RepoMapTool);
+        registry.register(retrieve::Retrieve);
         registry.register(symbol_edit::ReplaceSymbol);
         registry.register(symbol_edit::InsertAfterSymbol);
         let plugins = crate::plugins::PluginRegistry::load(cwd, config.project_trusted);

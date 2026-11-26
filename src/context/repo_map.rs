@@ -73,6 +73,7 @@ mod tests {
                     signature: Some("fn main()".to_string()),
                 }],
                 imports: Vec::new(),
+                calls: Vec::new(),
             }],
         };
         std::fs::write(&path, serde_json::to_vec(&map).unwrap()).unwrap();

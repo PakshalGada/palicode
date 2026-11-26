@@ -24,6 +24,7 @@ pub async fn execute_plan(
     emit: EventSink<'_>,
 ) -> Result<PlanOutcome> {
     let total = plan.steps.len();
+    session.set_active_plan(Some(plan.clone()));
     let mut outcome = PlanOutcome::default();
 
     for index in 0..total {

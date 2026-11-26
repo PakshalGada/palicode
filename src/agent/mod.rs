@@ -223,6 +223,11 @@ pub struct AgentSession {
     scope_warned: HashSet<String>,
     /// Paths mutated during the current turn (for test-impact narrowing).
     turn_files: HashSet<String>,
+    /// Paths mutated during this session (pinned across compaction).
+    changed_files: HashSet<String>,
+    /// Plan currently being executed (pinned across compaction).
+    active_plan: Option<crate::agent::plan::Plan>,
+    last_verify: Option<VerifyOutcome>,
 }
 
 /// Result of a verification command.
@@ -290,6 +295,8 @@ impl AgentSession {
         let registry = registry.for_profile(profile);
         let mut ctx = ctx;
         ctx.model = model.clone();
+        ctx.semantic = config.semantic.clone();
+        ctx.retrieval = config.retrieval.clone();
         let base_max_read_lines = ctx.max_read_lines;
         let base_max_output_bytes = ctx.max_output_bytes;
         profile::apply_context_limits(&mut ctx, profile);
@@ -410,6 +417,9 @@ impl AgentSession {
             scope_files: Vec::new(),
             scope_warned: HashSet::new(),
             turn_files: HashSet::new(),
+            changed_files: HashSet::new(),
+            active_plan: None,
+            last_verify: None,
         };
         session.install_subagent();
         session
@@ -925,6 +935,9 @@ impl AgentSession {
         compacted.push(Message::system(format!(
             "[context summary of earlier work]\n{summary}"
         )));
+        if let Some(pinned) = self.pinned_context() {
+            compacted.push(Message::system(format!("[pinned context]\n{pinned}")));
+        }
         compacted.extend_from_slice(&self.messages[keep_start..]);
         self.messages = compacted;
         self.checkpoint("compaction");
@@ -1357,6 +1370,54 @@ impl AgentSession {
         self.interrupt = token;
     }
 
+    /// Pin the plan being executed so compaction cannot lose it.
+    pub fn set_active_plan(&mut self, plan: Option<crate::agent::plan::Plan>) {
+        self.active_plan = plan;
+    }
+
+    /// Facts that must survive compaction: plan, todos, changed files, verify.
+    pub fn pinned_context(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        if let Some(plan) = &self.active_plan {
+            lines.push(format!(
+                "Plan:\n{}",
+                truncate_middle(&plan.render(None), 2_000)
+            ));
+        }
+        if let Ok(todos) = self.ctx.todos.lock()
+            && !todos.is_empty()
+        {
+            lines.push(format!(
+                "Todos:\n{}",
+                crate::tools::todo::render_list(&todos)
+            ));
+        }
+        if !self.changed_files.is_empty() {
+            let mut files: Vec<&String> = self.changed_files.iter().collect();
+            files.sort();
+            lines.push(format!(
+                "Files changed this session: {}",
+                files
+                    .into_iter()
+                    .take(40)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some(verify) = &self.last_verify {
+            lines.push(format!(
+                "Last verification: `{}` {}",
+                verify.command,
+                if verify.success { "passed" } else { "FAILED" }
+            ));
+            if !verify.success && !verify.detail.trim().is_empty() {
+                lines.push(truncate_middle(&verify.detail, 800));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n\n"))
+    }
+
     pub fn set_max_budget(&mut self, budget: Option<f64>) {
         self.max_budget_usd = budget;
     }
@@ -1575,6 +1636,24 @@ impl AgentSession {
                     "Relevant skill '{name}': {description}. Use the skill tool if it fits the task."
                 ));
             }
+        }
+        if self.config.retrieval.enabled
+            && self.config.retrieval.auto
+            && self.profile != ModelProfile::Full
+            && !input.trim_start().starts_with('/')
+            && let Ok(hits) = crate::context::semantic::search(
+                &self.ctx.cwd,
+                &self.config.semantic,
+                &self.config.retrieval,
+                input,
+            )
+            .await
+            && !hits.is_empty()
+        {
+            self.pending_reminders.push(format!(
+                "Potentially relevant code for this request:\n{}",
+                crate::context::semantic::render_hits(&hits)
+            ));
         }
         self.checkpoint("turn_start");
         self.bus.publish(Event::Status("thinking".to_string()));
@@ -1942,6 +2021,7 @@ impl AgentSession {
                 );
                 match self.run_verification(&verify_command).await {
                     Ok(outcome) if outcome.success => {
+                        self.last_verify = Some(outcome.clone());
                         last_verify_failure = None;
                         self.pending_reminders.push(format!(
                             "Automatic verification `{command}` passed after your edits."
@@ -1956,8 +2036,9 @@ impl AgentSession {
                         let detail = if outcome.detail.trim().is_empty() {
                             "(no output)".to_string()
                         } else {
-                            outcome.detail
+                            outcome.detail.clone()
                         };
+                        self.last_verify = Some(outcome);
                         last_verify_failure = Some(detail.clone());
                         self.pending_reminders.push(format!(
                             "Automatic verification `{command}` FAILED after your edits:\n{detail}\nFix the failures before continuing."
@@ -2412,7 +2493,8 @@ impl AgentSession {
             ..
         } = ready;
         for path in mutation_paths(&call.name, &args) {
-            self.turn_files.insert(path);
+            self.turn_files.insert(path.clone());
+            self.changed_files.insert(path);
         }
         self.check_scope(&call.name, &args);
         let output = match pre_error {
@@ -2972,6 +3054,65 @@ mod tests {
 
     fn context(root: &Path) -> ToolContext {
         ToolContext::from_config(root, &Config::default().tools).unwrap()
+    }
+
+    #[tokio::test]
+    async fn compaction_pins_plan_todos_and_verification() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.compact_after_chars = 1;
+        config.general.compact_keep_messages = 2;
+        let provider = ScriptedProvider::new(vec![ChatResponse {
+            content: "SUMMARY".to_string(),
+            ..ChatResponse::default()
+        }]);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.import_messages(vec![
+            Message::system("system"),
+            Message::user("x".repeat(400)),
+            Message::user("recent"),
+        ]);
+        session.set_active_plan(Some(crate::agent::plan::Plan {
+            title: "Ship it".to_string(),
+            goal: "verify pinning".to_string(),
+            steps: vec![crate::agent::plan::PlanStep {
+                description: "Edit lib".to_string(),
+                files: vec!["src/lib.rs".to_string()],
+                risk: crate::agent::plan::Risk::Low,
+                status: crate::agent::plan::StepStatus::Running,
+            }],
+            notes: None,
+        }));
+        session
+            .ctx
+            .todos
+            .lock()
+            .unwrap()
+            .push(crate::tools::todo::TodoItem {
+                content: "write the test".to_string(),
+                status: "in_progress".to_string(),
+                active_form: None,
+            });
+        session.changed_files.insert("src/lib.rs".to_string());
+        session.last_verify = Some(VerifyOutcome {
+            command: "cargo test".to_string(),
+            success: false,
+            detail: "1 failed".to_string(),
+        });
+        assert!(session.force_compact(None).await.unwrap());
+        let text = transcript(&session);
+        assert!(text.contains("[pinned context]"));
+        assert!(text.contains("Ship it"));
+        assert!(text.contains("write the test"));
+        assert!(text.contains("src/lib.rs"));
+        assert!(text.contains("FAILED"));
     }
 
     #[tokio::test]
@@ -4118,6 +4259,7 @@ mod tests {
                     signature: None,
                 }],
                 imports: Vec::new(),
+                calls: Vec::new(),
             }],
         };
         std::fs::write(&cache, serde_json::to_vec(&map).unwrap()).unwrap();

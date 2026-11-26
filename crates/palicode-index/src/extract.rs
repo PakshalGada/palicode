@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 pub struct Extracted {
     pub symbols: Vec<ExtractedSymbol>,
     pub imports: Vec<String>,
+    pub calls: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +111,7 @@ fn walk(
                 result,
             ),
             "use_declaration" => push_import(node, source, result),
+            "call_expression" => push_call(node, source, result),
             _ => {}
         }
     } else if language.is_typescript() {
@@ -169,6 +171,7 @@ fn walk(
                 }
             }
             "import_statement" | "import_declaration" => push_import(node, source, result),
+            "call_expression" => push_call(node, source, result),
             _ => {}
         }
     } else if language == Language::Python {
@@ -188,6 +191,7 @@ fn walk(
                 result,
             ),
             "import_statement" | "import_from_statement" => push_import(node, source, result),
+            "call" => push_call(node, source, result),
             _ => {}
         }
     } else if language == Language::Go {
@@ -228,6 +232,7 @@ fn walk(
                 result,
             ),
             "import_declaration" => push_import(node, source, result),
+            "call_expression" => push_call(node, source, result),
             _ => {}
         }
     }
@@ -316,6 +321,29 @@ fn first_declarator_name(node: tree_sitter::Node<'_>, source: &str) -> Option<St
         }
     }
     None
+}
+
+fn push_call(node: tree_sitter::Node<'_>, source: &str, result: &mut Extracted) {
+    if result.calls.len() >= 200 {
+        return;
+    }
+    let Some(function) = node.child_by_field_name("function") else {
+        return;
+    };
+    let Some(text) = text(function, source) else {
+        return;
+    };
+    let name = text
+        .trim()
+        .rsplit(['.', ':', '>'])
+        .next()
+        .unwrap_or(&text)
+        .trim()
+        .to_string();
+    if name.is_empty() || result.calls.contains(&name) {
+        return;
+    }
+    result.calls.push(name);
 }
 
 fn push_import(node: tree_sitter::Node<'_>, source: &str, result: &mut Extracted) {

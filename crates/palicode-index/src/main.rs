@@ -106,6 +106,14 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         interval_secs: u64,
     },
+    /// Show files that call a symbol, and the defining file's callees
+    Graph {
+        symbol: String,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Deterministic source codemods
     Codemod {
         #[command(subcommand)]
@@ -214,6 +222,60 @@ fn main() -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(interval_secs.max(1)));
             }
         }
+        Command::Graph { symbol, root, json } => {
+            let root = root.unwrap_or(std::env::current_dir()?);
+            let cache = default_cache_path(&root);
+            let map = read_map(&cache)?;
+            let callers: Vec<&str> = map
+                .files
+                .iter()
+                .filter(|file| file.calls.iter().any(|call| call == &symbol))
+                .map(|file| file.path.as_str())
+                .collect();
+            let defining = map.files.iter().find(|file| {
+                file.symbols
+                    .iter()
+                    .any(|candidate| candidate.name == symbol)
+            });
+            let callees: Vec<&str> = defining
+                .map(|file| file.calls.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "symbol": symbol,
+                        "callers": callers,
+                        "defined_in": defining.map(|file| file.path.as_str()),
+                        "callees": callees,
+                    })
+                );
+            } else {
+                println!("symbol: {symbol}");
+                println!(
+                    "defined in: {}",
+                    defining
+                        .map(|file| file.path.as_str())
+                        .unwrap_or("(not found)")
+                );
+                println!(
+                    "callers: {}",
+                    if callers.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        callers.join(", ")
+                    }
+                );
+                println!(
+                    "file callees: {}",
+                    if callees.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        callees.join(", ")
+                    }
+                );
+            }
+        }
         Command::Codemod { action } => match action {
             CodemodAction::RenameSymbol {
                 old,
@@ -267,7 +329,9 @@ fn default_cache_path(root: &Path) -> PathBuf {
 
 fn build_map(root: &Path) -> Result<(RepoMap, BuildStats)> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let existing = read_map(&default_cache_path(&root)).ok();
+    let existing = read_map(&default_cache_path(&root))
+        .ok()
+        .filter(|map| map.version == CACHE_VERSION);
     let mut cached: HashMap<String, FileEntry> = existing
         .map(|map| {
             map.files
@@ -352,6 +416,7 @@ fn build_map(root: &Path) -> Result<(RepoMap, BuildStats)> {
                 })
                 .collect(),
             imports: extracted.imports,
+            calls: extracted.calls,
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -572,7 +637,8 @@ mod tests {
         let source = r#"
 use std::collections::{HashMap, HashSet};
 
-pub fn alpha() {}
+pub fn alpha() { beta(); }
+fn beta() {}
 struct Beta;
 impl Beta {
     fn method(&self) {}
@@ -656,6 +722,7 @@ impl Beta {
                 centrality: 0,
                 symbols: Vec::new(),
                 imports: Vec::new(),
+                calls: Vec::new(),
             },
             FileEntry {
                 path: "src/main.rs".to_string(),
@@ -665,6 +732,7 @@ impl Beta {
                 centrality: 0,
                 symbols: Vec::new(),
                 imports: vec!["use crate::agent::Agent;".to_string()],
+                calls: Vec::new(),
             },
         ];
         compute_centrality(&mut files);

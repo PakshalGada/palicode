@@ -16,6 +16,12 @@ pub fn impacted_tests(cwd: &Path, changed: &[String]) -> Vec<String> {
         .filter_map(|path| Path::new(path).file_stem().and_then(|stem| stem.to_str()))
         .map(|stem| stem.to_ascii_lowercase())
         .collect();
+    let mut symbol_file: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for file in &map.files {
+        for symbol in &file.symbols {
+            symbol_file.insert(symbol.name.as_str(), file.path.as_str());
+        }
+    }
     let mut impacted = Vec::new();
     for file in &map.files {
         if !is_test_file(&file.path) {
@@ -34,7 +40,12 @@ pub fn impacted_tests(cwd: &Path, changed: &[String]) -> Vec<String> {
         let named_for_changed = stems
             .iter()
             .any(|stem| !stem.is_empty() && path_lower.contains(stem));
-        if same_dir || imports_changed || named_for_changed {
+        let calls_changed = file.calls.iter().any(|call| {
+            symbol_file
+                .get(call.as_str())
+                .is_some_and(|path| changed.iter().any(|changed_path| changed_path == path))
+        });
+        if same_dir || imports_changed || named_for_changed || calls_changed {
             impacted.push(file.path.clone());
         }
     }
@@ -139,6 +150,7 @@ mod tests {
                         })
                         .collect(),
                     imports: imports.into_iter().map(str::to_string).collect(),
+                    calls: Vec::new(),
                 })
                 .collect(),
         };

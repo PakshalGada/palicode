@@ -147,6 +147,7 @@ pub async fn run(
     );
     spawn_provider_probe(config.clone(), provider, model, ui_tx.clone());
     spawn_mention_index(ctx.cwd.clone(), ui_tx.clone());
+    spawn_semantic_index(config.semantic.clone(), ctx.cwd.clone());
 
     crate::trace::mark("startup:first_paint_pending");
     let result = app.run(&mut guard.terminal).await;
@@ -229,6 +230,28 @@ fn spawn_provider_probe(
 }
 
 /// Rebuild the `@` index in the background and publish it when ready.
+fn spawn_semantic_index(cfg: crate::config::SemanticConfig, cwd: std::path::PathBuf) {
+    if !cfg.enabled {
+        return;
+    }
+    tokio::spawn(async move {
+        match crate::context::semantic::index(&cwd, &cfg).await {
+            Ok(stats) => {
+                crate::trace::mark("startup:semantic_indexed");
+                tracing::debug!(
+                    files = stats.files,
+                    chunks = stats.chunks,
+                    embedded = stats.embedded,
+                    "semantic index refreshed"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "semantic index failed");
+            }
+        }
+    });
+}
+
 fn spawn_mention_index(cwd: std::path::PathBuf, ui: mpsc::UnboundedSender<worker::UiMessage>) {
     tokio::spawn(async move {
         let files =

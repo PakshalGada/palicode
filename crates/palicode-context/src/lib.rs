@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 pub const DEFAULT_TOKEN_BUDGET: usize = 2_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,6 +58,9 @@ pub struct FileEntry {
     pub symbols: Vec<Symbol>,
     #[serde(default)]
     pub imports: Vec<String>,
+    /// Function/callee names invoked in this file (file-level call graph).
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -223,6 +226,7 @@ mod tests {
                         signature: Some("fn main()".to_string()),
                     }],
                     imports: Vec::new(),
+                    calls: Vec::new(),
                 },
                 FileEntry {
                     path: "src/lib.rs".to_string(),
@@ -238,6 +242,7 @@ mod tests {
                         signature: None,
                     }],
                     imports: vec!["crate::main".to_string()],
+                    calls: Vec::new(),
                 },
             ],
         }
@@ -269,6 +274,7 @@ mod tests {
                     signature: None,
                 }],
                 imports: Vec::new(),
+                calls: Vec::new(),
             });
         }
         let rendered = render(&map, 200);

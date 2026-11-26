@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Retrieval: opt-in local semantic index (Ollama embeddings, content-hashed
+  symbol/window chunks, incremental SQLite cache) with a strict local-only
+  default and no off-box calls unless `[semantic] allow_remote = true`.
+- Hybrid retrieval merges vector neighbors with keyword hits, dedupes and
+  budgets snippets, exposes a `retrieve` tool, and can auto-inject a small
+  `<retrieved_context>` section for Core/Local turns.
+- Repo map now records file-level calls; `palicode-index graph <symbol>` shows
+  callers and the defining file's callees, and test-impact analysis uses call
+  edges in addition to imports.
+- Compaction pins the active plan, todos, changed files, and last verification
+  result so long sessions keep intent; context reports already break down
+  system/memory/tools/conversation usage.
+- Search: `palicode search --kind session|symbol|code|all` across history, the
+  repo map, and source text.
+
 - Skills schema v2: typed inputs, required skills, success criteria, artifacts,
   triggers, background execution, and per-skill tests in `tests.toml`. Legacy
   SKILL.md files keep loading; invalid v2 skills are rejected with a clear error
