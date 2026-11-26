@@ -9,10 +9,12 @@
     "url": "git+https://github.com/PakshalGada/palicode.git"
   },
   "bin": {
-    "palicode": "bin/palicode.js"
+    "palicode": "bin/palicode.js",
+    "palicode-index": "bin/palicode-index.js"
   },
   "files": [
     "bin/palicode.js",
+    "bin/palicode-index.js",
     "install.js",
     "README.md"
   ],

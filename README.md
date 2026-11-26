@@ -74,6 +74,9 @@ palicode resume <session-id>   # resume a specific durable session
 # Discovery & configuration
 palicode models                # all provider models
 palicode models --refresh      # sync context/pricing from models.dev (cached)
+palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
+palicode index query <text>    # query files/symbols from the repo map
+palicode bench --suite smoke --check  # validate the eval suite without a model
 palicode update --check        # compare with the latest GitHub Release
 palicode update                # download, checksum-verify, and replace this binary
 palicode auth list             # stored provider keys/OAuth tokens (masked)
@@ -290,8 +293,9 @@ the current executable on Unix. On Windows the verified binary is written as
 
 Release tags (`v*`) run the release workflow, which builds Linux/macOS/Windows
 binaries, verifies the tag matches `Cargo.toml`, writes per-asset checksums plus
-a combined `SHA256SUMS`, and publishes a GitHub Release. `install.sh` downloads
-the matching release first and falls back to a source build.
+a combined `SHA256SUMS`, and publishes a GitHub Release. Each release ships both
+`palicode` and `palicode-index`; `install.sh` downloads both and falls back to a
+source build.
 
 Package channels:
 
@@ -301,8 +305,9 @@ npm install -g @pakshal/palicode
 ```
 
 The Homebrew tap workflow renders the formula from real release checksums after
-each published release. The npm package installs the matching release binary
-through `install.js`, verifies its SHA-256, and exposes the `palicode` command.
+each published release. The npm package installs both matching release binaries
+through `install.js`, verifies their SHA-256 checksums, and exposes the
+`palicode` and `palicode-index` commands.
 
 palicode is licensed under the MIT License; see [LICENSE](LICENSE).
 
@@ -325,6 +330,24 @@ palicode is licensed under the MIT License; see [LICENSE](LICENSE).
   `.github/workflows/homebrew.yml`; the npm package lives in `npm/`.
 
 ### TUI 2.0
+
+The default layout is **focus**: a content-first transcript with a single
+header line (project, session, state, model, context meter, cost) and a
+contextual footer. The project sidebar and the plan/tasks/agents rail are
+overlays (`Ctrl+B` and `Ctrl+E`), so the reading column gets the full terminal
+width. Set `[tui] layout = "panes"` for the classic three-column layout.
+
+Tool calls render as intent-labelled cards (`Read(path)`, `Bash(command)`,
+`Edit(path)`) with a status gutter, a one-line result, live output tails while
+running, and inline expansion (`Ctrl+O` toggles all, `o` toggles the latest).
+Submitting while a turn is running queues the prompt instead of rejecting it
+(`Ctrl+X` cancels the last queued prompt).
+
+Assistant answers render LaTeX with a Unicode 2D layout engine: fractions,
+roots, scripts, limits, matrices, cases, and aligned environments are laid out
+on a common baseline and stay copyable. Inline math degrades to a compact
+linear form; `[tui] math = "raw"` disables rendering. Code fences gain line
+numbers, palette-matched syntax colors, and display-width-safe wrapping.
 
 The transcript renders headings, lists, tables, and syntect-highlighted code
 fences, with a cached transcript and append-only Markdown re-rendering while
@@ -352,23 +375,32 @@ Theme `auto` follows `COLORFGBG`; keybindings are configurable under
 
 The TUI starts in **insert mode** so you can type immediately. Press `Esc` for
 **normal mode**, where single-key shortcuts work: `Enter` sends a message,
-`Tab` cycles panes, `Ctrl+K` opens the command palette from anywhere, `m`
-switches model, `t` shows the tool log, `d` shows the diff of model changes
-(`c` returns to chat), `p` focuses the plan, `s` focuses the project/session
-sidebar, `?` or `F1` opens help. In the plan pane, `space` approves a step and
-`Enter` executes. `Ctrl+C` quits.
+`Tab` switches between chat and diff (cycles panes in `layout = "panes"`),
+`Ctrl+K` opens the command palette from anywhere, `m` switches model, `t` shows
+the tool log, `Ctrl+O` expands or collapses tool cards, `d` shows the diff of
+model changes (`c` returns to chat), `Ctrl+B` opens the session switcher,
+`Ctrl+E` opens the plan/tasks/agents rail, and `?` or `F1` opens help. `r`
+retries the last prompt after an error and `y` copies the last error. In the
+plan pane, `space` approves a step and `Enter` executes. `Ctrl+C` quits.
 
 ### Providers
 
 | Provider | Base URL | Credential |
 |---|---|---|
-| OpenCode Console | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+| OpenCode Console (pay-as-you-go) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+| OpenCode Go (subscription) | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` |
 | Anthropic | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | Ollama | `http://localhost:11434/v1` | none |
 
+`opencode` and `opencode-go` share one API key, stored with
+`palicode auth set opencode`. If a Console endpoint rejects a Go key with
+HTTP 402, palicode automatically retries the same request against the Go
+gateway. Requests to `opencode.ai` also send the `x-opencode-session` header
+that the Go gateway requires.
+
 Built-in presets also work without a `[[providers.list]]` block:
-`anthropic`, `openai`, `xai`, `google`, `openrouter`, `groq`, `mistral`,
-`deepseek`, `lmstudio`, and `vllm`. Store a key with
+`anthropic`, `openai`, `opencode-go`, `xai`, `google`, `openrouter`, `groq`,
+`mistral`, `deepseek`, `lmstudio`, and `vllm`. Store a key with
 `palicode auth set <name>` or set the preset's environment variable, then use
 `palicode --provider <name>`. For example:
 

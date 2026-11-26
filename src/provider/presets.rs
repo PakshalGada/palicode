@@ -121,6 +121,17 @@ pub const PRESETS: &[Preset] = &[
         oauth: None,
     },
     Preset {
+        name: "opencode-go",
+        base_url: "https://opencode.ai/inference/go/openai/v1",
+        api_key_env: "OPENCODE_API_KEY",
+        default_model: "deepseek-v4.1-flash",
+        models_url: Some("https://opencode.ai/inference/go/v1/models"),
+        kind: "openai_compatible",
+        stream_usage: true,
+        local: false,
+        oauth: None,
+    },
+    Preset {
         name: "xai",
         base_url: "https://api.x.ai/v1",
         api_key_env: "XAI_API_KEY",
@@ -279,6 +290,14 @@ mod tests {
         let anthopic = get("anthropic").expect("anthropic preset");
         assert_eq!(anthopic.kind, "anthropic");
         assert_eq!(anthopic.base_url, "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn opencode_go_preset_uses_the_go_gateway() {
+        let go = get("opencode-go").expect("opencode-go preset");
+        assert_eq!(go.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(go.api_key_env, "OPENCODE_API_KEY");
+        assert_eq!(go.kind, "openai_compatible");
     }
 
     #[test]

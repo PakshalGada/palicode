@@ -1,0 +1,6 @@
+id = "js-binary-search"
+description = "Implement binary search over a sorted array, returning the index or -1. Do not modify the test file. Run `node --test` to verify."
+fixture = "fixture"
+command = "node --test"
+timeout_secs = 180
+language = "js"

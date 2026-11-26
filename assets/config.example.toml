@@ -9,6 +9,10 @@ log_level = "warn"        # error | warn | info | debug | trace
 # default_provider = "ollama"
 # default_model = "qwen3.5:9b"
 max_steps = 32
+# Capability profile: auto | full | core | local. `auto` gives frontier
+# providers the full tool set, local runtimes a small one, and everyone else
+# a compact core set.
+model_profile = "auto"
 # Force a context window instead of the model catalog (0 = catalog).
 context_window = 0
 # Compact older context once the transcript grows beyond this many characters.
@@ -247,3 +251,12 @@ focus_agents = "a"
 [tui]
 mouse = true
 vim_nav = true
+layout = "focus"        # focus | panes
+motion = "full"         # full | reduced | off
+math = "unicode"        # unicode | raw
+spinner = "verbs"       # verbs | dots | none
+timestamps = true
+tool_tail_lines = 3
+code_wrap = true
+queue = true
+color = "auto"          # auto | always | never

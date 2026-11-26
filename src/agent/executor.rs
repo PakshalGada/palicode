@@ -3,9 +3,7 @@
 use super::plan::{Plan, StepStatus};
 use super::{AgentEvent, AgentSession, EventSink, TurnOptions};
 use crate::event::Event;
-use crate::tools::process;
 use anyhow::Result;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlanOutcome {
@@ -105,14 +103,14 @@ pub async fn execute_plan(
         emit(AgentEvent::Status(format!("▶ verifying: {command}")));
         let mut passed = false;
         for attempt in 0..=retries {
-            match run_verification(session, &command).await {
-                Ok(output) if output.success() => {
+            match session.run_verification(&command).await {
+                Ok(outcome) if outcome.success => {
                     passed = true;
                     emit(AgentEvent::Status("✓ verification passed".to_string()));
                     break;
                 }
-                Ok(output) => {
-                    let detail = verification_detail(&output);
+                Ok(outcome) => {
+                    let detail = outcome.detail;
                     if attempt < retries {
                         emit(AgentEvent::Status(format!(
                             "✗ verification failed; self-heal attempt {}/{}",
@@ -167,39 +165,6 @@ pub async fn execute_plan(
         skipped: outcome.skipped,
     });
     Ok(outcome)
-}
-
-async fn run_verification(session: &AgentSession, command: &str) -> Result<process::ProcessOutput> {
-    let ctx = session.context();
-    let mut builder = tokio::process::Command::new(&ctx.shell);
-    builder
-        .arg("-c")
-        .arg(command)
-        .current_dir(&ctx.cwd)
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb");
-    process::run(builder, Duration::from_secs(600), ctx.max_output_bytes).await
-}
-
-fn verification_detail(output: &process::ProcessOutput) -> String {
-    let mut text = String::new();
-    if !output.stdout.trim().is_empty() {
-        text.push_str(
-            "stdout:
-",
-        );
-        text.push_str(output.stdout.trim());
-        text.push('\n');
-    }
-    if !output.stderr.trim().is_empty() {
-        text.push_str(
-            "stderr:
-",
-        );
-        text.push_str(output.stderr.trim());
-        text.push('\n');
-    }
-    crate::util::text::truncate_middle(&text, 6_000)
 }
 
 fn publish_step(session: &AgentSession, plan: &Plan, index: usize) {
@@ -316,7 +281,7 @@ mod tests {
     async fn verification_commands_report_success() {
         let dir = tempdir().unwrap();
         let session = session(dir.path());
-        assert!(run_verification(&session, "true").await.unwrap().success());
-        assert!(!run_verification(&session, "false").await.unwrap().success());
+        assert!(session.run_verification("true").await.unwrap().success);
+        assert!(!session.run_verification("false").await.unwrap().success);
     }
 }

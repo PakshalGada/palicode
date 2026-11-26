@@ -1,0 +1,6 @@
+id = "js-fizzbuzz"
+description = "Implement FizzBuzz in `fizzbuzz`. Do not modify the test file. Run `node --test` to verify."
+fixture = "fixture"
+command = "node --test"
+timeout_secs = 180
+language = "js"

@@ -1,0 +1,6 @@
+id = "py-binary-search"
+description = "Implement binary search over a sorted list, returning the index or -1. Do not modify the test file. Run `python3 -m unittest -q` to verify."
+fixture = "fixture"
+command = "python3 -m unittest -q"
+timeout_secs = 180
+language = "python"

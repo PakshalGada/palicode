@@ -1,0 +1,6 @@
+id = "rust-binary-search"
+description = "Implement binary search over a sorted slice in `binary_search`, returning the index of `target`. Do not modify the tests in src/lib.rs. Run `cargo test` to verify."
+fixture = "fixture"
+command = "cargo test --quiet"
+timeout_secs = 180
+language = "rust"

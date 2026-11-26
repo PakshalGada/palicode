@@ -351,6 +351,21 @@ pub async fn refresh(
     Ok(tokens)
 }
 
+/// Whether a stored provider token is expired (or about to expire).
+///
+/// Used by the non-blocking startup path: refreshing requires a network call,
+/// so the caller falls back to the blocking resolver when this returns true.
+pub fn needs_refresh(provider: &str) -> bool {
+    let Some(stored) = credentials::oauth_for(provider) else {
+        return false;
+    };
+    let now = now_epoch();
+    match stored.expires_at {
+        Some(expires_at) => expires_at <= now + REFRESH_SKEW_SECS,
+        None => false,
+    }
+}
+
 /// Refresh a stored provider token if it is expired or about to expire.
 pub async fn ensure_fresh(provider: &str, client: &reqwest::Client) -> Result<()> {
     let Some(stored) = credentials::oauth_for(provider) else {

@@ -1,8 +1,11 @@
 //! CLI entry point and command dispatch.
 
+mod bench;
 mod doctor;
+mod index;
 mod input;
 mod maintenance;
+mod perf;
 mod plan;
 mod print;
 mod schema;
@@ -144,6 +147,11 @@ enum Command {
         /// Maximum hits. Default 50.
         #[arg(long, value_name = "N", default_value_t = 50)]
         limit: usize,
+    },
+    /// Build or query the repo map (requires the palicode-index binary)
+    Index {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Run the Agent Client Protocol adapter over stdio (Zed, Neovim)
     Acp,
@@ -289,6 +297,36 @@ enum Command {
         /// Include provider reachability checks
         #[arg(long)]
         offline: bool,
+    },
+    /// Run a reproducible eval suite (bench/suites/<name>)
+    Bench {
+        /// Suite name
+        #[arg(long, default_value = "smoke")]
+        suite: String,
+        /// Print results as JSON
+        #[arg(long)]
+        json: bool,
+        /// List tasks without running them
+        #[arg(long)]
+        list: bool,
+        /// Validate manifests and fixtures without a model
+        #[arg(long)]
+        check: bool,
+        /// Only run task ids containing this text
+        #[arg(long, value_name = "TEXT")]
+        filter: Option<String>,
+    },
+    /// Measure startup and render budgets (headless; used by CI)
+    Perf {
+        /// Inject this many synthetic transcript lines before rendering
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        lines: usize,
+        /// Number of frames to sample for the frame budget
+        #[arg(long, value_name = "N", default_value_t = 30)]
+        frames: usize,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Delete local palicode data (state, caches, transcripts, spill files)
     Purge {
@@ -650,6 +688,7 @@ pub async fn run() -> Result<i32> {
             crate::server::run_pair(config, ctx, options).await?;
             0
         }
+        Command::Index { args } => index::run(&args)?,
         Command::Acp => {
             crate::acp::run(config, ctx, cli.provider, cli.model).await?;
             0
@@ -760,6 +799,33 @@ pub async fn run() -> Result<i32> {
             0
         }
         Command::Doctor { offline } => doctor::run(&config, &config_path, &cwd, offline).await,
+        Command::Bench {
+            suite,
+            json,
+            list,
+            check,
+            filter,
+        } => {
+            bench::run(
+                &config,
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                &suite,
+                json,
+                list,
+                check,
+                filter.as_deref(),
+            )
+            .await?
+        }
+        Command::Perf {
+            lines,
+            frames,
+            json,
+        } => {
+            perf::run(&config, config_path, ctx, lines, frames, json)?;
+            0
+        }
         Command::Purge { yes, all } => {
             maintenance::purge(yes, all)?;
             0

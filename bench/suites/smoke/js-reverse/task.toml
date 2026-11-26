@@ -1,0 +1,6 @@
+id = "js-reverse"
+description = "Reverse the characters of a string in `reverse`. Do not modify the test file. Run `node --test` to verify."
+fixture = "fixture"
+command = "node --test"
+timeout_secs = 180
+language = "js"

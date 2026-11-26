@@ -20,6 +20,30 @@ pub fn truncate_middle(input: &str, max_bytes: usize) -> String {
     format!("{}{}{}", &input[..head_end], marker, &input[tail_start..])
 }
 
+/// Local wall-clock time as `HH:MM`, or an empty string when unavailable.
+pub fn clock_hhmm() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `localtime_r` writes into the supplied `tm` and does not
+        // retain pointers; both pointers are valid for the call.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            if now < 0 {
+                return String::new();
+            }
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                return String::new();
+            }
+            format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        String::new()
+    }
+}
+
 /// Truncate the end, keeping the beginning.
 pub fn truncate_tail(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {

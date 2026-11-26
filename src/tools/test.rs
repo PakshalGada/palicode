@@ -204,9 +204,22 @@ impl Tool for TestRunner {
         command.args(framework.args(filter)).current_dir(&base);
 
         let started = std::time::Instant::now();
-        let output = super::process::run(command, timeout, ctx.max_output_bytes)
-            .await
-            .with_context(|| format!("cannot run {}", framework.name()))?;
+        let observer: Option<super::process::OutputObserver> =
+            ctx.progress.as_ref().map(|reporter| {
+                let reporter = reporter.clone();
+                std::sync::Arc::new(move |stream, bytes: &[u8]| {
+                    reporter.report(stream, &String::from_utf8_lossy(bytes));
+                }) as super::process::OutputObserver
+            });
+        let output = super::process::run_with_stdin_observed(
+            command,
+            timeout,
+            ctx.max_output_bytes,
+            None,
+            observer,
+        )
+        .await
+        .with_context(|| format!("cannot run {}", framework.name()))?;
         let raw = format!("{}\n{}", output.stdout, output.stderr);
         let summary = parse_output(framework, &raw);
 

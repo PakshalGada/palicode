@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+- Deterministic recovery: per-tool failure playbooks, a loop guard that blocks
+  an identical failing call after it has failed twice (and stops the turn after
+  three detections), a shared `run_verify()` used by plan execution and the turn
+  loop, automatic post-edit verification for Core/Local profiles, and bounded
+  continuations when todos remain or verification failed.
+- Repo map: a separate `palicode-index` binary (`build`, `watch`, `query`) using
+  tree-sitter for Rust, TypeScript/TSX, JavaScript, Python, and Go. The cache is
+  `.palicode/cache/repo-map.json`, incremental by path+mtime+size, with
+  centrality-ranked, token-budgeted rendering. Core/Local prompts inject
+  `<repo_map>`; a `repo_map` tool reads the cache. `palicode index …` forwards
+  to the sibling binary. Installers and release assets now ship both binaries.
+- Eval skeleton: `palicode bench --suite smoke` with 20 tasks (8 Rust, 6
+  JS, 6 Python), temp-dir isolation, pinned model, table/JSON output, plus
+  model-free `--check`/`--list` modes used in CI. Baselines live in
+  `bench/BASELINE.md`.
+- Context calibration: model-aware token ratios (local SentencePiece models and
+  CJK text are denser), cached per-message estimates, and smaller default
+  compaction thresholds for small context windows and local profiles.
+- Capability profiles (`general.model_profile = auto|full|core|local`). `auto`
+  gives frontier providers the full tool set, Ollama/LM Studio/llama.cpp a
+  10-tool set with tighter read/output limits, and unknown or self-hosted
+  gateways a 12-tool core set. The profile is recomputed when the provider or
+  model changes mid-session.
+- Tool-call repair for small/local models: names are resolved through aliases
+  and Levenshtein matching, arguments are recovered from code fences, prose, or
+  tags, JSON-ish syntax is normalized (single quotes, bare keys/values, Python
+  literals, trailing commas, smart quotes), and values are coerced to the
+  tool's schema (aliases, types, defaults). Repaired calls carry an
+  `[args repaired]` note; failures return a compact schema hint and the three
+  closest tool names.
+- OpenAI-compatible runtimes that put tool calls in the text channel are
+  recovered (`<tool_call>`, `<function_call>`, `<|python_tag|>`,
+  `<function=name>`, fenced/bare JSON envelopes) without mistaking ordinary
+  JSON answers for actions.
+- Phase 0 foundations: measured and instrumented performance. Release builds
+  use fat LTO, one codegen unit, and stripped symbols (18 MB binary).
+  `PALICODE_TRACE=1` emits startup/database/provider timings, and **F12** opens
+  an in-app HUD with frame p95, lines, cache hit rate, DB ms, and provider ms.
+- Incremental checkpoints: sessions store `last_seq`, new messages are written
+  as a tail instead of rewriting the whole conversation, and a coalescing
+  `CheckpointWriter` thread keeps SQLite work off the UI. Turn boundaries flush
+  with `synchronous=FULL`; intermediate writes use `NORMAL`.
+- Startup no longer blocks on the network or repository walks. Providers
+  resolve locally first, session history hydrates in the background, the model
+  catalog is probed after first paint, and the `@` file index is cached in
+  `.palicode/cache/mentions.json` (git head + mtime keyed). The footer shows
+  `connecting…` / `restoring session…` while those settle.
+- Faster transcript rendering: the completed transcript is cached as
+  `Arc<Vec<Line>>` and only the visible slice is cloned and decorated per
+  frame; streaming redraws are capped at 30 fps. Diff and syntax highlighting
+  use bounded LRU caches.
+- Message search uses FTS5 with a `LIKE` fallback when FTS5 is not compiled
+  in. The index denormalizes the session cwd/title so a project-scoped query
+  never joins the message table. Ranking is applied to a bounded window of the
+  most recent matches (bm25 over every match turns a common term into a
+  full-corpus sort); it stays under 50 ms at 100k messages.
+- `palicode perf [--lines N] [--frames N] [--json]`, `scripts/bench-startup.sh`,
+  `scripts/perf-gate.sh`, criterion benchmarks, and release-mode perf gates in
+  CI. Baselines are recorded in `docs/performance.md`.
+- TUI refresh: content-first `focus` layout (panes stay available via
+  `[tui] layout = "panes"`), header/footer with a context meter, themed
+  syntax colors, intent-labelled tool cards with live output tails and inline
+  expansion, a prompt queue while a turn is running, inline error hints with
+  retry, and Unicode 2D LaTeX rendering for `$…$`, `$$…$$`, `\(…\)`, `\[…\]`,
+  and math fences.
+- OpenCode Go support: requests to `opencode.ai` now send the required
+  `x-opencode-session` header, a new `opencode-go` preset targets the Go
+  gateway, and Console endpoints automatically retry against Go when they
+  reject a Go key with HTTP 402. Fixes "provider 'opencode' request failed" in
+  the TUI for Go subscribers.
 - Automatic models.dev catalog refresh (24-hour TTL, background, offline-safe)
   and provider-aware model matching, so context windows, pricing, and
   capabilities match models.dev for bare and provider-prefixed model ids.

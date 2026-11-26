@@ -1,0 +1,6 @@
+id = "py-palindrome"
+description = "Return true when the alphanumeric characters of `text` form a palindrome, ignoring case. Do not modify the test file. Run `python3 -m unittest -q` to verify."
+fixture = "fixture"
+command = "python3 -m unittest -q"
+timeout_secs = 180
+language = "python"

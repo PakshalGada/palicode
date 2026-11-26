@@ -242,6 +242,80 @@ pub async fn resolve(
     bail!("no usable provider found: {detail}")
 }
 
+/// Resolve a provider/model without touching the network.
+///
+/// This is the fast path used to paint the TUI immediately: it builds the
+/// configured provider and uses the configured/default model. Callers fall back
+/// to [`resolve`] when this cannot produce a usable provider (missing
+/// credentials, unknown provider, expired OAuth token, or no default model).
+pub fn resolve_fast(
+    config: &Config,
+    requested_provider: Option<&str>,
+    requested_model: Option<&str>,
+) -> Result<ResolvedProvider> {
+    let client = build_client()?;
+    let requested_provider = requested_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| config.general.default_provider.clone());
+
+    let preset_provider;
+    let candidates: Vec<&ProviderConfig> = if let Some(name) = &requested_provider {
+        if let Some(provider) = config.provider(name) {
+            if !provider.enabled {
+                bail!("provider '{name}' is disabled in config");
+            }
+            vec![provider]
+        } else if let Some(provider) = presets::get(name) {
+            preset_provider = provider;
+            vec![&preset_provider]
+        } else {
+            bail!("unknown provider '{name}'");
+        }
+    } else {
+        let mut list: Vec<&ProviderConfig> = config.enabled_providers().collect();
+        list.sort_by_key(|provider| !provider.has_credentials());
+        list
+    };
+
+    let mut failures = Vec::new();
+    for cfg in candidates {
+        if crate::oauth::needs_refresh(&cfg.name) {
+            // Refresh is a network round trip; let the caller take the slow path.
+            failures.push(format!("{}: OAuth token needs refresh", cfg.name));
+            continue;
+        }
+        let provider = build(cfg, &client)
+            .with_context(|| format!("cannot initialize provider '{}'", cfg.name))?;
+        let model = requested_model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                config
+                    .general
+                    .default_model
+                    .clone()
+                    .filter(|model| !model.trim().is_empty())
+            })
+            .or_else(|| Some(cfg.default_model.clone()).filter(|model| !model.trim().is_empty()));
+        let Some(model) = model else {
+            failures.push(format!("{}: no default model configured", cfg.name));
+            continue;
+        };
+        debug!(provider = %cfg.name, model = %model, "provider resolved without probing");
+        return Ok(ResolvedProvider { provider, model });
+    }
+
+    let detail = if failures.is_empty() {
+        "no providers are configured".to_string()
+    } else {
+        failures.join("; ")
+    };
+    bail!("fast provider resolution unavailable: {detail}")
+}
+
 fn choose_model(
     requested: Option<&str>,
     provider_default: Option<&str>,
@@ -344,5 +418,25 @@ mod tests {
     fn falls_back_when_default_missing() {
         let model = choose_model(None, Some("missing"), &["a".to_string()]).unwrap();
         assert_eq!(model, "a");
+    }
+
+    #[test]
+    fn fast_resolution_uses_the_configured_model_without_network() {
+        let mut config = Config::default();
+        config.general.default_provider = Some("ollama".to_string());
+        config.general.default_model = Some("qwen3.5:9b".to_string());
+        let resolved = resolve_fast(&config, None, None).unwrap();
+        assert_eq!(resolved.model, "qwen3.5:9b");
+        assert_eq!(resolved.provider.name(), "ollama");
+    }
+
+    #[test]
+    fn fast_resolution_rejects_unknown_providers() {
+        let config = Config::default();
+        let error = match resolve_fast(&config, Some("not-a-provider"), None) {
+            Ok(_) => panic!("unknown providers must not resolve"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("unknown provider"));
     }
 }

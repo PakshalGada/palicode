@@ -29,6 +29,10 @@ function targetName() {
   return process.platform === "win32" ? `palicode-${target}.exe` : `palicode-${target}`;
 }
 
+function indexAssetName(asset) {
+  return asset.replace(/^palicode-/, "palicode-index-");
+}
+
 async function download(url) {
   const response = await fetch(url, {
     headers: { "user-agent": `palicode-npm/${VERSION}` },
@@ -40,24 +44,7 @@ async function download(url) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-async function main() {
-  const binDir = path.join(__dirname, "bin");
-  const asset = targetName();
-  const dest = path.join(binDir, process.platform === "win32" ? "palicode.exe" : "palicode");
-
-  if (process.env.PALICODE_SKIP_DOWNLOAD === "1") {
-    console.log("palicode: download skipped by PALICODE_SKIP_DOWNLOAD");
-    return;
-  }
-  if (process.env.PALICODE_NPM_BINARY) {
-    fs.mkdirSync(binDir, { recursive: true });
-    fs.copyFileSync(process.env.PALICODE_NPM_BINARY, dest);
-    if (process.platform !== "win32") fs.chmodSync(dest, 0o755);
-    console.log(`palicode: installed local binary from ${process.env.PALICODE_NPM_BINARY}`);
-    return;
-  }
-
-  fs.mkdirSync(binDir, { recursive: true });
+async function installAsset(asset, dest) {
   console.log(`palicode: downloading ${asset}`);
   const [binary, checksumText] = await Promise.all([
     download(`${BASE}/${asset}`),
@@ -71,6 +58,43 @@ async function main() {
   fs.writeFileSync(dest, binary);
   if (process.platform !== "win32") fs.chmodSync(dest, 0o755);
   console.log(`palicode: installed ${dest}`);
+}
+
+async function main() {
+  const binDir = path.join(__dirname, "bin");
+  const asset = targetName();
+  const exe = process.platform === "win32" ? ".exe" : "";
+  const dest = path.join(binDir, `palicode${exe}`);
+  const indexDest = path.join(binDir, `palicode-index${exe}`);
+
+  if (process.env.PALICODE_SKIP_DOWNLOAD === "1") {
+    console.log("palicode: download skipped by PALICODE_SKIP_DOWNLOAD");
+    return;
+  }
+  if (process.env.PALICODE_NPM_BINARY) {
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.copyFileSync(process.env.PALICODE_NPM_BINARY, dest);
+    if (process.platform !== "win32") fs.chmodSync(dest, 0o755);
+    console.log(`palicode: installed local binary from ${process.env.PALICODE_NPM_BINARY}`);
+    if (process.env.PALICODE_NPM_INDEX_BINARY) {
+      fs.copyFileSync(process.env.PALICODE_NPM_INDEX_BINARY, indexDest);
+      if (process.platform !== "win32") fs.chmodSync(indexDest, 0o755);
+      console.log(
+        `palicode: installed local index binary from ${process.env.PALICODE_NPM_INDEX_BINARY}`,
+      );
+    }
+    return;
+  }
+
+  fs.mkdirSync(binDir, { recursive: true });
+  await installAsset(asset, dest);
+  try {
+    await installAsset(indexAssetName(asset), indexDest);
+  } catch (error) {
+    console.warn(
+      `palicode: palicode-index was not installed (${error.message}); repo map commands are disabled`,
+    );
+  }
 }
 
 main().catch((error) => {

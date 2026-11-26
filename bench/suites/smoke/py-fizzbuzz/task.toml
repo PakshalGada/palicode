@@ -1,0 +1,6 @@
+id = "py-fizzbuzz"
+description = "Implement FizzBuzz in `fizzbuzz`: return \"Fizz\" for multiples of 3, \"Buzz\" for 5, \"FizzBuzz\" for both, otherwise the number as text. Do not modify the test file. Run `python3 -m unittest -q` to verify."
+fixture = "fixture"
+command = "python3 -m unittest -q"
+timeout_secs = 180
+language = "python"

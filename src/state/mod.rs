@@ -4,6 +4,8 @@
 //! transactional snapshot of the conversation. This survives a kill -9: the
 //! last committed snapshot is always readable.
 
+pub mod checkpoint;
+
 use crate::agent::plan::{Plan, StepStatus};
 use crate::provider::types::Role;
 use crate::provider::{Message, ToolCall};
@@ -78,6 +80,7 @@ pub struct TaskRecord {
 pub struct StateStore {
     connection: Arc<Mutex<Connection>>,
     path: PathBuf,
+    fts: bool,
 }
 
 impl StateStore {
@@ -105,6 +108,12 @@ impl StateStore {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.busy_timeout(Duration::from_secs(5))?;
         migrate(&mut connection)?;
+        let fts = table_exists(&connection, "messages_fts")?;
+        if fts {
+            debug!("using FTS5 message search");
+        } else {
+            debug!("FTS5 unavailable; using LIKE message search");
+        }
 
         #[cfg(unix)]
         {
@@ -123,11 +132,41 @@ impl StateStore {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             path: path.to_path_buf(),
+            fts,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether FTS5-backed search is available for this database.
+    pub fn fts_enabled(&self) -> bool {
+        self.fts
+    }
+
+    /// Switch the WAL durability level for the next write.
+    ///
+    /// Intermediate checkpoints use `NORMAL` (still crash-safe; kill -9 keeps
+    /// committed pages), while turn boundaries upgrade to `FULL`.
+    pub fn set_synchronous(&self, level: &str) -> Result<()> {
+        let connection = self.lock()?;
+        connection.pragma_update(None, "synchronous", level)?;
+        Ok(())
+    }
+
+    /// Index of the last message written for a session, or -1 when empty.
+    pub fn last_seq(&self, session_id: &str) -> Result<i64> {
+        let connection = self.lock()?;
+        let seq = connection
+            .query_row(
+                "SELECT last_seq FROM sessions WHERE id=?1",
+                params![session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(-1);
+        Ok(seq)
     }
 
     /// Delete sessions older than `cutoff` (Unix seconds). Returns the count.
@@ -295,6 +334,12 @@ impl StateStore {
                  FROM messages WHERE session_id=?2 ORDER BY seq",
                 params![fork.id, source_id],
             )?;
+            transaction.execute(
+                "UPDATE sessions SET last_seq = COALESCE(
+                    (SELECT MAX(seq) FROM messages WHERE session_id=?1), -1
+                 ) WHERE id=?1",
+                params![fork.id],
+            )?;
             transaction.commit()?;
         }
 
@@ -337,6 +382,7 @@ impl StateStore {
         messages: &[Message],
         kind: &str,
     ) -> Result<()> {
+        let _timing = crate::trace::db();
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         let now = now_epoch();
@@ -373,8 +419,8 @@ impl StateStore {
             params![session_id, kind, now],
         )?;
         transaction.execute(
-            "UPDATE sessions SET updated_at=?2 WHERE id=?1",
-            params![session_id, now],
+            "UPDATE sessions SET updated_at=?2, last_seq=?3 WHERE id=?1",
+            params![session_id, now, messages.len() as i64 - 1],
         )?;
         transaction.execute(
             "DELETE FROM checkpoints WHERE session_id=?1 AND id NOT IN (
@@ -386,7 +432,68 @@ impl StateStore {
         Ok(())
     }
 
+    /// Incrementally write messages starting at `start_seq`.
+    ///
+    /// Rows that already exist are updated in place; only the new/changed tail
+    /// is touched. Redaction happens here, once, on the way to disk. Any stale
+    /// rows at or after the new tail are removed so a rewound conversation
+    /// never leaves ghosts behind.
+    pub fn append_messages(
+        &self,
+        session_id: &str,
+        start_seq: i64,
+        messages: &[Message],
+    ) -> Result<()> {
+        let _timing = crate::trace::db();
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let now = now_epoch();
+        transaction.execute(
+            "INSERT OR IGNORE INTO sessions
+                (id, title, provider, model, cwd, status, turns, created_at, updated_at)
+             VALUES (?1, ?2, '', '', '', ?3, 0, ?4, ?4)",
+            params![session_id, "Session", SESSION_IDLE, now],
+        )?;
+        let start = start_seq.max(0);
+        for (offset, message) in messages.iter().enumerate() {
+            let seq = start + offset as i64;
+            let tool_calls =
+                serde_json::to_string(&message.tool_calls).context("cannot encode tool calls")?;
+            let content = message.content.as_deref().map(crate::redact::redact);
+            transaction.execute(
+                "INSERT INTO messages
+                    (session_id, seq, role, content, tool_calls, tool_call_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(session_id, seq) DO UPDATE SET
+                    role=excluded.role,
+                    content=excluded.content,
+                    tool_calls=excluded.tool_calls,
+                    tool_call_id=excluded.tool_call_id",
+                params![
+                    session_id,
+                    seq,
+                    message.role.as_str(),
+                    content,
+                    crate::redact::redact(&tool_calls),
+                    message.tool_call_id,
+                ],
+            )?;
+        }
+        let end = start + messages.len() as i64;
+        transaction.execute(
+            "DELETE FROM messages WHERE session_id=?1 AND seq >= ?2",
+            params![session_id, end],
+        )?;
+        transaction.execute(
+            "UPDATE sessions SET updated_at=?2, last_seq=?3 WHERE id=?1",
+            params![session_id, now, end - 1],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<Message>> {
+        let _timing = crate::trace::db();
         let connection = self.lock()?;
         let mut statement = connection.prepare(
             "SELECT role, content, tool_calls, tool_call_id
@@ -476,8 +583,18 @@ impl StateStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MessageSearchHit>> {
+        let _timing = crate::trace::db();
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.fts
+            && let Ok(hits) = self.search_messages_fts(cwd, query, limit)
+        {
+            return Ok(hits);
+        }
         let connection = self.lock()?;
-        let pattern = format!("%{}%", query.trim());
+        let pattern = format!("%{}%", query);
         let mut statement = connection.prepare(
             "SELECT m.session_id, s.title, m.role, m.seq, m.content
              FROM messages m JOIN sessions s ON s.id = m.session_id
@@ -495,6 +612,70 @@ impl StateStore {
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .context("cannot search messages")
+    }
+
+    fn search_messages_fts(
+        &self,
+        cwd: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageSearchHit>> {
+        let connection = self.lock()?;
+        let pattern = fts_query(query);
+        // FTS5 has to score every match when ordering by bm25, which turns a
+        // common term into a full-corpus sort. Instead take the most recent
+        // matches (FTS yields rowids in order, so this stops early) and rank
+        // that bounded window with a cheap term-frequency score.
+        let scan_limit = (limit.saturating_mul(20)).clamp(200, 2_000);
+        let mut statement = connection.prepare(
+            "SELECT session_id, title, role, seq, content
+             FROM messages_fts
+             WHERE cwd = ?1 AND messages_fts MATCH ?2
+             ORDER BY rowid DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![cwd, pattern, scan_limit as i64], |row| {
+            Ok(MessageSearchHit {
+                session_id: row.get(0)?,
+                title: row.get(1)?,
+                role: row.get(2)?,
+                seq: row.get(3)?,
+                content: row.get(4)?,
+            })
+        })?;
+        let hits = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .filter(|term| !term.is_empty())
+            .collect();
+        let mut scored: Vec<(i64, MessageSearchHit)> = hits
+            .into_iter()
+            .map(|hit| (search_score(&hit, &terms), hit))
+            .collect();
+        scored.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.seq.cmp(&left.1.seq))
+        });
+        Ok(scored.into_iter().take(limit).map(|(_, hit)| hit).collect())
+    }
+
+    /// Record a checkpoint marker without touching message rows.
+    pub fn save_checkpoint_marker(&self, session_id: &str, kind: &str) -> Result<()> {
+        let _timing = crate::trace::db();
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO checkpoints (session_id, kind, created_at) VALUES (?1, ?2, ?3)",
+            params![session_id, kind, now_epoch()],
+        )?;
+        connection.execute(
+            "DELETE FROM checkpoints WHERE session_id=?1 AND id NOT IN (
+                SELECT id FROM checkpoints WHERE session_id=?1 ORDER BY id DESC LIMIT 50
+             )",
+            params![session_id],
+        )?;
+        Ok(())
     }
 
     /// Store a candidate fact, returning false when it is a duplicate.
@@ -800,7 +981,172 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         )?;
         debug!(version = 3, "applied state database migration");
     }
+    if version < 4 {
+        if !column_exists(connection, "sessions", "last_seq")? {
+            connection.execute_batch(
+                r#"
+                ALTER TABLE sessions ADD COLUMN last_seq INTEGER NOT NULL DEFAULT -1;
+                "#,
+            )?;
+        }
+        connection.execute_batch(
+            r#"
+            UPDATE sessions SET last_seq =
+                COALESCE((SELECT MAX(m.seq) + 1 FROM messages m WHERE m.session_id = sessions.id), 0) - 1;
+            PRAGMA user_version = 4;
+            "#,
+        )?;
+        debug!(version = 4, "applied state database migration");
+    }
+    if version < 5 {
+        // FTS5 is optional: a bundled SQLite without it simply keeps using the
+        // LIKE fallback. The user_version still advances so we do not retry on
+        // every open.
+        let result = create_fts_schema(connection, false);
+        if let Err(err) = &result {
+            debug!(error = %err, "FTS5 unavailable; search will use LIKE");
+        }
+        connection.execute_batch("PRAGMA user_version = 5;")?;
+        debug!(version = 5, "applied state database migration");
+    }
+    if version < 6 {
+        // v5 duplicated the message rows in the index but still needed a join
+        // per match to filter by project. v6 denormalizes the session fields
+        // into the FTS row. Fresh databases already have the new shape.
+        let legacy = table_exists(connection, "messages_fts")?
+            && !column_exists(connection, "messages_fts", "cwd")?;
+        if legacy {
+            let result = create_fts_schema(connection, true);
+            if let Err(err) = &result {
+                debug!(error = %err, "cannot migrate FTS index; search will use LIKE");
+            }
+        }
+        connection.execute_batch("PRAGMA user_version = 6;")?;
+        debug!(version = 6, "applied state database migration");
+    }
     Ok(())
+}
+
+/// (Re)build the FTS5 index and its sync triggers.
+///
+/// The session cwd/title are denormalized so a project-scoped search never has
+/// to join every matching row back to `sessions` or `messages`.
+fn create_fts_schema(connection: &Connection, replace: bool) -> Result<()> {
+    if replace {
+        connection.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS messages_fts_ai;
+            DROP TRIGGER IF EXISTS messages_fts_au;
+            DROP TRIGGER IF EXISTS messages_fts_ad;
+            DROP TRIGGER IF EXISTS sessions_fts_au;
+            DROP TABLE IF EXISTS messages_fts;
+            "#,
+        )?;
+    }
+    connection.execute_batch(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            content,
+            session_id UNINDEXED,
+            role UNINDEXED,
+            seq UNINDEXED,
+            cwd UNINDEXED,
+            title UNINDEXED,
+            tokenize='unicode61'
+        );
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, content, session_id, role, seq, cwd, title)
+            VALUES (
+                new.id,
+                new.content,
+                new.session_id,
+                new.role,
+                new.seq,
+                COALESCE((SELECT cwd FROM sessions WHERE id = new.session_id), ''),
+                COALESCE((SELECT title FROM sessions WHERE id = new.session_id), '')
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+            UPDATE messages_fts SET content = new.content WHERE rowid = old.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+            DELETE FROM messages_fts WHERE rowid = old.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS sessions_fts_au AFTER UPDATE OF title ON sessions BEGIN
+            UPDATE messages_fts SET title = new.title WHERE session_id = new.id;
+        END;
+        "#,
+    )?;
+    if replace {
+        connection.execute_batch(
+            r#"
+            INSERT INTO messages_fts(rowid, content, session_id, role, seq, cwd, title)
+            SELECT m.id, m.content, m.session_id, m.role, m.seq, s.cwd, s.title
+            FROM messages m JOIN sessions s ON s.id = m.session_id;
+            "#,
+        )?;
+    }
+    Ok(())
+}
+
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE name=?1 LIMIT 1",
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn column_exists(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn search_score(hit: &MessageSearchHit, terms: &[String]) -> i64 {
+    let content = hit.content.to_lowercase();
+    let title = hit.title.to_lowercase();
+    let mut score = 0i64;
+    for term in terms {
+        let occurrences = content.match_indices(term.as_str()).count() as i64;
+        if occurrences > 0 {
+            score += 10 + occurrences.min(5) * 2;
+        }
+        if title.contains(term.as_str()) {
+            score += 4;
+        }
+    }
+    if hit.role == "user" {
+        score += 1;
+    }
+    score
+}
+
+/// Translate a user query into a safe FTS5 expression.
+fn fts_query(query: &str) -> String {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| {
+            term.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .to_string()
+        })
+        .filter(|term| !term.is_empty())
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        format!("\"{}\"", query.replace('"', "\"\""))
+    } else {
+        terms.join(" ")
+    }
 }
 
 fn task_id(session_id: &str, index: usize) -> String {
@@ -1048,6 +1394,100 @@ mod tests {
         assert_eq!(store.load_todos("s").unwrap(), todos);
         store.save_todos("s", &[]).unwrap();
         assert!(store.load_todos("s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn append_messages_is_incremental_and_survives_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = StateStore::open_at(&path).unwrap();
+        store
+            .insert_session(&session_record("s", SESSION_ACTIVE))
+            .unwrap();
+        let base: Vec<Message> = (0..1_000)
+            .map(|index| Message::user(format!("message {index}")))
+            .collect();
+        store.append_messages("s", 0, &base).unwrap();
+        assert_eq!(store.last_seq("s").unwrap(), 999);
+        assert_eq!(store.load_messages("s").unwrap().len(), 1_000);
+
+        // Updating one row and appending a tail must not duplicate anything.
+        let mut updated = base.clone();
+        updated[500] = Message::user("changed content");
+        updated.push(Message::assistant(Some("tail".to_string()), Vec::new()));
+        store.append_messages("s", 500, &updated[500..]).unwrap();
+        let loaded = store.load_messages("s").unwrap();
+        assert_eq!(loaded.len(), 1_001);
+        assert_eq!(loaded[500].content.as_deref(), Some("changed content"));
+        assert_eq!(loaded[1_000].content.as_deref(), Some("tail"));
+
+        // Shrinking the tail removes the stale rows.
+        store.append_messages("s", 999, &[]).unwrap();
+        assert_eq!(store.load_messages("s").unwrap().len(), 999);
+        assert_eq!(store.last_seq("s").unwrap(), 998);
+
+        // Reopening is what a kill -9 leaves behind: committed rows readable.
+        drop(store);
+        let reopened = StateStore::open_at(&path).unwrap();
+        assert_eq!(reopened.load_messages("s").unwrap().len(), 999);
+        assert_eq!(reopened.last_seq("s").unwrap(), 998);
+    }
+
+    #[test]
+    fn incremental_writes_keep_search_in_sync() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("s", SESSION_ACTIVE))
+            .unwrap();
+        store
+            .append_messages("s", 0, &[Message::user("alpha needle")])
+            .unwrap();
+        assert_eq!(
+            store
+                .search_messages("/tmp/work", "needle", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store
+            .append_messages("s", 0, &[Message::user("beta not present")])
+            .unwrap();
+        assert!(
+            store
+                .search_messages("/tmp/work", "needle", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search_messages("/tmp/work", "beta", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store.append_messages("s", 0, &[]).unwrap();
+        assert!(
+            store
+                .search_messages("/tmp/work", "beta", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // The LIKE fallback must agree with the FTS path.
+        let mut fallback = store.clone();
+        fallback.fts = false;
+        store
+            .append_messages("s", 0, &[Message::user("gamma needle")])
+            .unwrap();
+        assert_eq!(
+            fallback
+                .search_messages("/tmp/work", "gamma", 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -27,6 +27,12 @@ pub struct OpenAiCompatible {
     api_key: Option<String>,
     models_url: String,
     stream_usage: bool,
+    /// Stable id sent as `x-opencode-session`. OpenCode Go rejects requests
+    /// without it, and it improves routing/cache hits on all OpenCode gateways.
+    session_id: String,
+    /// OpenCode Go endpoint to retry when a Console/Zen key is rejected with
+    /// "OpenCode Go covers only requests to the OpenCode Go provider".
+    go_url: Option<String>,
     client: reqwest::Client,
 }
 
@@ -35,12 +41,15 @@ impl OpenAiCompatible {
         if config.base_url.trim().is_empty() {
             bail!("provider '{}' has an empty base_url", config.name);
         }
+        let base_url = config.base_url.trim_end_matches('/').to_string();
         Ok(Self {
             name: config.name.clone(),
-            base_url: config.base_url.trim_end_matches('/').to_string(),
+            go_url: opencode_go_endpoint(&base_url),
+            base_url,
             api_key: config.api_key(),
             models_url: config.models_url(),
             stream_usage: config.stream_usage,
+            session_id: format!("ses_{}", uuid::Uuid::new_v4().simple()),
             client,
         })
     }
@@ -49,13 +58,21 @@ impl OpenAiCompatible {
         format!("{}/chat/completions", self.base_url)
     }
 
-    async fn send_with_retry<F>(&self, build: F, label: &str) -> Result<reqwest::Response>
+    async fn send_with_retry<F>(
+        &self,
+        url: &str,
+        fallback_url: Option<&str>,
+        build: F,
+        label: &str,
+    ) -> Result<reqwest::Response>
     where
-        F: Fn() -> reqwest::RequestBuilder,
+        F: Fn(&str) -> reqwest::RequestBuilder,
     {
         let mut attempt = 0usize;
+        let mut target = url.to_string();
+        let mut tried_fallback = false;
         loop {
-            let response = build()
+            let response = build(&target)
                 .send()
                 .await
                 .with_context(|| format!("cannot reach provider '{}'", self.name))?;
@@ -73,6 +90,25 @@ impl OpenAiCompatible {
             );
             let body = response.text().await.unwrap_or_default();
 
+            // A Console/Zen endpoint bills pay-as-you-go credits, so an
+            // OpenCode Go API key is rejected with HTTP 402. Retry the same
+            // request against the Go gateway before surfacing the error.
+            if status == reqwest::StatusCode::PAYMENT_REQUIRED
+                && !tried_fallback
+                && let Some(fallback) = fallback_url
+                && opencode_go_only(&body)
+            {
+                debug!(
+                    provider = %self.name,
+                    fallback,
+                    "console endpoint has no credits; retrying against OpenCode Go"
+                );
+                let suffix = url.strip_prefix(&self.base_url).unwrap_or("");
+                target = format!("{fallback}{suffix}");
+                tried_fallback = true;
+                continue;
+            }
+
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RATE_LIMIT_RETRIES
             {
                 debug!(
@@ -89,6 +125,10 @@ impl OpenAiCompatible {
             let hint = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 "\nhint: provider rate limit or quota reached. Wait and retry, switch model/provider, \
                  or check OpenCode Console credits. Free models are throttled more aggressively."
+            } else if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+                "\nhint: the OpenCode Console gateway bills pay-as-you-go credits. An OpenCode Go \
+                 subscription only covers provider 'opencode-go' (TUI: `/provider opencode-go`); \
+                 switch to it or top up Console credits."
             } else {
                 ""
             };
@@ -103,11 +143,33 @@ impl OpenAiCompatible {
     }
 
     fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.api_key {
+        let builder = match &self.api_key {
             Some(key) => builder.bearer_auth(key),
             None => builder,
+        };
+        if self.base_url.contains("opencode.ai") {
+            builder.header("x-opencode-session", &self.session_id)
+        } else {
+            builder
         }
     }
+}
+
+/// The Go gateway that corresponds to a Console/Zen base URL, if any.
+fn opencode_go_endpoint(base_url: &str) -> Option<String> {
+    match base_url {
+        "https://opencode.ai/inference/openai/v1" => {
+            Some("https://opencode.ai/inference/go/openai/v1".to_string())
+        }
+        "https://opencode.ai/zen/v1" => Some("https://opencode.ai/zen/go/v1".to_string()),
+        _ => None,
+    }
+}
+
+/// True when a 402 body is OpenCode telling us to use the Go gateway.
+fn opencode_go_only(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("opencode go covers only") || body.contains("subscribe to opencode go")
 }
 
 #[async_trait]
@@ -145,7 +207,9 @@ impl Provider for OpenAiCompatible {
         let url = self.chat_url();
         let response = self
             .send_with_retry(
-                || self.auth(self.client.post(&url)).json(&body),
+                &url,
+                self.go_url.as_deref(),
+                |url| self.auth(self.client.post(url)).json(&body),
                 "chat request",
             )
             .await?;
@@ -204,10 +268,9 @@ impl Provider for OpenAiCompatible {
     async fn list_models(&self) -> Result<Vec<String>> {
         let response = self
             .send_with_retry(
-                || {
-                    self.auth(self.client.get(&self.models_url))
-                        .timeout(MODELS_TIMEOUT)
-                },
+                &self.models_url,
+                None,
+                |url| self.auth(self.client.get(url)).timeout(MODELS_TIMEOUT),
                 "model list",
             )
             .await?;
@@ -537,7 +600,7 @@ impl StreamAssembler {
     }
 
     fn response(&mut self) -> ChatResponse {
-        let tool_calls: Vec<ToolCall> = std::mem::take(&mut self.tool_calls)
+        let mut tool_calls: Vec<ToolCall> = std::mem::take(&mut self.tool_calls)
             .into_values()
             .filter(|call| !call.name.is_empty())
             .map(|call| ToolCall {
@@ -555,13 +618,6 @@ impl StreamAssembler {
             })
             .collect();
 
-        let finish_reason = match self.finish_reason.take() {
-            Some(reason) => Some(reason),
-            None if !tool_calls.is_empty() => Some("tool_calls".to_string()),
-            None if self.saw_data => Some("stop".to_string()),
-            None => None,
-        };
-
         if tool_calls.is_empty() && self.content.is_empty() && !self.saw_data {
             warn!("provider stream produced no content");
         }
@@ -572,6 +628,30 @@ impl StreamAssembler {
         if content.trim().is_empty() && tool_calls.is_empty() && !self.reasoning.trim().is_empty() {
             debug!("model returned reasoning without content; using it as the answer");
             content = std::mem::take(&mut self.reasoning);
+        }
+
+        // Some OpenAI-compatible runtimes put the tool call in the text channel
+        // instead of `tool_calls`. Recover only clear envelopes.
+        if tool_calls.is_empty()
+            && let Some(recovered) = crate::agent::tool_args::parse_content_tool_call(&content)
+        {
+            debug!(tool = %recovered.name, "recovered tool call from assistant text");
+            tool_calls.push(ToolCall {
+                id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                name: recovered.name,
+                arguments: recovered.arguments,
+            });
+            content = recovered.remainder;
+        }
+
+        let mut finish_reason = match self.finish_reason.take() {
+            Some(reason) => Some(reason),
+            None if !tool_calls.is_empty() => Some("tool_calls".to_string()),
+            None if self.saw_data => Some("stop".to_string()),
+            None => None,
+        };
+        if !tool_calls.is_empty() && finish_reason.as_deref() != Some("length") {
+            finish_reason = Some("tool_calls".to_string());
         }
 
         ChatResponse {
@@ -806,5 +886,64 @@ mod tests {
             .ingest(r#"{"error":{"message":"bad key"}}"#, &mut events)
             .unwrap_err();
         assert!(err.to_string().contains("bad key"));
+    }
+
+    #[test]
+    fn maps_console_endpoints_to_their_go_gateway() {
+        assert_eq!(
+            opencode_go_endpoint("https://opencode.ai/inference/openai/v1").as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1")
+        );
+        assert_eq!(
+            opencode_go_endpoint("https://opencode.ai/zen/v1").as_deref(),
+            Some("https://opencode.ai/zen/go/v1")
+        );
+        assert_eq!(
+            opencode_go_endpoint("https://opencode.ai/inference/go/openai/v1"),
+            None
+        );
+        assert_eq!(opencode_go_endpoint("https://api.openai.com/v1"), None);
+    }
+
+    #[test]
+    fn detects_go_only_payment_errors() {
+        assert!(opencode_go_only(
+            r#"{"error":{"message":"Insufficient balance. OpenCode Go covers only requests to the OpenCode Go provider."}}"#
+        ));
+        assert!(opencode_go_only("subscribe to OpenCode Go to keep going"));
+        assert!(!opencode_go_only("Insufficient balance. Top up credits."));
+    }
+
+    #[test]
+    fn recovers_tool_calls_written_into_content() {
+        let mut assembler = StreamAssembler::default();
+        let mut events = Vec::new();
+        let chunk = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>"
+                }
+            }]
+        });
+        assembler.ingest(&chunk.to_string(), &mut events).unwrap();
+        let response = assembler.response();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].name, "read_file");
+        assert_eq!(response.tool_calls[0].arguments, r#"{"path":"a.txt"}"#);
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        assert!(response.content.is_empty());
+    }
+
+    #[test]
+    fn does_not_mistake_ordinary_json_for_a_tool_call() {
+        let mut assembler = StreamAssembler::default();
+        let mut events = Vec::new();
+        let chunk = serde_json::json!({
+            "choices": [{"delta": {"content": "{\"name\":\"Alice\",\"arguments\":\"hi\"}"}}]
+        });
+        assembler.ingest(&chunk.to_string(), &mut events).unwrap();
+        let response = assembler.response();
+        assert!(response.tool_calls.is_empty());
+        assert!(response.content.contains("Alice"));
     }
 }

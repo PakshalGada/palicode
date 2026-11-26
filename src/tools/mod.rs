@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod media;
 pub mod patch;
 pub mod process;
+pub mod repo_map;
 pub mod sandbox;
 pub mod search;
 pub mod shell;
@@ -26,7 +27,7 @@ pub mod web;
 #[cfg(windows)]
 pub mod winjob;
 
-use crate::config::{LspConfig, ToolsConfig, WebConfig};
+use crate::config::{LspConfig, ModelProfile, ToolsConfig, WebConfig};
 use crate::util::path::{display_path, resolve_path};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -80,6 +81,148 @@ pub struct ToolContext {
     pub agents: Arc<Mutex<crate::agents::AgentRegistry>>,
     /// Session todo list shared by `todo_write`, `todo_read`, and the TUI.
     pub todos: Arc<Mutex<Vec<todo::TodoItem>>>,
+    /// Optional live output channel installed by the TUI.
+    pub progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ToolProgress>>,
+    /// Per-call progress reporter installed by the agent executor.
+    pub progress: Option<Arc<ProgressReporter>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolProgress {
+    pub tool_id: String,
+    pub tail: String,
+}
+
+#[derive(Debug)]
+struct ProgressState {
+    last: Instant,
+    lines: std::collections::VecDeque<String>,
+    partial: String,
+    last_sent: String,
+}
+
+/// Throttled rolling tail of a running tool's output.
+#[derive(Debug)]
+pub struct ProgressReporter {
+    tx: tokio::sync::mpsc::UnboundedSender<ToolProgress>,
+    tool_id: String,
+    state: Mutex<ProgressState>,
+}
+
+impl ProgressReporter {
+    pub fn new(
+        tx: tokio::sync::mpsc::UnboundedSender<ToolProgress>,
+        tool_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            tx,
+            tool_id: tool_id.into(),
+            state: Mutex::new(ProgressState {
+                last: Instant::now() - Duration::from_secs(1),
+                lines: std::collections::VecDeque::new(),
+                partial: String::new(),
+                last_sent: String::new(),
+            }),
+        }
+    }
+
+    pub fn report(&self, stream: OutputStream, chunk: &str) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let text = strip_ansi(chunk);
+        let prefix = match stream {
+            OutputStream::Stdout => "",
+            OutputStream::Stderr => "! ",
+        };
+        for ch in text.chars() {
+            match ch {
+                '\n' | '\r' => {
+                    if !state.partial.is_empty() {
+                        let line = format!("{prefix}{}", state.partial.trim_end());
+                        push_line(&mut state, line);
+                        state.partial.clear();
+                    }
+                }
+                '\t' => state.partial.push_str("  "),
+                ch if !ch.is_control() => state.partial.push(ch),
+                _ => {}
+            }
+            if state.partial.chars().count() > 240 {
+                let line = format!("{prefix}{}", state.partial.trim_end());
+                push_line(&mut state, line);
+                state.partial.clear();
+            }
+        }
+        if state.last.elapsed() < Duration::from_millis(100) {
+            return;
+        }
+        let mut tail: Vec<&str> = state.lines.iter().map(String::as_str).collect();
+        if !state.partial.is_empty() {
+            tail.push(state.partial.trim_end());
+        }
+        let tail = tail.join("\n");
+        if tail.is_empty() || tail == state.last_sent {
+            return;
+        }
+        state.last = Instant::now();
+        state.last_sent = tail.clone();
+        let _ = self.tx.send(ToolProgress {
+            tool_id: self.tool_id.clone(),
+            tail,
+        });
+    }
+}
+
+fn push_line(state: &mut ProgressState, line: String) {
+    if line.trim().is_empty() {
+        return;
+    }
+    state.lines.push_back(line);
+    while state.lines.len() > 8 {
+        state.lines.pop_front();
+    }
+}
+
+/// Remove ANSI escape sequences from streamed tool output.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -188,6 +331,8 @@ impl ToolContext {
             skills,
             agents,
             todos: Arc::new(Mutex::new(Vec::new())),
+            progress_tx: None,
+            progress: None,
         })
     }
 
@@ -428,7 +573,73 @@ pub struct ToolRegistry {
     tools: BTreeMap<&'static str, Arc<dyn Tool>>,
 }
 
+/// Tools exposed to unknown/self-hosted models. Twelve entries is deliberate:
+/// small models choose more reliably from a short list.
+pub const CORE_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "list_dir",
+    "grep",
+    "glob",
+    "run_shell",
+    "test_runner",
+    "todo_write",
+    "repo_map",
+    "ask_user",
+];
+
+/// The smallest set, for local runtimes with small context windows.
+pub const LOCAL_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "list_dir",
+    "grep",
+    "glob",
+    "run_shell",
+    "test_runner",
+    "todo_write",
+    "repo_map",
+];
+
+/// Read cap for local profiles (lines per `read_file`).
+pub const LOCAL_MAX_READ_LINES: usize = 400;
+/// Output cap for local profiles (bytes per tool result).
+pub const LOCAL_MAX_OUTPUT_BYTES: usize = 16_000;
+
 impl ToolRegistry {
+    /// Restrict the registry to the tool set for `profile`.
+    pub fn for_profile(&self, profile: ModelProfile) -> Self {
+        match profile {
+            ModelProfile::Core => self.restrict(CORE_TOOLS),
+            ModelProfile::Local => self.restrict(LOCAL_TOOLS),
+            // `Auto` is resolved before this point; treat an unresolved value
+            // as unrestricted rather than silently hiding tools.
+            ModelProfile::Auto | ModelProfile::Full => self.clone(),
+        }
+    }
+
+    fn restrict(&self, allowed: &[&str]) -> Self {
+        let tools = self
+            .tools
+            .iter()
+            .filter(|(name, _)| allowed.contains(name))
+            .map(|(name, tool)| (*name, Arc::clone(tool)))
+            .collect();
+        Self { tools }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
     /// Registry with every built-in tool.
     #[cfg(test)]
     pub fn with_defaults() -> Self {
@@ -491,6 +702,7 @@ impl ToolRegistry {
         registry.register(task::TaskDagTool);
         registry.register(todo::TodoWrite);
         registry.register(todo::TodoRead);
+        registry.register(repo_map::RepoMapTool);
         let plugins = crate::plugins::PluginRegistry::load(cwd, config.project_trusted);
         for runtime in plugins.runtimes() {
             for spec in runtime.tools().to_vec() {
@@ -851,6 +1063,29 @@ mod tests {
         assert!(!names.contains(&"web_search"));
     }
 
+    #[test]
+    fn profiles_narrow_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::for_config_at(&crate::config::Config::default(), dir.path());
+        let full = registry.for_profile(ModelProfile::Full);
+        assert_eq!(full.len(), registry.len());
+
+        let core = registry.for_profile(ModelProfile::Core);
+        assert!(core.len() <= 12);
+        for name in core.names() {
+            assert!(CORE_TOOLS.contains(&name), "{name} is not a core tool");
+        }
+
+        let local = registry.for_profile(ModelProfile::Local);
+        assert!(local.len() <= 12);
+        assert_eq!(local.len(), LOCAL_TOOLS.len());
+        for name in local.names() {
+            assert!(LOCAL_TOOLS.contains(&name), "{name} is not a local tool");
+        }
+        assert!(local.get("task").is_none());
+        assert!(local.get("git_status").is_none());
+    }
+
     #[tokio::test]
     async fn registry_attaches_output_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -1032,6 +1267,55 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "formatted"
+        );
+    }
+    #[test]
+    fn progress_reporter_streams_a_throttled_tail() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reporter = ProgressReporter::new(tx, "call-1");
+        reporter.report(OutputStream::Stdout, "one\ntwo\n");
+        let first = rx.try_recv().expect("first report");
+        assert_eq!(first.tool_id, "call-1");
+        assert!(first.tail.contains("one"));
+        assert!(first.tail.contains("two"));
+        reporter.report(OutputStream::Stderr, "boom\n");
+        assert!(rx.try_recv().is_err(), "reports are throttled");
+    }
+
+    #[test]
+    fn strip_ansi_removes_escape_sequences() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi("a\x1b]0;title\x07b"), "ab");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_streams_progress_through_the_context_reporter() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config::default();
+        let registry = ToolRegistry::for_config(&config);
+        let mut ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.progress_tx = Some(tx);
+        let mut call_ctx = ctx.clone();
+        call_ctx.progress = Some(Arc::new(ProgressReporter::new(
+            call_ctx.progress_tx.clone().unwrap(),
+            "call-9",
+        )));
+        registry
+            .execute(
+                "run_shell",
+                serde_json::json!({"command": "echo first; sleep 0.2; echo second"}),
+                &call_ctx,
+            )
+            .await
+            .unwrap();
+        let mut tails = Vec::new();
+        while let Ok(progress) = rx.try_recv() {
+            tails.push(progress.tail);
+        }
+        assert!(
+            tails.iter().any(|tail| tail.contains("first")),
+            "no live tail: {tails:?}"
         );
     }
 }

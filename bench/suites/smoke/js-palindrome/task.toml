@@ -1,0 +1,6 @@
+id = "js-palindrome"
+description = "Return true when the alphanumeric characters of `text` form a palindrome, ignoring case. Do not modify the test file. Run `node --test` to verify."
+fixture = "fixture"
+command = "node --test"
+timeout_secs = 180
+language = "js"

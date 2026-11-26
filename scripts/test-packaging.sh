@@ -42,10 +42,10 @@ echo "== npm package =="
 mkdir -p "$TMP/npm"
 "$ROOT/scripts/package-npm.sh" 0.6.3 "$TMP/npm"
 TARBALL="$(ls "$TMP"/npm/*.tgz | head -1)"
-for file in package/install.js package/bin/palicode.js package/README.md package/package.json; do
+for file in package/install.js package/bin/palicode.js package/bin/palicode-index.js package/README.md package/package.json; do
   if ! tar -tzf "$TARBALL" | grep -qx "$file"; then
     echo "error: npm tarball missing $file" >&2
     exit 1
   fi
 done
-echo "npm tarball contains install.js, bin wrapper, README, and package.json"
+echo "npm tarball contains install.js, both bin wrappers, README, and package.json"

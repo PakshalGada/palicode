@@ -15,10 +15,11 @@ use crate::tools::ToolContext;
 use crate::ui::agents::AgentPane;
 use crate::ui::chat::{ChatItem, ChatState, ReplyStats, ToolLogEntry};
 use crate::ui::diff::DiffPane;
+use crate::ui::math::MathEngine;
 use crate::ui::plan::PlanPane;
 use crate::ui::theme::{SyntaxEngine, Theme};
 use crate::ui::util::{TextInput, display_width, popup_rect, slice_chars, spinner, truncate_chars};
-use crate::ui::worker::{AgentCommand, UiMessage};
+use crate::ui::worker::{AgentCommand, ModelGroup, UiMessage};
 use crate::util::text::one_line;
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -217,11 +218,28 @@ struct TaskListState {
     selected: usize,
 }
 
+#[derive(Clone)]
 struct SessionMeta {
     id: String,
     title: String,
     turns: usize,
     updated: i64,
+    status: String,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedPrompt {
+    text: String,
+    queued_at: i64,
+}
+
+struct SessionListState {
+    selected: usize,
+    filter: TextInput,
+}
+
+struct RailState {
+    tab: usize,
 }
 
 struct SessionUiState {
@@ -234,6 +252,8 @@ struct SessionUiState {
     tokens_out: u64,
     cache_read: u64,
     cache_write: u64,
+    draft: String,
+    queue: Vec<QueuedPrompt>,
 }
 
 impl Default for SessionUiState {
@@ -248,6 +268,8 @@ impl Default for SessionUiState {
             tokens_out: 0,
             cache_read: 0,
             cache_write: 0,
+            draft: String::new(),
+            queue: Vec::new(),
         }
     }
 }
@@ -313,6 +335,8 @@ enum Overlay {
     Permissions { text: String, scroll: u16 },
     Mentions(MentionState),
     Commands(CommandState),
+    Sessions(SessionListState),
+    Rail(RailState),
 }
 
 struct Toast {
@@ -324,6 +348,7 @@ struct Toast {
 pub struct App {
     theme: Theme,
     syntax: SyntaxEngine,
+    math: MathEngine,
     focus: Focus,
     main_view: MainView,
     session_cursor: usize,
@@ -336,6 +361,8 @@ pub struct App {
     diff: DiffPane,
     agents: AgentPane,
     input: TextInput,
+    queue: std::collections::VecDeque<QueuedPrompt>,
+    last_prompt: Option<String>,
     prompt_history: Vec<String>,
     history_cursor: Option<usize>,
     pastes: Vec<String>,
@@ -368,7 +395,10 @@ pub struct App {
     session_states: HashMap<String, SessionUiState>,
     layout: LayoutAreas,
     turn_started: Option<Instant>,
+    turn_tools: usize,
+    turn_files: usize,
     last_draw: Instant,
+    last_input: Instant,
     busy: bool,
     should_quit: bool,
     dirty: bool,
@@ -376,6 +406,10 @@ pub struct App {
     status_text: String,
     show_sidebar: bool,
     show_rail: bool,
+    pending_hydration: bool,
+    connecting: bool,
+    cached_groups: Option<Vec<ModelGroup>>,
+    hud: bool,
 }
 
 impl App {
@@ -391,7 +425,16 @@ impl App {
         agent_tx: UnboundedSender<AgentCommand>,
         ui_rx: UnboundedReceiver<UiMessage>,
     ) -> Self {
-        let theme = Theme::from_name(&config.general.theme);
+        let mut theme = Theme::from_name(&config.general.theme);
+        if config.tui.color == crate::config::ColorMode::Never
+            || std::env::var_os("NO_COLOR").is_some()
+        {
+            theme = match theme.mode {
+                crate::ui::theme::ThemeMode::Dark => Theme::dark(),
+                crate::ui::theme::ThemeMode::Light => Theme::light(),
+            };
+        }
+        let tool_tail_lines = config.tui.tool_tail_lines as usize;
         let mode = config.general.approval_mode;
         let effort = config.general.reasoning_effort.clone();
         let mut session_meta: Vec<SessionMeta> = bootstrap
@@ -402,6 +445,7 @@ impl App {
                 title: session.title.clone(),
                 turns: session.turns,
                 updated: session.updated_at,
+                status: session.status.clone(),
             })
             .collect();
         if session_meta.is_empty() {
@@ -410,6 +454,7 @@ impl App {
                 title: "New session".to_string(),
                 turns: 0,
                 updated: now_epoch(),
+                status: SESSION_ACTIVE.to_string(),
             });
         }
         if !session_meta
@@ -421,6 +466,7 @@ impl App {
                 title: "Session".to_string(),
                 turns: 0,
                 updated: now_epoch(),
+                status: SESSION_ACTIVE.to_string(),
             });
         }
         let current_session = bootstrap.session_id.clone();
@@ -434,10 +480,11 @@ impl App {
         let custom_commands =
             crate::commands::CommandRegistry::load(&ctx.cwd, config.project_trusted);
         let skills = crate::skills::SkillRegistry::load(&ctx.cwd, config.project_trusted);
-        let mention_files = mention_index(&ctx.cwd);
+        let mention_files = crate::context::mention::load_cached(&ctx.cwd).unwrap_or_default();
         let mut app = Self {
             theme,
             syntax: SyntaxEngine::new(),
+            math: MathEngine::new(config.tui.math),
             focus: Focus::Chat,
             main_view: MainView::Chat,
             session_cursor: session_meta
@@ -453,6 +500,8 @@ impl App {
             diff: DiffPane::new(),
             agents: AgentPane::new(),
             input: TextInput::new(),
+            queue: std::collections::VecDeque::new(),
+            last_prompt: None,
             prompt_history: Vec::new(),
             history_cursor: None,
             pastes: Vec::new(),
@@ -485,7 +534,10 @@ impl App {
             session_states: HashMap::new(),
             layout: LayoutAreas::default(),
             turn_started: None,
+            turn_tools: 0,
+            turn_files: 0,
             last_draw: Instant::now(),
+            last_input: Instant::now(),
             busy: false,
             should_quit: false,
             dirty: true,
@@ -493,14 +545,21 @@ impl App {
             status_text: "ready".to_string(),
             show_sidebar: true,
             show_rail: true,
+            pending_hydration: false,
+            connecting: false,
+            cached_groups: None,
+            hud: false,
         };
-        app.chat.push_info(format!(
-            "palicode {} · {} / {} · mode {}",
-            env!("CARGO_PKG_VERSION"),
-            app.provider,
-            app.model,
-            app.mode
-        ));
+        let classic_layout = app.config.tui.layout == crate::config::LayoutMode::Panes;
+        if classic_layout {
+            app.chat.push_info(format!(
+                "palicode {} · {} / {} · mode {}",
+                env!("CARGO_PKG_VERSION"),
+                app.provider,
+                app.model,
+                app.mode
+            ));
+        }
         let stored_todos = app
             .store
             .as_ref()
@@ -511,8 +570,11 @@ impl App {
         {
             *todos = stored_todos;
         }
-        app.chat
-            .push_info("Esc: normal · i/Enter: type · Ctrl+K: palette · Tab: panes · /plan <task>");
+        if classic_layout {
+            app.chat.push_info(
+                "Esc: normal · i/Enter: type · Ctrl+K: palette · Tab: panes · /plan <task>",
+            );
+        }
         if !app.config_path.is_file() {
             app.chat.push_info(format!(
                 "No config at {} — using defaults. Run `palicode config --init` to create one.",
@@ -524,16 +586,28 @@ impl App {
                 "Recovered interrupted session: {recovered} (press s to switch)"
             ));
         }
+        app.chat.tail_lines = tool_tail_lines;
+        app.chat.code_wrap = app.config.tui.code_wrap;
         app
     }
 
     pub async fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         self.send(AgentCommand::RefreshStatusLine);
         let mut events = EventStream::new();
-        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        let mut ticker = tokio::time::interval(Duration::from_millis(33));
+        let mut painted = false;
         loop {
-            if self.dirty && (!self.busy || self.last_draw.elapsed() >= Duration::from_millis(33)) {
+            // Streaming tokens redraw at 30 fps; input echo and terminal
+            // resizes still get 60 fps so typing never feels laggy.
+            let settling = self.last_input.elapsed() > Duration::from_millis(150);
+            let budget = if self.busy && settling { 33 } else { 16 };
+            if self.dirty && self.last_draw.elapsed() >= Duration::from_millis(budget) {
+                let _timing = crate::trace::frame();
                 terminal.draw(|frame| self.draw(frame))?;
+                if !painted {
+                    painted = true;
+                    crate::trace::mark("startup:first_paint");
+                }
                 self.last_draw = Instant::now();
                 self.dirty = false;
             }
@@ -574,7 +648,9 @@ impl App {
 
     fn on_tick(&mut self) {
         self.spinner = self.spinner.wrapping_add(1);
-        self.marquee_tick = self.marquee_tick.wrapping_add(1);
+        if self.spinner.is_multiple_of(3) {
+            self.marquee_tick = self.marquee_tick.wrapping_add(1);
+        }
         if let Some(toast) = &self.toast
             && toast.expires <= Instant::now()
         {
@@ -740,6 +816,7 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) {
+        self.last_input = Instant::now();
         if self.approval.is_some() || self.question.is_some() {
             return;
         }
@@ -776,12 +853,19 @@ impl App {
                     state.input.insert(ch);
                 }
             }
+            Some(Overlay::Sessions(state)) => {
+                for ch in chat_paste.chars() {
+                    state.filter.insert(ch);
+                }
+                state.selected = 0;
+            }
             Some(Overlay::Help)
             | Some(Overlay::Tools(_))
             | Some(Overlay::Tasks(_))
             | Some(Overlay::Permissions { .. })
             | Some(Overlay::Mentions(_))
-            | Some(Overlay::Commands(_)) => {}
+            | Some(Overlay::Commands(_))
+            | Some(Overlay::Rail(_)) => {}
             None => {
                 if self.focus == Focus::Chat && self.chat_insert {
                     if text.contains('\n') || text.len() > 500 {
@@ -803,6 +887,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        self.last_input = Instant::now();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -834,7 +919,52 @@ impl App {
             return;
         }
 
+        if key.code == KeyCode::F(12) {
+            self.hud = !self.hud;
+            self.dirty = true;
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('o')
+            && self.overlay.is_none()
+            && self.approval.is_none()
+            && self.question.is_none()
+        {
+            let expand = !self.tools.iter().all(|tool| tool.expanded);
+            for tool in &mut self.tools {
+                tool.expanded = expand;
+            }
+            self.chat.invalidate_transcript();
+            self.notify(
+                if expand {
+                    "Tool cards expanded"
+                } else {
+                    "Tool cards collapsed"
+                },
+                self.theme.palette.dim,
+            );
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            if let Some(queued) = self.queue.pop_back() {
+                self.notify(
+                    format!(
+                        "Removed queued prompt: {}",
+                        truncate_chars(&queued.text, 40)
+                    ),
+                    self.theme.palette.warning,
+                );
+            }
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+            if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                self.open_session_list();
+                return;
+            }
             self.show_sidebar = !self.show_sidebar;
             self.notify(
                 if self.show_sidebar {
@@ -848,6 +978,10 @@ impl App {
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('e') {
+            if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                self.open_rail(0);
+                return;
+            }
             self.show_rail = !self.show_rail;
             self.notify(
                 if self.show_rail {
@@ -893,7 +1027,27 @@ impl App {
             return;
         }
 
+        if self.config.tui.layout == crate::config::LayoutMode::Focus
+            && self.main_view == MainView::Diff
+        {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('c')) {
+                self.main_view = MainView::Chat;
+                self.dirty = true;
+                return;
+            }
+            self.handle_diff_key(key);
+            return;
+        }
+
         if key.code == KeyCode::Tab {
+            if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                self.main_view = match self.main_view {
+                    MainView::Chat => MainView::Diff,
+                    MainView::Diff => MainView::Chat,
+                };
+                self.dirty = true;
+                return;
+            }
             let mut next = self.focus.next();
             if next == Focus::Plan && !self.plan_visible() {
                 next = next.next();
@@ -902,6 +1056,14 @@ impl App {
             return;
         }
         if key.code == KeyCode::BackTab {
+            if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                self.main_view = match self.main_view {
+                    MainView::Chat => MainView::Diff,
+                    MainView::Diff => MainView::Chat,
+                };
+                self.dirty = true;
+                return;
+            }
             let mut previous = self.focus.previous();
             if previous == Focus::Plan && !self.plan_visible() {
                 previous = previous.previous();
@@ -1032,7 +1194,9 @@ impl App {
                 return;
             }
             KeyCode::Char('p') => {
-                if self.plan_visible() {
+                if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                    self.open_rail(0);
+                } else if self.plan_visible() {
                     self.focus_pane(Focus::Plan, false);
                 } else {
                     self.notify("No plan yet — use /plan <task>", self.theme.palette.warning);
@@ -1052,7 +1216,11 @@ impl App {
                 return;
             }
             KeyCode::Char('s') => {
-                self.focus_sessions();
+                if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                    self.open_session_list();
+                } else {
+                    self.focus_sessions();
+                }
                 return;
             }
             KeyCode::Char('T') => {
@@ -1118,6 +1286,25 @@ impl App {
                     },
                     self.theme.palette.accent,
                 );
+            }
+            KeyCode::Char('o') => {
+                if let Some(tool) = self.tools.last_mut() {
+                    tool.expanded = !tool.expanded;
+                    self.chat.invalidate_transcript();
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(prompt) = self.last_prompt.clone() {
+                    self.input.set(prompt);
+                    self.submit_input();
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(text) = self.chat.last_error().map(str::to_string) {
+                    self.copy_text(&text);
+                } else {
+                    self.notify("Nothing to copy", self.theme.palette.warning);
+                }
             }
             _ => {}
         }
@@ -1367,6 +1554,8 @@ impl App {
         let mut mention_accept: Option<MentionState> = None;
         let mut command_accept: Option<CommandState> = None;
         let mut command_space = false;
+        let mut switch_to: Option<String> = None;
+        let mut delete_target: Option<String> = None;
 
         match &mut overlay {
             Overlay::Help => {
@@ -1450,6 +1639,56 @@ impl App {
                     state.query.push(ch);
                     state.entries = self.filtered_commands(&state.query);
                     state.selected = 0;
+                }
+                _ => {}
+            },
+            Overlay::Sessions(state) => {
+                let entries = self.filtered_sessions(&state.filter.value());
+                match key.code {
+                    KeyCode::Up => {
+                        state.selected = state.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if !entries.is_empty() {
+                            state.selected = (state.selected + 1).min(entries.len() - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        switch_to = entries.get(state.selected).map(|meta| meta.id.clone());
+                        close = true;
+                    }
+                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        delete_target = entries.get(state.selected).map(|meta| meta.id.clone());
+                        close = true;
+                    }
+                    KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.overlay = None;
+                        self.new_session();
+                        return;
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        state.filter.insert(ch);
+                        state.selected = 0;
+                    }
+                    KeyCode::Backspace => {
+                        state.filter.backspace();
+                        state.selected = 0;
+                    }
+                    KeyCode::Delete => state.filter.delete(),
+                    KeyCode::Left => state.filter.left(),
+                    KeyCode::Right => state.filter.right(),
+                    KeyCode::Home => state.filter.home(),
+                    KeyCode::End => state.filter.end(),
+                    _ => {}
+                }
+            }
+            Overlay::Rail(state) => match key.code {
+                KeyCode::Tab | KeyCode::Char(']') => state.tab = (state.tab + 1) % 4,
+                KeyCode::BackTab | KeyCode::Char('[') => {
+                    state.tab = (state.tab + 3) % 4;
                 }
                 _ => {}
             },
@@ -1673,6 +1912,12 @@ impl App {
                 self.input.insert(' ');
             }
         }
+        if let Some(id) = switch_to {
+            self.switch_session(id);
+        }
+        if let Some(id) = delete_target {
+            self.delete_session(id);
+        }
         if let Some(action) = action {
             self.perform_action(action);
         }
@@ -1879,7 +2124,32 @@ impl App {
         if value.is_empty() {
             return;
         }
+        if self.pending_hydration {
+            self.input.set(value);
+            self.notify("Restoring session… one moment", self.theme.palette.warning);
+            return;
+        }
         if self.busy {
+            if value.starts_with('/') || value.starts_with('!') {
+                self.input.set(value);
+                self.notify(
+                    "Commands are unavailable while a turn is running",
+                    self.theme.palette.warning,
+                );
+                return;
+            }
+            if self.config.tui.queue {
+                self.queue.push_back(QueuedPrompt {
+                    text: value,
+                    queued_at: now_epoch(),
+                });
+                self.status_text = format!("{} queued", self.queue.len());
+                self.notify(
+                    format!("Queued — {} waiting", self.queue.len()),
+                    self.theme.palette.accent,
+                );
+                return;
+            }
             self.input.set(value);
             self.notify(
                 "Wait for the current turn to finish",
@@ -1887,6 +2157,7 @@ impl App {
             );
             return;
         }
+        self.last_prompt = Some(value.clone());
 
         if let Some(command) = value.strip_prefix('!') {
             if command.trim().is_empty() {
@@ -1898,6 +2169,8 @@ impl App {
             self.chat_insert = false;
             self.busy = true;
             self.turn_started = Some(Instant::now());
+            self.turn_tools = 0;
+            self.turn_files = 0;
             self.status_text = "running shell".to_string();
             self.send(AgentCommand::LocalShell(command.trim().to_string()));
             return;
@@ -2054,6 +2327,7 @@ impl App {
                         title: fork.title.clone(),
                         turns: fork.turns,
                         updated: fork.updated_at,
+                        status: fork.status.clone(),
                     };
                     self.session_meta.push(meta);
                     self.switch_session(fork.id);
@@ -2310,6 +2584,8 @@ impl App {
             self.chat_insert = false;
             self.busy = true;
             self.turn_started = Some(Instant::now());
+            self.turn_tools = 0;
+            self.turn_files = 0;
             self.status_text = "thinking".to_string();
             self.send(AgentCommand::RunSkill { name, arguments });
             return;
@@ -2321,6 +2597,8 @@ impl App {
             self.chat_insert = false;
             self.busy = true;
             self.turn_started = Some(Instant::now());
+            self.turn_tools = 0;
+            self.turn_files = 0;
             self.status_text = "thinking".to_string();
             self.send(AgentCommand::RunCustom { name, arguments });
             return;
@@ -2338,6 +2616,8 @@ impl App {
         self.chat_insert = false;
         self.busy = true;
         self.turn_started = Some(Instant::now());
+        self.turn_tools = 0;
+        self.turn_files = 0;
         self.status_text = "thinking".to_string();
         self.send(AgentCommand::Submit(value));
     }
@@ -2359,6 +2639,8 @@ impl App {
         self.focus_pane(Focus::Plan, false);
         self.busy = true;
         self.turn_started = Some(Instant::now());
+        self.turn_tools = 0;
+        self.turn_files = 0;
         self.chat.push_user(format!("/plan {task}"));
         self.chat.push_info("Planning…");
         self.status_text = "planning".to_string();
@@ -2386,6 +2668,8 @@ impl App {
         self.plan.review = false;
         self.busy = true;
         self.turn_started = Some(Instant::now());
+        self.turn_tools = 0;
+        self.turn_files = 0;
         self.focus_pane(Focus::Chat, false);
         self.chat
             .push_info(format!("Executing {} plan step(s)…", selected.len()));
@@ -2476,16 +2760,22 @@ impl App {
             );
             return;
         }
+        let cached = self.cached_groups.clone();
         self.overlay = Some(Overlay::Models(ModelPicker {
             entries: Vec::new(),
             errors: Vec::new(),
             input: TextInput::new(),
             selected: 0,
-            loading: true,
+            loading: cached.is_none(),
             current_provider: self.provider.clone(),
             current_model: self.model.clone(),
         }));
-        self.send(AgentCommand::ListAllModels);
+        match cached {
+            Some(groups) => {
+                self.apply_model_groups(self.provider.clone(), self.model.clone(), groups);
+            }
+            None => self.send(AgentCommand::ListAllModels),
+        }
     }
 
     fn open_palette(&mut self) {
@@ -2493,6 +2783,22 @@ impl App {
             input: TextInput::new(),
             selected: 0,
         }));
+    }
+
+    fn open_session_list(&mut self) {
+        let selected = self
+            .session_meta
+            .iter()
+            .position(|meta| meta.id == self.current_session)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Sessions(SessionListState {
+            selected,
+            filter: TextInput::new(),
+        }));
+    }
+
+    fn open_rail(&mut self, tab: usize) {
+        self.overlay = Some(Overlay::Rail(RailState { tab: tab.min(3) }));
     }
 
     fn open_tools(&mut self) {
@@ -2775,6 +3081,8 @@ impl App {
             tokens_out: self.tokens_out,
             cache_read: self.cache_read,
             cache_write: self.cache_write,
+            draft: self.input.take(),
+            queue: self.queue.iter().cloned().collect(),
         };
         self.session_states
             .insert(self.current_session.clone(), state);
@@ -2790,6 +3098,10 @@ impl App {
         self.tokens_out = state.tokens_out;
         self.cache_read = state.cache_read;
         self.cache_write = state.cache_write;
+        self.input.set(state.draft);
+        self.queue = state.queue.into_iter().collect();
+        self.chat.tail_lines = self.config.tui.tool_tail_lines as usize;
+        self.chat.code_wrap = self.config.tui.code_wrap;
     }
 
     fn new_session(&mut self) {
@@ -2827,6 +3139,7 @@ impl App {
             title: "New session".to_string(),
             turns: 0,
             updated: now,
+            status: SESSION_ACTIVE.to_string(),
         });
         self.session_cursor = self.session_meta.len() - 1;
         if let Ok(mut todos) = self.ctx.todos.lock() {
@@ -2892,6 +3205,8 @@ impl App {
                     tokens_out: 0,
                     cache_read: 0,
                     cache_write: 0,
+                    draft: String::new(),
+                    queue: Vec::new(),
                 },
             );
         }
@@ -2911,7 +3226,6 @@ impl App {
         }
         let state = self.session_states.remove(&id).unwrap_or_default();
         self.install_ui_state(state);
-        self.input.clear();
         self.hovered_session = None;
         self.send(AgentCommand::SwitchSession(id));
         if let Some(meta) = self
@@ -3007,7 +3321,22 @@ impl App {
             Action::Sessions => self.focus_sessions(),
             Action::NewSession => self.new_session(),
             Action::Tasks => self.open_tasks(),
-            Action::Focus(focus) => self.focus_pane(focus, focus == Focus::Chat),
+            Action::Focus(focus) => {
+                if self.config.tui.layout == crate::config::LayoutMode::Focus {
+                    match focus {
+                        Focus::Sessions => self.open_session_list(),
+                        Focus::Plan => self.open_rail(0),
+                        Focus::Agents => self.open_rail(2),
+                        Focus::Diff => self.main_view = MainView::Diff,
+                        Focus::Chat => {
+                            self.main_view = MainView::Chat;
+                            self.focus_pane(Focus::Chat, true);
+                        }
+                    }
+                } else {
+                    self.focus_pane(focus, focus == Focus::Chat);
+                }
+            }
             Action::ToolLog => self.open_tools(),
             Action::ToggleDiffMode => {
                 self.diff.toggle_mode();
@@ -3117,6 +3446,17 @@ impl App {
         self.interrupt = token;
     }
 
+    /// True while persisted history is loading in the background.
+    pub fn set_pending_hydration(&mut self, pending: bool) {
+        self.pending_hydration = pending;
+    }
+
+    /// Show a quiet "connecting…" hint in the footer until the provider probe
+    /// finishes.
+    pub fn set_connecting(&mut self, connecting: bool) {
+        self.connecting = connecting;
+    }
+
     fn send(&self, command: AgentCommand) {
         let _ = self.agent_tx.send(command);
     }
@@ -3129,6 +3469,19 @@ impl App {
         let _ = stdout.write_all(b"\x1b]9;palicode needs attention\x07");
         let _ = stdout.write_all(b"\x07");
         let _ = stdout.flush();
+    }
+
+    fn copy_text(&mut self, text: &str) {
+        use std::io::Write;
+        let encoded = crate::util::text::base64_encode(text.as_bytes());
+        let sequence = format!("\x1b]52;c;{encoded}\x07");
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(sequence.as_bytes());
+        let _ = stdout.flush();
+        self.notify(
+            "Copied with OSC 52 (terminal permitting)",
+            self.theme.palette.success,
+        );
     }
 
     fn notify(&mut self, text: impl Into<String>, color: Color) {
@@ -3145,6 +3498,48 @@ impl App {
         self.chat.push_error(&text);
         self.status_text = "error".to_string();
         self.notify(text, self.theme.palette.error);
+    }
+
+    fn apply_model_groups(
+        &mut self,
+        current_provider: String,
+        current_model: String,
+        groups: Vec<ModelGroup>,
+    ) {
+        let mut entries = Vec::new();
+        let mut errors = Vec::new();
+        for group in groups {
+            if let Some(error) = &group.error {
+                errors.push(format!("{}: {error}", group.provider));
+            }
+            if !group.has_credentials && group.error.is_none() {
+                errors.push(format!(
+                    "{}: no API key (models listed; chat needs a key)",
+                    group.provider
+                ));
+            }
+            for model in group.models {
+                entries.push(ModelChoice {
+                    current: group.provider == current_provider && model == current_model,
+                    provider: group.provider.clone(),
+                    model,
+                    needs_key: !group.has_credentials,
+                });
+            }
+        }
+        entries.sort_by(|left, right| {
+            left.provider
+                .cmp(&right.provider)
+                .then_with(|| left.model.cmp(&right.model))
+        });
+        if let Some(Overlay::Models(picker)) = &mut self.overlay {
+            picker.entries = entries;
+            picker.errors = errors;
+            picker.loading = false;
+            picker.selected = 0;
+            picker.current_provider = current_provider;
+            picker.current_model = current_model;
+        }
     }
 
     fn on_ui_message(&mut self, message: UiMessage) {
@@ -3182,40 +3577,58 @@ impl App {
                 current_model,
                 groups,
             } => {
-                let mut entries = Vec::new();
-                let mut errors = Vec::new();
-                for group in groups {
-                    if let Some(error) = &group.error {
-                        errors.push(format!("{}: {error}", group.provider));
-                    }
-                    if !group.has_credentials && group.error.is_none() {
-                        errors.push(format!(
-                            "{}: no API key (models listed; chat needs a key)",
-                            group.provider
-                        ));
-                    }
-                    for model in group.models {
-                        entries.push(ModelChoice {
-                            current: group.provider == current_provider && model == current_model,
-                            provider: group.provider.clone(),
-                            model,
-                            needs_key: !group.has_credentials,
-                        });
-                    }
+                self.apply_model_groups(current_provider, current_model, groups);
+            }
+            UiMessage::ModelsLoaded {
+                provider,
+                model,
+                groups,
+            } => {
+                self.connecting = false;
+                let connection_error = groups
+                    .iter()
+                    .find(|group| group.provider == provider)
+                    .and_then(|group| group.error.clone());
+                let open = matches!(self.overlay, Some(Overlay::Models(_)));
+                self.cached_groups = Some(groups.clone());
+                if open {
+                    self.apply_model_groups(provider.clone(), model, groups);
                 }
-                entries.sort_by(|left, right| {
-                    left.provider
-                        .cmp(&right.provider)
-                        .then_with(|| left.model.cmp(&right.model))
-                });
-                if let Some(Overlay::Models(picker)) = &mut self.overlay {
-                    picker.entries = entries;
-                    picker.errors = errors;
-                    picker.loading = false;
-                    picker.selected = 0;
-                    picker.current_provider = current_provider;
-                    picker.current_model = current_model;
+                if let Some(error) = connection_error {
+                    self.status_text = format!("{provider} unavailable: {error}");
                 }
+                self.dirty = true;
+            }
+            UiMessage::Hydrated {
+                messages,
+                plan,
+                recovered,
+            } => {
+                self.pending_hydration = false;
+                let (chat, tools) = ChatState::restore(&messages);
+                self.chat = chat;
+                self.tools = tools;
+                self.plan = PlanPane::new();
+                if let Some(plan) = plan {
+                    self.plan.set_plan(plan);
+                    self.plan.review = false;
+                    self.plan.running = false;
+                    self.plan.pending = false;
+                }
+                if let Some(recovered) = recovered {
+                    self.chat.push_info(format!(
+                        "Recovered interrupted session: {recovered} (press s to switch)"
+                    ));
+                }
+                self.dirty = true;
+            }
+            UiMessage::MentionsLoaded(files) => {
+                self.mention_files = files;
+                if let Some(Overlay::Mentions(state)) = &mut self.overlay {
+                    state.matches = filter_mentions(&self.mention_files, &state.query);
+                    state.selected = state.selected.min(state.matches.len().saturating_sub(1));
+                }
+                self.dirty = true;
             }
             UiMessage::ModelChanged { provider, model } => {
                 self.provider = provider;
@@ -3240,6 +3653,13 @@ impl App {
             }
             UiMessage::Status(text) => self.status_text = text,
             UiMessage::StatusLine(line) => self.status_line = line,
+            UiMessage::ToolProgress { id, tail } => {
+                if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
+                    tool.tail = tail;
+                    tool.touch();
+                    self.chat.invalidate_transcript();
+                }
+            }
             UiMessage::Error(text) => {
                 if let Some(Overlay::Models(picker)) = &mut self.overlay {
                     picker.loading = false;
@@ -3267,6 +3687,10 @@ impl App {
                     self.status_text = "ready".to_string();
                 }
                 self.send(AgentCommand::RefreshStatusLine);
+                if let Some(next) = self.queue.pop_front() {
+                    self.input.set(next.text);
+                    self.submit_input();
+                }
             }
             UiMessage::PlanFinished(outcome) => {
                 self.plan.finish();
@@ -3314,16 +3738,16 @@ impl App {
                 name,
                 arguments,
             } => {
-                self.tools.push(ToolLogEntry {
-                    id,
-                    name: name.clone(),
-                    arguments,
-                    output: String::new(),
-                    is_error: false,
-                    duration_ms: None,
-                    expanded: false,
-                });
+                self.tools
+                    .push(ToolLogEntry::new(id, name.clone(), arguments));
                 let index = self.tools.len() - 1;
+                self.turn_tools += 1;
+                if matches!(
+                    self.tools[index].summary.kind,
+                    crate::ui::tool_line::ToolKind::Edit | crate::ui::tool_line::ToolKind::Write
+                ) {
+                    self.turn_files += 1;
+                }
                 self.chat.push_tool(index);
                 self.chat.invalidate_transcript();
                 self.status_text = format!("tool: {name}");
@@ -3334,7 +3758,7 @@ impl App {
                 output,
                 is_error,
                 duration_ms,
-                ..
+                metadata,
             } => {
                 let index = self
                     .tools
@@ -3344,20 +3768,12 @@ impl App {
                 match index {
                     Some(index) => {
                         let tool = &mut self.tools[index];
-                        tool.output = output;
-                        tool.is_error = is_error;
-                        tool.duration_ms = Some(duration_ms);
+                        tool.finish(output, is_error, Some(duration_ms), metadata.exit_code);
                     }
                     None => {
-                        self.tools.push(ToolLogEntry {
-                            id,
-                            name: name.clone(),
-                            arguments: String::new(),
-                            output,
-                            is_error,
-                            duration_ms: Some(duration_ms),
-                            expanded: false,
-                        });
+                        let mut entry = ToolLogEntry::new(id, name.clone(), "");
+                        entry.finish(output, is_error, Some(duration_ms), metadata.exit_code);
+                        self.tools.push(entry);
                         let index = self.tools.len() - 1;
                         self.chat.push_tool(index);
                     }
@@ -3401,6 +3817,12 @@ impl App {
                     .streaming
                     .or_else(|| self.chat.last_assistant_index());
                 if let Some(index) = index {
+                    let clock = self
+                        .config
+                        .tui
+                        .timestamps
+                        .then(crate::util::text::clock_hhmm)
+                        .filter(|clock| !clock.is_empty());
                     self.chat.set_assistant_stats(
                         index,
                         ReplyStats {
@@ -3408,6 +3830,9 @@ impl App {
                             completion_tokens,
                             estimated,
                             model,
+                            clock,
+                            tools: self.turn_tools,
+                            files: self.turn_files,
                         },
                     );
                 }
@@ -3509,8 +3934,8 @@ impl App {
             area,
         );
 
-        if area.width < 60 || area.height < 16 {
-            let message = Paragraph::new("Terminal too small (minimum 60×16)")
+        if area.width < 50 || area.height < 14 {
+            let message = Paragraph::new("Terminal too small (minimum 50×14)")
                 .style(Style::default().fg(self.theme.palette.warning))
                 .alignment(ratatui::layout::Alignment::Center);
             let popup = popup_rect(area, 80, 20);
@@ -3519,6 +3944,127 @@ impl App {
             return;
         }
 
+        match self.config.tui.layout {
+            crate::config::LayoutMode::Focus => self.draw_focus(frame, area),
+            crate::config::LayoutMode::Panes => self.draw_panes(frame, area),
+        }
+        self.render_overlays(frame);
+        if self.hud {
+            self.render_hud(frame);
+        }
+    }
+
+    fn render_hud(&self, frame: &mut Frame) {
+        let snapshot = crate::trace::snapshot();
+        let viewport = frame.area();
+        let width = viewport.width.min(54);
+        let height = viewport.height.min(8);
+        if width < 20 || height < 6 {
+            return;
+        }
+        let rect = Rect::new(
+            viewport.x + viewport.width - width,
+            viewport.y,
+            width,
+            height,
+        );
+        let palette = self.theme.palette;
+        let lines = vec![
+            Line::from(Span::styled(
+                format!(" perf · up {:.0}ms ", snapshot.elapsed_ms),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    " frame {:.1}ms  p95 {:.1}  max {:.1}",
+                    snapshot.frame_last_ms, snapshot.frame_p95_ms, snapshot.frame_max_ms
+                ),
+                Style::default().fg(palette.fg),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    " lines {}  cache {:.0}%",
+                    snapshot.transcript_lines,
+                    snapshot.cache_hit_rate_percent()
+                ),
+                Style::default().fg(palette.fg),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    " db {:.2}ms  n={}  max {:.1}",
+                    snapshot.db_last_ms, snapshot.db_count, snapshot.db_max_ms
+                ),
+                Style::default().fg(palette.dim),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    " provider {:.0}ms  first {:.0}ms  n={}",
+                    snapshot.provider_last_ms,
+                    snapshot.provider_first_token_ms,
+                    snapshot.provider_count
+                ),
+                Style::default().fg(palette.dim),
+            )),
+        ];
+        frame.render_widget(Clear, rect);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(palette.border_focus))
+            .style(Style::default().bg(palette.bg))
+            .title(Span::styled(" F12 ", Style::default().fg(palette.dim)));
+        frame.render_widget(Paragraph::new(lines).block(block), rect);
+    }
+
+    fn render_overlays(&mut self, frame: &mut Frame) {
+        let overlay = self.overlay.take();
+        if let Some(overlay) = &overlay {
+            match overlay {
+                Overlay::Help => self.render_help(frame),
+                Overlay::Palette(state) => self.render_palette(frame, state),
+                Overlay::Models(picker) => self.render_models(frame, picker),
+                Overlay::Tools(state) => self.render_tools(frame, state),
+                Overlay::PlanEdit(state) => self.render_plan_edit(frame, state),
+                Overlay::Settings(state) => self.render_settings(frame, state),
+                Overlay::Tasks(state) => self.render_tasks(frame, state),
+                Overlay::Permissions { text, scroll } => {
+                    self.render_info(frame, "Permissions", text, *scroll)
+                }
+                Overlay::Mentions(state) => self.render_mentions(frame, state),
+                Overlay::Commands(state) => self.render_commands(frame, state),
+                Overlay::Sessions(state) => self.render_session_list(frame, state),
+                Overlay::Rail(state) => self.render_rail_overlay(frame, state),
+            }
+        }
+        self.overlay = overlay;
+        if self.approval.is_some() {
+            self.render_approval(frame);
+        }
+        if self.question.is_some() {
+            self.render_question(frame);
+        }
+    }
+
+    fn draw_focus(&mut self, frame: &mut Frame, area: Rect) {
+        let rows = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        self.render_header(frame, rows[0]);
+        match self.main_view {
+            MainView::Chat => self.render_focus_chat(frame, rows[1]),
+            MainView::Diff => {
+                self.layout.chat = rows[1];
+                self.render_diff(frame, rows[1]);
+            }
+        }
+        self.render_footer(frame, rows[2]);
+    }
+
+    fn draw_panes(&mut self, frame: &mut Frame, area: Rect) {
         let outer = Layout::vertical([Constraint::Min(10), Constraint::Length(1)]).split(area);
         let chrome = chrome_visibility(area.width, self.show_sidebar, self.show_rail);
         let sidebar_width = (area.width / 5).clamp(18, 32);
@@ -3633,29 +4179,550 @@ impl App {
             }
         }
         self.render_status(frame, outer[1]);
+    }
 
-        if let Some(overlay) = &self.overlay {
-            match overlay {
-                Overlay::Help => self.render_help(frame),
-                Overlay::Palette(state) => self.render_palette(frame, state),
-                Overlay::Models(picker) => self.render_models(frame, picker),
-                Overlay::Tools(state) => self.render_tools(frame, state),
-                Overlay::PlanEdit(state) => self.render_plan_edit(frame, state),
-                Overlay::Settings(state) => self.render_settings(frame, state),
-                Overlay::Tasks(state) => self.render_tasks(frame, state),
-                Overlay::Permissions { text, scroll } => {
-                    self.render_info(frame, "Permissions", text, *scroll)
-                }
-                Overlay::Mentions(state) => self.render_mentions(frame, state),
-                Overlay::Commands(state) => self.render_commands(frame, state),
+    fn render_header(&mut self, frame: &mut Frame, area: Rect) {
+        if area.height == 0 {
+            return;
+        }
+        let palette = self.theme.palette;
+        let project = self
+            .ctx
+            .cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.ctx.cwd.display().to_string());
+        let session = truncate_chars(&self.current_session_title(), 34);
+        let state = if self.busy {
+            format!(
+                "{} {} {}s",
+                self.spinner_glyph(),
+                self.status_verb(),
+                self.turn_started
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0)
+            )
+        } else {
+            "● idle".to_string()
+        };
+        let mut right = format!("{state}  {}", self.context_meter());
+        let cost = self.estimated_cost();
+        if cost > 0.0001 {
+            right = format!("{right}  ${cost:.2}");
+        }
+        right = format!("{right}  {} ", truncate_chars(&self.model, 24));
+
+        let left_full = if project == "palicode" {
+            format!(" palicode  ›  {session}")
+        } else {
+            format!(" palicode  ›  {project}  ›  {session}")
+        };
+        let left_short = format!(" palicode  ›  {session}");
+        let right_width = display_width(&right);
+        let left = if display_width(&left_full) + right_width + 2 <= area.width as usize {
+            left_full
+        } else if display_width(&left_short) + right_width + 2 <= area.width as usize {
+            left_short
+        } else {
+            " palicode".to_string()
+        };
+        let used = display_width(&left) + right_width;
+        let padding = (area.width as usize).saturating_sub(used);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    left,
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" ".repeat(padding)),
+                Span::styled(right, Style::default().fg(palette.dim)),
+            ])),
+            area,
+        );
+    }
+
+    fn render_footer(&mut self, frame: &mut Frame, area: Rect) {
+        let palette = self.theme.palette;
+        frame.render_widget(
+            Block::default().style(Style::default().bg(palette.status_bg)),
+            area,
+        );
+        let (mode, hints) = if self.main_view == MainView::Diff {
+            ("DIFF", "c chat · j/k hunk · a accept · x reject · ? help")
+        } else if self.chat_insert {
+            if self.busy {
+                ("INSERT", "esc stop · ⏎ queue · ^K commands")
+            } else {
+                (
+                    "INSERT",
+                    "⏎ send · ⇧⏎ newline · ^K commands · t tools · ^O expand · ? help",
+                )
             }
+        } else {
+            (
+                "NORMAL",
+                "i insert · tab views · d diff · s sessions · ? help",
+            )
+        };
+        let (message, message_style) = if let Some(toast) = &self.toast {
+            (
+                truncate_chars(&toast.text, area.width.saturating_sub(14) as usize),
+                Style::default().fg(toast.color),
+            )
+        } else {
+            (
+                truncate_chars(hints, area.width.saturating_sub(14) as usize),
+                Style::default().fg(palette.dim),
+            )
+        };
+        let mut spans = vec![
+            Span::styled(
+                format!(" {mode} "),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default()),
+            Span::styled(message, message_style),
+        ];
+        if self.busy {
+            spans.push(Span::styled(
+                format!(
+                    "  {} {}s ",
+                    self.spinner_glyph(),
+                    self.turn_started
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0)
+                ),
+                Style::default().fg(palette.accent),
+            ));
         }
+        if self.pending_hydration {
+            spans.push(Span::styled(
+                "  restoring session… ",
+                Style::default().fg(palette.warning),
+            ));
+        } else if self.connecting {
+            spans.push(Span::styled(
+                "  connecting… ",
+                Style::default().fg(palette.warning),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(palette.status_bg)),
+            area,
+        );
+    }
 
-        if self.approval.is_some() {
-            self.render_approval(frame);
+    fn spinner_glyph(&self) -> &'static str {
+        if self.config.tui.spinner == crate::config::SpinnerMode::None
+            || self.config.tui.motion == crate::config::MotionMode::Off
+        {
+            "●"
+        } else {
+            spinner(self.spinner / 3)
         }
-        if self.question.is_some() {
-            self.render_question(frame);
+    }
+
+    fn status_verb(&self) -> &'static str {
+        const VERBS: [&str; 10] = [
+            "Thinking",
+            "Pondering",
+            "Noodling",
+            "Brewing",
+            "Tracing",
+            "Sifting",
+            "Drafting",
+            "Compiling",
+            "Weighing",
+            "Charting",
+        ];
+        if self.config.tui.spinner == crate::config::SpinnerMode::None {
+            return "Working";
+        }
+        if self.config.tui.spinner == crate::config::SpinnerMode::Dots {
+            return "Working";
+        }
+        let slot = self
+            .turn_started
+            .map(|started| started.elapsed().as_secs() / 3)
+            .unwrap_or(0) as usize;
+        VERBS[slot % VERBS.len()]
+    }
+
+    fn context_percent(&self) -> u16 {
+        let used = self.tokens_in.saturating_add(self.tokens_out);
+        let window = crate::token::context_window_with_override(
+            &self.provider,
+            &self.model,
+            self.config.general.context_window,
+        );
+        used.saturating_mul(100)
+            .checked_div(window)
+            .unwrap_or(0)
+            .min(100) as u16
+    }
+
+    fn context_meter(&self) -> String {
+        let percent = self.context_percent();
+        let filled = (percent as usize).div_ceil(20);
+        let mut bar = String::new();
+        for index in 0..5 {
+            bar.push(if index < filled { '▰' } else { '▱' });
+        }
+        format!("{bar} {percent}%")
+    }
+
+    fn render_focus_chat(&mut self, frame: &mut Frame, area: Rect) {
+        let content = content_area(area, 100);
+        self.layout.chat = content;
+        self.layout.sessions = Rect::default();
+        self.layout.plan = Rect::default();
+        self.layout.todos = Rect::default();
+        self.layout.agents = Rect::default();
+        self.layout.new_session = Rect::default();
+        self.layout.status = Rect::default();
+        if !self.chat.has_conversation() {
+            self.render_focus_welcome(frame, content);
+            return;
+        }
+        let queue_height = if self.queue.is_empty() { 0 } else { 1 };
+        let input_height = self.composer_height(content.width.saturating_sub(2) as usize);
+        let sections = Layout::vertical([
+            Constraint::Length(queue_height),
+            Constraint::Min(3),
+            Constraint::Length(input_height),
+        ])
+        .split(content);
+        if queue_height > 0 {
+            self.render_queue_chip(frame, sections[0]);
+        }
+        self.layout.input = sections[2];
+        let transcript = sections[1];
+        self.chat.viewport_height = transcript.height;
+        let focused = self.focus == Focus::Chat;
+        let lines = self.chat.build_lines(
+            transcript.width.max(1),
+            &self.tools,
+            &self.theme,
+            &self.syntax,
+            &self.math,
+        );
+        let mut visible = self.chat.visible_lines(&lines, transcript.height, 2);
+        if self.config.tui.motion_enabled() {
+            let elapsed = self
+                .turn_started
+                .map(|started| started.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            crate::ui::motion::decorate(&mut visible, &self.theme, self.busy, elapsed);
+        }
+        frame.render_widget(
+            Paragraph::new(Text::from(visible)).style(self.theme.text()),
+            transcript,
+        );
+        self.render_follow_chip(frame, transcript);
+        self.render_composer(
+            frame,
+            sections[2],
+            focused && self.chat_insert,
+            "Ask anything, or /plan <task>…",
+        );
+    }
+
+    fn render_focus_welcome(&mut self, frame: &mut Frame, area: Rect) {
+        let content = content_area(area, 100);
+        let queue_height = if self.queue.is_empty() { 0 } else { 1 };
+        let input_height = self.composer_height(content.width.saturating_sub(2) as usize);
+        let rows = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(queue_height),
+            Constraint::Length(input_height),
+            Constraint::Fill(1),
+        ])
+        .split(content);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "palicode",
+                Style::default()
+                    .fg(self.theme.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .alignment(ratatui::layout::Alignment::Center),
+            rows[1],
+        );
+        let caption = format!(
+            "{} · {} · {}",
+            self.provider,
+            self.model,
+            truncate_chars(&self.ctx.cwd.display().to_string(), 60)
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&caption, content.width as usize),
+                self.theme.dim(),
+            )))
+            .alignment(ratatui::layout::Alignment::Center),
+            rows[2],
+        );
+        if queue_height > 0 {
+            self.render_queue_chip(frame, rows[3]);
+        }
+        self.layout.input = rows[4];
+        self.render_composer(
+            frame,
+            rows[4],
+            self.focus == Focus::Chat && self.chat_insert,
+            "Ask palicode…  (/plan <task>)",
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "! shell · @ files · Ctrl+K commands · ? help",
+                self.theme.faint(),
+            )))
+            .alignment(ratatui::layout::Alignment::Center),
+            rows[5],
+        );
+    }
+
+    fn render_queue_chip(&self, frame: &mut Frame, area: Rect) {
+        if area.height == 0 || area.width < 8 {
+            return;
+        }
+        let first = self
+            .queue
+            .front()
+            .map(|queued| truncate_chars(&queued.text.replace('\n', " "), 54))
+            .unwrap_or_default();
+        let age = self
+            .queue
+            .front()
+            .map(|queued| now_epoch().saturating_sub(queued.queued_at).max(0))
+            .unwrap_or(0);
+        let hint = " ctrl+x cancel ";
+        let hint_width = display_width(hint) as u16;
+        let left_width = area.width.saturating_sub(hint_width).max(1) as usize;
+        let left = truncate_chars(
+            &format!(" ⏳ {} queued · {age}s · “{first}”", self.queue.len()),
+            left_width,
+        );
+        let padding =
+            (area.width as usize).saturating_sub(display_width(&left) + display_width(hint));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(left, Style::default().fg(self.theme.palette.warning)),
+                Span::raw(" ".repeat(padding)),
+                Span::styled(hint, self.theme.faint()),
+            ])),
+            area,
+        );
+    }
+
+    fn render_composer(&mut self, frame: &mut Frame, area: Rect, focused: bool, placeholder: &str) {
+        if area.width < 4 || area.height == 0 {
+            return;
+        }
+        let width = area.width.saturating_sub(2) as usize;
+        let (lines, cursor_line, cursor_col) = self.input_layout(width.max(1));
+        let empty = self.input.is_empty();
+        let prompt_style = crate::ui::motion::prompt_style(
+            &self.theme,
+            focused,
+            self.busy && self.config.tui.motion_enabled(),
+            self.turn_started
+                .map(|started| started.elapsed().as_secs_f32())
+                .unwrap_or(0.0),
+        );
+        let text_style = if empty {
+            self.theme.faint()
+        } else {
+            self.theme.text()
+        };
+        let mut rendered = Vec::new();
+        for (index, text) in lines.iter().take(area.height as usize).enumerate() {
+            let prefix = if index == 0 { "❯ " } else { "  " };
+            let shown = if index == 0 && empty {
+                truncate_chars(placeholder, width)
+            } else {
+                text.clone()
+            };
+            rendered.push(Line::from(vec![
+                Span::styled(prefix, prompt_style),
+                Span::styled(shown, text_style),
+            ]));
+        }
+        while (rendered.len() as u16) < area.height {
+            rendered.push(Line::from(""));
+        }
+        frame.render_widget(Paragraph::new(Text::from(rendered)), area);
+        if focused {
+            let x = area.x + 2 + cursor_col.min(width.saturating_sub(1)) as u16;
+            let y = area.y + cursor_line.min(area.height.saturating_sub(1) as usize) as u16;
+            frame.set_cursor_position(Position::new(x, y));
+        }
+    }
+
+    fn render_follow_chip(&self, frame: &mut Frame, area: Rect) {
+        let pending = self.chat.pending_lines();
+        if pending == 0 || area.height < 2 || area.width < 18 {
+            return;
+        }
+        let text = format!(" ↓ {pending} new · end ");
+        let width = display_width(&text) as u16;
+        let rect = Rect {
+            x: area.right().saturating_sub(width + 2),
+            y: area.bottom().saturating_sub(1),
+            width,
+            height: 1,
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                Style::default()
+                    .fg(self.theme.palette.bg)
+                    .bg(self.theme.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            rect,
+        );
+    }
+
+    fn filtered_sessions(&self, query: &str) -> Vec<SessionMeta> {
+        let query = query.to_ascii_lowercase();
+        self.session_meta
+            .iter()
+            .filter(|meta| query.is_empty() || meta.title.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    }
+
+    fn render_session_list(&mut self, frame: &mut Frame, state: &SessionListState) {
+        let popup = popup_rect(frame.area(), 62, 72);
+        let inner = popup_block(frame, popup, "Sessions", &self.theme);
+        let sections = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        let query = state.filter.value();
+        let max = sections[0].width.saturating_sub(3) as usize;
+        let (filter, cursor) = if query.is_empty() {
+            ("filter sessions…".to_string(), 0)
+        } else {
+            state.filter.window(max.max(1))
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ❯ ", Style::default().fg(self.theme.palette.accent)),
+                Span::styled(
+                    truncate_chars(&filter, max.max(1)),
+                    if query.is_empty() {
+                        self.theme.faint()
+                    } else {
+                        self.theme.text()
+                    },
+                ),
+            ])),
+            sections[0],
+        );
+        if !query.is_empty() {
+            frame.set_cursor_position(Position::new(
+                sections[0].x.saturating_add(3 + cursor as u16),
+                sections[0].y,
+            ));
+        }
+        let entries = self.filtered_sessions(&query);
+        let height = sections[2].height as usize;
+        let selected = state.selected.min(entries.len().saturating_sub(1));
+        let offset = selected.saturating_sub(height.saturating_sub(1));
+        let mut lines = Vec::new();
+        for (index, meta) in entries.iter().enumerate().skip(offset).take(height) {
+            let current = meta.id == self.current_session;
+            let is_selected = index == selected;
+            let style = if is_selected {
+                Style::default()
+                    .bg(self.theme.palette.selection_bg)
+                    .fg(self.theme.palette.fg)
+            } else if current {
+                Style::default()
+                    .fg(self.theme.palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                self.theme.text()
+            };
+            let age = now_epoch().saturating_sub(meta.updated).max(0);
+            let when = if age < 60 {
+                format!("{age}s")
+            } else if age < 3_600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3_600)
+            };
+            let dot = match meta.status.as_str() {
+                "active" => "●",
+                "interrupted" => "!",
+                _ => "◌",
+            };
+            let label = format!(
+                " {} {}  {}  ({}t, {when})",
+                dot,
+                if current { "*" } else { " " },
+                meta.title,
+                meta.turns
+            );
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&label, sections[2].width as usize),
+                style,
+            )));
+        }
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " no matching sessions",
+                self.theme.faint(),
+            )));
+        }
+        frame.render_widget(Paragraph::new(Text::from(lines)), sections[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " ctrl+n new · ⏎ open · ctrl+d delete · esc close",
+                self.theme.faint(),
+            ))),
+            sections[3],
+        );
+    }
+
+    fn render_rail_overlay(&mut self, frame: &mut Frame, state: &RailState) {
+        let popup = popup_rect(frame.area(), 72, 78);
+        let inner = popup_block(frame, popup, "Rail", &self.theme);
+        let sections = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
+        let tabs = ["Plan", "Tasks", "Agents", "Diff"];
+        let mut spans = Vec::new();
+        for (index, tab) in tabs.iter().enumerate() {
+            let style = if index == state.tab {
+                Style::default()
+                    .fg(self.theme.palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                self.theme.faint()
+            };
+            spans.push(Span::styled(format!(" {tab} "), style));
+        }
+        spans.push(Span::styled("  [ ] switch", self.theme.faint()));
+        frame.render_widget(Paragraph::new(Line::from(spans)), sections[0]);
+        match state.tab {
+            0 => self.render_plan(frame, sections[1]),
+            1 => self.render_todos(frame, sections[1]),
+            2 => self.render_agents(frame, sections[1]),
+            _ => self.render_info(
+                frame,
+                "Diff",
+                "Press d to open the full diff pane, or c to return to chat.",
+                0,
+            ),
         }
     }
 
@@ -3791,9 +4858,18 @@ impl App {
         }
 
         let input_height = self.input_height(area.width.saturating_sub(2) as usize);
-        let sections =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)]).split(area);
-        self.layout.input = sections[1];
+        let queue_height = if self.queue.is_empty() { 0 } else { 1 };
+        let sections = Layout::vertical([
+            Constraint::Length(queue_height),
+            Constraint::Min(3),
+            Constraint::Length(2),
+            Constraint::Length(input_height),
+        ])
+        .split(area);
+        if queue_height > 0 {
+            self.render_queue_chip(frame, sections[0]);
+        }
+        self.layout.input = sections[3];
         let focused = self.focus == Focus::Chat;
         let title = if focused && self.chat_insert {
             "Chat · INSERT"
@@ -3804,35 +4880,45 @@ impl App {
         } else {
             "Chat · d: diff"
         };
-        let inner = pane(frame, sections[0], title, focused, &self.theme);
+        let inner = pane(frame, sections[1], title, focused, &self.theme);
         self.chat.viewport_height = inner.height;
-        let lines =
-            self.chat
-                .build_lines(inner.width.max(1), &self.tools, &self.theme, &self.syntax);
+        let lines = self.chat.build_lines(
+            inner.width.max(1),
+            &self.tools,
+            &self.theme,
+            &self.syntax,
+            &self.math,
+        );
+        let mut visible = self.chat.visible_lines(&lines, inner.height, 2);
+        if self.config.tui.motion_enabled() {
+            let elapsed = self
+                .turn_started
+                .map(|started| started.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            crate::ui::motion::decorate(&mut visible, &self.theme, self.busy, elapsed);
+        }
         frame.render_widget(
-            Paragraph::new(Text::from(lines))
-                .style(self.theme.text())
-                .scroll((self.chat.scroll, 0)),
+            Paragraph::new(Text::from(visible)).style(self.theme.text()),
             inner,
         );
         self.render_input(
             frame,
-            sections[1],
+            sections[3],
             focused && self.chat_insert,
             "Ask anything, or /plan <task>…",
         );
-        self.render_input_meta(frame, sections[1]);
+        self.render_input_meta(frame, sections[2]);
     }
 
     fn render_welcome(&mut self, frame: &mut Frame, area: Rect) {
+        let input_height = self.input_height((area.width as usize * 64 / 100).saturating_sub(2));
+        let queue_height = if self.queue.is_empty() { 0 } else { 1 };
         let rows = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(
-                self.input_height((area.width as usize * 64 / 100).saturating_sub(2)),
-            ),
+            Constraint::Length(queue_height),
             Constraint::Length(2),
+            Constraint::Length(input_height),
             Constraint::Fill(1),
         ])
         .split(area);
@@ -3847,7 +4933,16 @@ impl App {
             .alignment(ratatui::layout::Alignment::Center),
             rows[1],
         );
+        if queue_height > 0 {
+            self.render_queue_chip(frame, rows[2]);
+        }
         let centered = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Percentage(64),
+            Constraint::Fill(1),
+        ])
+        .split(rows[4]);
+        let meta = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Percentage(64),
             Constraint::Fill(1),
@@ -3860,7 +4955,7 @@ impl App {
             self.focus == Focus::Chat && self.chat_insert,
             "Ask palicode…  (/plan <task>)",
         );
-        self.render_input_meta(frame, centered[1]);
+        self.render_input_meta(frame, meta[1]);
     }
 
     fn estimated_cost(&self) -> f64 {
@@ -3911,17 +5006,8 @@ impl App {
         )
     }
 
-    fn render_input_meta(&self, frame: &mut Frame, input_area: Rect) {
-        if input_area.width < 4 || input_area.height == 0 {
-            return;
-        }
-        let meta = Rect {
-            x: input_area.x.saturating_add(1),
-            y: input_area.y.saturating_add(input_area.height),
-            width: input_area.width.saturating_sub(2),
-            height: 2,
-        };
-        if meta.y >= frame.area().bottom() {
+    fn render_input_meta(&self, frame: &mut Frame, meta: Rect) {
+        if meta.width < 4 || meta.height < 2 {
             return;
         }
         let mode = if self.chat_insert { "INSERT" } else { "NORMAL" };
@@ -3964,6 +5050,11 @@ impl App {
         (lines.len() as u16 + 2).clamp(3, 14)
     }
 
+    fn composer_height(&self, width: usize) -> u16 {
+        let (lines, _, _) = self.input_layout(width.max(1));
+        (lines.len() as u16 + 1).clamp(1, 12)
+    }
+
     fn input_layout(&self, width: usize) -> (Vec<String>, usize, usize) {
         let width = width.max(1);
         let (logical_line, logical_col) = self.input.cursor_position();
@@ -3972,11 +5063,15 @@ impl App {
         for (index, line) in self.input.lines().iter().enumerate() {
             let chunks = wrap_input_line(line, width);
             if index == logical_line {
-                let mut line_index = logical_col / width;
-                let mut column = logical_col % width;
-                if logical_col > 0 && column == 0 {
-                    line_index = line_index.saturating_sub(1);
-                    column = width.saturating_sub(1);
+                let mut line_index = 0usize;
+                let mut column = 0usize;
+                for ch in line.chars().take(logical_col) {
+                    let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                    if column + ch_width > width {
+                        line_index += 1;
+                        column = 0;
+                    }
+                    column += ch_width;
                 }
                 let line_index = line_index.min(chunks.len().saturating_sub(1));
                 cursor = (
@@ -4126,10 +5221,10 @@ impl App {
             .build_lines(sections[0].width.max(1), &self.theme, &self.syntax);
         self.diff.viewport_height = sections[0].height;
         self.diff.ensure_hunk_visible(sections[0].height);
+        let start = (self.diff.scroll as usize).min(lines.len());
+        let end = (start + sections[0].height as usize).min(lines.len());
         frame.render_widget(
-            Paragraph::new(Text::from(lines))
-                .style(self.theme.text())
-                .scroll((self.diff.scroll, 0)),
+            Paragraph::new(Text::from(lines[start..end].to_vec())).style(self.theme.text()),
             sections[0],
         );
         frame.render_widget(
@@ -4228,7 +5323,7 @@ impl App {
             ));
         } else if self.busy {
             spans.push(Span::styled(
-                format!("{} ", spinner(self.spinner)),
+                format!("{} ", self.spinner_glyph()),
                 Style::default().fg(palette.accent),
             ));
             if let Some(started) = self.turn_started {
@@ -4302,7 +5397,7 @@ impl App {
         let text = vec![
             help_line(
                 "Global",
-                "Ctrl+K palette · Ctrl+B sidebar · Ctrl+E rail · F1 help · F2 settings · Ctrl+C quit",
+                "Ctrl+K palette · Ctrl+B sidebar · Ctrl+E rail · F1 help · F2 settings · F12 perf · Ctrl+C quit",
                 &self.theme,
             ),
             help_line(
@@ -5068,6 +6163,21 @@ impl App {
     }
 }
 
+fn content_area(area: Rect, max_width: u16) -> Rect {
+    let width = area
+        .width
+        .saturating_sub(4)
+        .min(max_width)
+        .max(1)
+        .min(area.width);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y,
+        width,
+        height: area.height,
+    }
+}
+
 fn pane(frame: &mut Frame, area: Rect, title: &str, focused: bool, theme: &Theme) -> Rect {
     let border = if focused {
         theme.palette.border_focus
@@ -5161,40 +6271,6 @@ fn filter_mentions(files: &[String], query: &str) -> Vec<String> {
         .collect()
 }
 
-fn mention_index(cwd: &std::path::Path) -> Vec<String> {
-    let mut files = Vec::new();
-    let walker = ignore::WalkBuilder::new(cwd)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .max_depth(Some(8))
-        .build();
-    for entry in walker.flatten() {
-        if files.len() >= 5_000 {
-            break;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::Normal(name)
-                    if name == ".git" || name == "target" || name == "node_modules"
-            )
-        }) {
-            continue;
-        }
-        if let Ok(relative) = path.strip_prefix(cwd) {
-            files.push(relative.to_string_lossy().replace('\\', "/"));
-        }
-    }
-    files.sort();
-    files
-}
-
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
@@ -5259,11 +6335,25 @@ fn wrap_input_line(line: &str, width: usize) -> Vec<String> {
     if line.is_empty() {
         return vec![String::new()];
     }
-    let chars: Vec<char> = line.chars().collect();
-    chars
-        .chunks(width)
-        .map(|chunk| chunk.iter().collect())
-        .collect()
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for ch in line.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if used + ch_width > width && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(ch);
+        used += ch_width;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
 }
 
 fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
@@ -5346,6 +6436,9 @@ mod tests {
             command_tx,
             ui_rx,
         );
+        let mut app = app;
+        // Existing pane tests exercise the classic three-column layout.
+        app.config.tui.layout = crate::config::LayoutMode::Panes;
         (app, command_rx)
     }
 
@@ -5409,6 +6502,120 @@ mod tests {
             assert!(app.layout.chat.width > 0);
             assert_eq!(app.layout.sessions, Rect::default());
         }
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn focus_layout_renders_header_footer_and_composer() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("hello focus");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("palicode"), "{text}");
+        assert!(text.contains("hello focus"), "{text}");
+        assert!(text.contains("❯"), "{text}");
+        assert!(text.contains("INSERT"), "{text}");
+        assert_eq!(app.layout.sessions, Rect::default());
+        assert!(app.layout.input.width > 0);
+    }
+
+    #[test]
+    fn focus_transcript_with_math_and_tools_snapshot() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("add latex support");
+        app.chat.append_delta(
+            "Here is the fraction and a code block:\n\n$$\\frac{a+b}{c^2} = \\sqrt{d}$$\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n",
+        );
+        app.chat.end_streaming();
+        let mut tool =
+            crate::ui::chat::ToolLogEntry::new("t1", "run_shell", r#"{"command":"cargo test"}"#);
+        tool.tail = "running 12 tests\n".to_string();
+        app.tools.push(tool);
+        app.chat.push_tool(0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains('─'), "{text}");
+        assert!(text.contains("Bash(cargo test)"), "{text}");
+        assert!(text.contains("1 │"), "{text}");
+    }
+
+    #[test]
+    fn focus_shortcuts_open_session_and_rail_overlays() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Sessions(_))));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Rail(_))));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    #[test]
+    fn focus_layout_survives_small_terminals() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        for (width, height) in [(50, 14), (60, 16), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+        }
+    }
+
+    #[test]
+    fn busy_submit_queues_and_turn_finish_dispatches_once() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.busy = true;
+        app.input.set("next step");
+        app.submit_input();
+        assert_eq!(app.queue.len(), 1);
+        assert!(app.input.is_empty());
+        app.on_ui_message(crate::ui::worker::UiMessage::TurnFinished);
+        assert!(app.queue.is_empty());
+        let mut submitted = None;
+        while let Ok(command) = rx.try_recv() {
+            if let AgentCommand::Submit(prompt) = command {
+                submitted = Some(prompt);
+            }
+        }
+        assert_eq!(submitted.as_deref(), Some("next step"));
+    }
+
+    #[test]
+    fn ctrl_x_cancels_the_last_queued_prompt() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.busy = true;
+        app.input.set("one");
+        app.submit_input();
+        app.input.set("two");
+        app.submit_input();
+        assert_eq!(app.queue.len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue.front().unwrap().text, "one");
     }
 
     #[test]
@@ -5660,10 +6867,77 @@ mod tests {
     }
 
     #[test]
+    fn hydration_replaces_the_transcript_and_reenables_input() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.set_pending_hydration(true);
+        app.input.set("too soon");
+        app.submit_input();
+        assert!(rx.try_recv().is_err(), "input must wait for hydration");
+
+        app.on_ui_message(UiMessage::Hydrated {
+            messages: vec![
+                Message::user("hello"),
+                Message::assistant(Some("hi".to_string()), Vec::new()),
+            ],
+            plan: None,
+            recovered: None,
+        });
+        assert!(!app.pending_hydration);
+        assert!(
+            app.chat
+                .items
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(text) if text == "hello"))
+        );
+
+        app.input.set("now");
+        app.submit_input();
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::Submit(prompt)) if prompt == "now"));
+    }
+
+    #[test]
+    fn models_loaded_warms_the_picker_without_a_round_trip() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.on_ui_message(UiMessage::ModelsLoaded {
+            provider: "ollama".to_string(),
+            model: "qwen3.5:9b".to_string(),
+            groups: vec![ModelGroup {
+                provider: "ollama".to_string(),
+                models: vec!["qwen3.5:9b".to_string()],
+                error: None,
+                has_credentials: true,
+            }],
+        });
+        assert!(!app.connecting);
+        app.open_models();
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ref picker)) if !picker.loading && picker.entries.len() == 1
+        ));
+        assert!(rx.try_recv().is_err(), "cached models must not probe again");
+    }
+
+    #[test]
+    fn f12_toggles_the_performance_hud() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        assert!(app.hud);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        assert!(!app.hud);
+    }
+
+    #[test]
     fn multiline_input_and_mention_index_are_available() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("src.rs"), "fn main() {}").unwrap();
         let (mut app, _rx) = test_app(dir.path());
+        app.mention_files = crate::context::mention::load_or_build(dir.path());
         app.input.set("line one\nline two");
         assert_eq!(app.input.lines().len(), 2);
         assert!(app.mention_files.iter().any(|file| file == "src.rs"));

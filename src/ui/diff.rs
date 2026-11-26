@@ -8,8 +8,9 @@ use anyhow::{Context, Result, bail};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DiffMode {
     #[default]
     Unified,
@@ -113,11 +114,34 @@ pub struct DiffPane {
     pub x_scroll: u16,
     pub viewport_height: u16,
     hunk_lines: Vec<usize>,
+    revision: u64,
+    cache: crate::util::lru::Lru<DiffCacheKey, DiffCacheValue>,
 }
+
+type DiffCacheKey = (
+    u16,
+    DiffMode,
+    usize,
+    usize,
+    u16,
+    crate::ui::theme::ThemeMode,
+    &'static str,
+    u64,
+);
+
+type DiffCacheValue = (Arc<Vec<Line<'static>>>, Vec<usize>);
 
 impl DiffPane {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            cache: crate::util::lru::Lru::new(4),
+            ..Self::default()
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.cache.clear();
     }
 
     pub fn ingest(&mut self, tool: &str, patch: &str) -> Result<usize> {
@@ -144,6 +168,7 @@ impl DiffPane {
         self.selected_hunk = 0;
         self.scroll = 0;
         self.x_scroll = 0;
+        self.invalidate();
         Ok(count)
     }
 
@@ -192,11 +217,13 @@ impl DiffPane {
         }
         hunk.status = HunkStatus::Accepted;
         file.recompute_status();
-        Some(format!(
+        let message = format!(
             "Accepted hunk {} in {}",
             self.selected_hunk + 1,
             file.path()
-        ))
+        );
+        self.invalidate();
+        Some(message)
     }
 
     pub fn accept_file(&mut self) -> Option<String> {
@@ -210,7 +237,7 @@ impl DiffPane {
             }
         }
         file.recompute_status();
-        Some(if rejected > 0 {
+        let message = if rejected > 0 {
             format!(
                 "Accepted pending hunks in {} ({} reverted hunk(s) left as-is)",
                 file.path(),
@@ -218,7 +245,9 @@ impl DiffPane {
             )
         } else {
             format!("Accepted all hunks in {}", file.path())
-        })
+        };
+        self.invalidate();
+        Some(message)
     }
 
     pub fn reject_hunk(&mut self, ctx: &ToolContext) -> Result<String> {
@@ -254,6 +283,7 @@ impl DiffPane {
             .with_context(|| format!("cannot write {}", absolute.display()))?;
         self.files[file_index].hunks[hunk_index].status = HunkStatus::Rejected;
         self.files[file_index].recompute_status();
+        self.invalidate();
         Ok(format!("Reverted hunk {} in {path}", hunk_index + 1))
     }
 
@@ -307,6 +337,7 @@ impl DiffPane {
             hunk.status = HunkStatus::Rejected;
         }
         file.recompute_status();
+        self.invalidate();
         Ok(format!("Reverted {display}"))
     }
 
@@ -364,7 +395,22 @@ impl DiffPane {
         width: u16,
         theme: &Theme,
         syntax: &SyntaxEngine,
-    ) -> Vec<Line<'static>> {
+    ) -> Arc<Vec<Line<'static>>> {
+        let key: DiffCacheKey = (
+            width,
+            self.mode,
+            self.selected_file,
+            self.selected_hunk,
+            self.x_scroll,
+            theme.mode,
+            theme.name,
+            self.revision,
+        );
+        if let Some((cached, hunk_lines)) = self.cache.get(&key) {
+            let lines = Arc::clone(cached);
+            self.hunk_lines = hunk_lines.clone();
+            return lines;
+        }
         let palette = theme.palette;
         let mut lines = Vec::new();
         self.hunk_lines.clear();
@@ -378,6 +424,8 @@ impl DiffPane {
                 "File changes from edit_file, write_file and apply_patch appear here.",
                 theme.dim(),
             )));
+            let lines = Arc::new(lines);
+            self.cache.insert(key, (Arc::clone(&lines), Vec::new()));
             return lines;
         }
 
@@ -491,6 +539,9 @@ impl DiffPane {
             }
         }
 
+        let lines = Arc::new(lines);
+        self.cache
+            .insert(key, (Arc::clone(&lines), self.hunk_lines.clone()));
         lines
     }
 }

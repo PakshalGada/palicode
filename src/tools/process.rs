@@ -42,13 +42,26 @@ pub async fn run(command: Command, limit: Duration, max_bytes: usize) -> Result<
     run_with_stdin(command, limit, max_bytes, None).await
 }
 
+/// Observer receiving raw stdout/stderr chunks as they arrive.
+pub type OutputObserver = Arc<dyn Fn(super::OutputStream, &[u8]) + Send + Sync>;
+
 /// Like [`run`], optionally feeding `stdin` bytes to the child (then closing
 /// its stdin so programs waiting on EOF proceed).
 pub async fn run_with_stdin(
+    command: Command,
+    limit: Duration,
+    max_bytes: usize,
+    stdin_input: Option<&[u8]>,
+) -> Result<ProcessOutput> {
+    run_with_stdin_observed(command, limit, max_bytes, stdin_input, None).await
+}
+
+pub async fn run_with_stdin_observed(
     mut command: Command,
     limit: Duration,
     max_bytes: usize,
     stdin_input: Option<&[u8]>,
+    observer: Option<OutputObserver>,
 ) -> Result<ProcessOutput> {
     if stdin_input.is_some() {
         command.stdin(Stdio::piped());
@@ -90,8 +103,22 @@ pub async fn run_with_stdin(
 
     let out_sink = Arc::new(Mutex::new(Sink::default()));
     let err_sink = Arc::new(Mutex::new(Sink::default()));
-    let out_task = tokio::spawn(drain(stdout, out_sink.clone(), max_bytes));
-    let err_task = tokio::spawn(drain(stderr, err_sink.clone(), max_bytes));
+    let out_observer = observer.clone();
+    let err_observer = observer;
+    let out_task = tokio::spawn(drain(
+        stdout,
+        out_sink.clone(),
+        max_bytes,
+        out_observer,
+        super::OutputStream::Stdout,
+    ));
+    let err_task = tokio::spawn(drain(
+        stderr,
+        err_sink.clone(),
+        max_bytes,
+        err_observer,
+        super::OutputStream::Stderr,
+    ));
 
     let (status, timed_out) = match timeout(limit, child.wait()).await {
         Ok(result) => (Some(result.context("cannot wait for command")?), false),
@@ -129,12 +156,21 @@ pub async fn run_with_stdin(
     })
 }
 
-async fn drain<R: AsyncRead + Unpin>(mut reader: R, sink: Arc<Mutex<Sink>>, limit: usize) {
+async fn drain<R: AsyncRead + Unpin>(
+    mut reader: R,
+    sink: Arc<Mutex<Sink>>,
+    limit: usize,
+    observer: Option<OutputObserver>,
+    stream: super::OutputStream,
+) {
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(read) => {
+                if let Some(observer) = &observer {
+                    observer(stream, &chunk[..read]);
+                }
                 let mut sink = sink.lock().unwrap();
                 sink.total += read;
                 if sink.data.len() < limit {

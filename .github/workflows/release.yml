@@ -35,23 +35,29 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match Cargo version v${version}" >&2
             exit 1
           fi
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p palicode -p palicode-index
       - name: Package (unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/palicode" "dist/palicode-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/palicode-index" "dist/palicode-index-${{ matrix.target }}"
           (cd dist && shasum -a 256 "palicode-${{ matrix.target }}" > "palicode-${{ matrix.target }}.sha256")
+          (cd dist && shasum -a 256 "palicode-index-${{ matrix.target }}" > "palicode-index-${{ matrix.target }}.sha256")
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/palicode.exe" "dist/palicode-${{ matrix.target }}.exe"
+          Copy-Item "target/${{ matrix.target }}/release/palicode-index.exe" "dist/palicode-index-${{ matrix.target }}.exe"
           Get-FileHash "dist/palicode-${{ matrix.target }}.exe" -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  palicode-${{ matrix.target }}.exe" } |
             Out-File "dist/palicode-${{ matrix.target }}.exe.sha256"
+          Get-FileHash "dist/palicode-index-${{ matrix.target }}.exe" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  palicode-index-${{ matrix.target }}.exe" } |
+            Out-File "dist/palicode-index-${{ matrix.target }}.exe.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: palicode-${{ matrix.target }}

@@ -3,12 +3,23 @@
 use crate::provider::Message;
 use crate::provider::types::Role;
 use crate::ui::markdown::render_markdown;
+use crate::ui::math::MathEngine;
 use crate::ui::theme::{SyntaxEngine, Theme, ThemeMode};
-use crate::ui::util::wrapped;
+use crate::ui::tool_line::ToolSummary;
+use crate::ui::util::{display_width, wrapped};
 use crate::util::text::one_line;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolStatus {
+    #[default]
+    Running,
+    Ok,
+    Failed,
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolLogEntry {
@@ -19,6 +30,74 @@ pub struct ToolLogEntry {
     pub is_error: bool,
     pub duration_ms: Option<u128>,
     pub expanded: bool,
+    pub summary: ToolSummary,
+    pub status: ToolStatus,
+    pub tail: String,
+    pub revision: u64,
+    pub exit_code: Option<i64>,
+    started_at: Option<std::time::Instant>,
+}
+
+impl ToolLogEntry {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        let name = name.into();
+        let arguments = arguments.into();
+        Self {
+            id: id.into(),
+            summary: ToolSummary::new(&name, &arguments),
+            name,
+            arguments,
+            output: String::new(),
+            is_error: false,
+            duration_ms: None,
+            expanded: false,
+            status: ToolStatus::Running,
+            tail: String::new(),
+            revision: 0,
+            exit_code: None,
+            started_at: Some(std::time::Instant::now()),
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        output: String,
+        is_error: bool,
+        duration_ms: Option<u128>,
+        exit_code: Option<i64>,
+    ) {
+        self.summary
+            .finish(&output, is_error, duration_ms, exit_code);
+        self.output = output;
+        self.is_error = is_error;
+        self.duration_ms = duration_ms;
+        self.exit_code = exit_code;
+        self.status = if is_error {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Ok
+        };
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn detail(&self) -> String {
+        if self.status == ToolStatus::Running {
+            let elapsed = self
+                .started_at
+                .map(|started| started.elapsed().as_millis())
+                .unwrap_or(0);
+            return ToolSummary::running_detail(elapsed);
+        }
+        self.summary.detail.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +115,9 @@ pub struct ReplyStats {
     pub completion_tokens: u64,
     pub estimated: bool,
     pub model: String,
+    pub clock: Option<String>,
+    pub tools: usize,
+    pub files: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +133,7 @@ struct TranscriptCache {
     width: u16,
     mode: ThemeMode,
     items: usize,
-    lines: Vec<Line<'static>>,
+    lines: Arc<Vec<Line<'static>>>,
 }
 
 #[derive(Debug, Default)]
@@ -63,9 +145,13 @@ pub struct ChatState {
     pub line_count: usize,
     pub viewport_height: u16,
     pub thinking_expanded: bool,
+    pub tail_lines: usize,
+    pub code_wrap: bool,
+    pending: usize,
     assistant_stats: HashMap<usize, ReplyStats>,
     reasoning: HashMap<usize, String>,
     markdown_cache: HashMap<usize, MarkdownCache>,
+    error_hints: HashMap<usize, String>,
     transcript_cache: Option<TranscriptCache>,
 }
 
@@ -73,6 +159,8 @@ impl ChatState {
     pub fn new() -> Self {
         Self {
             auto_scroll: true,
+            tail_lines: 3,
+            code_wrap: true,
             ..Self::default()
         }
     }
@@ -87,6 +175,7 @@ impl ChatState {
         self.reasoning.clear();
         self.thinking_expanded = false;
         self.markdown_cache.clear();
+        self.error_hints.clear();
         self.transcript_cache = None;
     }
 
@@ -195,8 +284,20 @@ impl ChatState {
         {
             return;
         }
+        let hint = error_hint(&text);
         self.items.push(ChatItem::Error(text));
+        let index = self.items.len() - 1;
+        if let Some(hint) = hint {
+            self.error_hints.insert(index, hint.to_string());
+        }
         self.transcript_cache = None;
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match item {
+            ChatItem::Error(text) => Some(text.as_str()),
+            _ => None,
+        })
     }
 
     pub fn push_tool(&mut self, index: usize) {
@@ -257,15 +358,11 @@ impl ChatState {
                     }
                     for call in &message.tool_calls {
                         let index = tools.len();
-                        tools.push(ToolLogEntry {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                            output: String::new(),
-                            is_error: false,
-                            duration_ms: None,
-                            expanded: false,
-                        });
+                        tools.push(ToolLogEntry::new(
+                            call.id.clone(),
+                            call.name.clone(),
+                            call.arguments.clone(),
+                        ));
                         chat.push_tool(index);
                         call_index.insert(call.id.clone(), index);
                         pending.insert(call.id.clone(), index);
@@ -279,20 +376,14 @@ impl ChatState {
                         continue;
                     };
                     if let Some(index) = call_index.get(call_id).copied() {
-                        tools[index].output = content.clone();
-                        tools[index].is_error = content.starts_with("ERROR:");
+                        let is_error = content.starts_with("ERROR:");
+                        tools[index].finish(content.clone(), is_error, None, None);
                         pending.remove(call_id);
                     } else {
                         let index = tools.len();
-                        tools.push(ToolLogEntry {
-                            id: call_id.clone(),
-                            name: "tool".to_string(),
-                            arguments: String::new(),
-                            output: content.clone(),
-                            is_error: content.starts_with("ERROR:"),
-                            duration_ms: None,
-                            expanded: false,
-                        });
+                        let mut entry = ToolLogEntry::new(call_id.clone(), "tool", "");
+                        entry.finish(content.clone(), content.starts_with("ERROR:"), None, None);
+                        tools.push(entry);
                         chat.push_tool(index);
                     }
                 }
@@ -304,6 +395,9 @@ impl ChatState {
                 tools[*index].output =
                     "ERROR: interrupted tool call; state may be partial.".to_string();
                 tools[*index].is_error = true;
+                tools[*index].status = ToolStatus::Failed;
+                let output = tools[*index].output.clone();
+                tools[*index].summary.finish(&output, true, None, None);
             }
         }
         chat.streaming = None;
@@ -312,21 +406,31 @@ impl ChatState {
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
-        self.auto_scroll = false;
         let max = self
             .line_count
             .saturating_sub(self.viewport_height as usize)
             .min(u16::MAX as usize) as isize;
         self.scroll = (self.scroll as isize + delta).clamp(0, max) as u16;
+        if self.scroll as isize >= max {
+            self.auto_scroll = true;
+            self.pending = 0;
+        } else {
+            self.auto_scroll = false;
+        }
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.auto_scroll = true;
+        self.pending = 0;
     }
 
     pub fn scroll_to_top(&mut self) {
         self.auto_scroll = false;
         self.scroll = 0;
+    }
+
+    pub fn pending_lines(&self) -> usize {
+        self.pending
     }
 
     pub fn build_lines(
@@ -335,7 +439,8 @@ impl ChatState {
         tools: &[ToolLogEntry],
         theme: &Theme,
         syntax: &SyntaxEngine,
-    ) -> Vec<Line<'static>> {
+        math: &MathEngine,
+    ) -> Arc<Vec<Line<'static>>> {
         let palette = theme.palette;
         if self.streaming.is_none()
             && let Some(cache) = &self.transcript_cache
@@ -343,10 +448,12 @@ impl ChatState {
             && cache.mode == theme.mode
             && cache.items == self.items.len()
         {
-            let lines = cache.lines.clone();
+            let lines = Arc::clone(&cache.lines);
+            crate::trace::record_cache(true);
             self.apply_scroll(lines.len());
             return lines;
         }
+        crate::trace::record_cache(false);
         let mut lines: Vec<Line<'static>> = Vec::new();
 
         for (index, item) in self.items.iter().enumerate() {
@@ -415,7 +522,14 @@ impl ChatState {
                             // Append-only streaming: render only the new block.
                             let suffix = &text[cached.text.len()..];
                             let mut lines = cached.lines;
-                            lines.extend(render_markdown(suffix, width, theme, syntax));
+                            lines.extend(render_markdown(
+                                suffix,
+                                width,
+                                theme,
+                                syntax,
+                                math,
+                                self.code_wrap,
+                            ));
                             self.markdown_cache.insert(
                                 index,
                                 MarkdownCache {
@@ -427,7 +541,8 @@ impl ChatState {
                             );
                             lines
                         } else {
-                            let lines = render_markdown(text, width, theme, syntax);
+                            let lines =
+                                render_markdown(text, width, theme, syntax, math, self.code_wrap);
                             self.markdown_cache.insert(
                                 index,
                                 MarkdownCache {
@@ -440,7 +555,8 @@ impl ChatState {
                             lines
                         }
                     } else {
-                        let lines = render_markdown(text, width, theme, syntax);
+                        let lines =
+                            render_markdown(text, width, theme, syntax, math, self.code_wrap);
                         self.markdown_cache.insert(
                             index,
                             MarkdownCache {
@@ -468,49 +584,107 @@ impl ChatState {
                         let seconds = stats.duration_ms as f64 / 1000.0;
                         let tokens_per_second = stats.completion_tokens as f64 / seconds.max(0.001);
                         let estimate = if stats.estimated { "~" } else { "" };
-                        let footer = format!(
-                            "  {seconds:.2}s · {estimate}{tokens_per_second:.1} tok/s · {}",
-                            stats.model
-                        );
-                        lines.extend(wrapped(&footer, width, "", "", theme.dim()));
+                        let mut footer = String::new();
+                        if let Some(clock) = &stats.clock {
+                            footer.push_str(&format!("✻ {clock} · "));
+                        } else {
+                            footer.push_str("✻ ");
+                        }
+                        footer.push_str(&format!(
+                            "{seconds:.2}s · {estimate}{tokens_per_second:.1} tok/s"
+                        ));
+                        if stats.tools > 0 {
+                            footer.push_str(&format!(" · {} tools", stats.tools));
+                        }
+                        if stats.files > 0 {
+                            footer.push_str(&format!(" · {} files", stats.files));
+                        }
+                        footer.push_str(&format!(" · {}", stats.model));
+                        lines.extend(wrapped(&footer, width, "  ", "  ", theme.faint()));
                     }
                 }
                 ChatItem::Tool(tool_index) => {
                     let Some(tool) = tools.get(*tool_index) else {
                         continue;
                     };
-                    let running = tool.output.is_empty();
-                    let (icon, color) = if running {
-                        ("▸", palette.tool)
-                    } else if tool.is_error {
-                        ("✗", palette.error)
-                    } else {
-                        ("✓", palette.success)
+                    let (glyph, color) = match tool.status {
+                        ToolStatus::Running => ("⏺", palette.accent),
+                        ToolStatus::Ok => ("✓", palette.success),
+                        ToolStatus::Failed => ("✗", palette.error),
                     };
-                    let duration = tool
-                        .duration_ms
-                        .map(|ms| format!(" ({ms} ms)"))
-                        .unwrap_or_default();
-                    let args = one_line(&tool.arguments, 120);
-                    let header = format!("{icon} {}{duration} {args}", tool.name);
-                    lines.extend(wrapped(&header, width, "", "", Style::default().fg(color)));
+                    let detail = tool.detail();
+                    let available = width.saturating_sub(2) as usize;
+                    let detail_part =
+                        if !detail.is_empty() && display_width(&detail) + 2 < available {
+                            format!("  {detail}")
+                        } else {
+                            String::new()
+                        };
+                    let title_width = available
+                        .saturating_sub(display_width(&detail_part) + 2)
+                        .max(4);
+                    let title = truncate_display(&tool.summary.title, title_width);
+                    let padding = available
+                        .saturating_sub(2 + display_width(&title) + display_width(&detail_part));
+                    let mut header = vec![
+                        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+                        Span::styled(
+                            title,
+                            Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !detail_part.is_empty() {
+                        header.push(Span::raw(" ".repeat(padding)));
+                        header.push(Span::styled(
+                            detail_part,
+                            Style::default().fg(if tool.status == ToolStatus::Failed {
+                                palette.error
+                            } else {
+                                palette.dim
+                            }),
+                        ));
+                    }
+                    lines.push(Line::from(header));
 
-                    if running {
-                        lines.extend(wrapped("running…", width, "  ", "  ", theme.dim()));
+                    if tool.status == ToolStatus::Running {
+                        let tail: Vec<&str> =
+                            tool.tail.lines().take(self.tail_lines.max(1)).collect();
+                        if tail.is_empty() {
+                            lines.extend(wrapped(
+                                "running…",
+                                width,
+                                "  ⎿ ",
+                                "     ",
+                                theme.faint(),
+                            ));
+                        } else {
+                            for (line_index, line) in tail.iter().enumerate() {
+                                let prefix = if line_index == 0 { "  ⎿ " } else { "     " };
+                                let continuation = "     ";
+                                lines.extend(wrapped(
+                                    line,
+                                    width,
+                                    prefix,
+                                    continuation,
+                                    theme.faint(),
+                                ));
+                            }
+                        }
                     } else {
                         let output_lines: Vec<&str> = tool.output.lines().collect();
                         let limit = if tool.expanded {
-                            output_lines.len()
+                            output_lines.len().min(200)
                         } else {
-                            output_lines.len().min(4)
+                            output_lines.len().min(2)
                         };
                         let style = if tool.is_error {
                             Style::default().fg(palette.error)
                         } else {
-                            theme.dim()
+                            theme.faint()
                         };
-                        for line in output_lines.iter().take(limit) {
-                            lines.extend(wrapped(line, width, "  ", "  ", style));
+                        for (line_index, line) in output_lines.iter().take(limit).enumerate() {
+                            let prefix = if line_index == 0 { "  ⎿ " } else { "     " };
+                            lines.extend(wrapped(line, width, prefix, "     ", style));
                         }
                         if !tool.expanded && output_lines.len() > limit {
                             lines.extend(wrapped(
@@ -519,9 +693,9 @@ impl ChatState {
                                     output_lines.len() - limit
                                 ),
                                 width,
-                                "  ",
-                                "  ",
-                                theme.dim(),
+                                "     ",
+                                "     ",
+                                theme.faint(),
                             ));
                         }
                     }
@@ -537,34 +711,118 @@ impl ChatState {
                         "  ",
                         Style::default().fg(palette.error),
                     ));
+                    if let Some(hint) = self.error_hints.get(&index) {
+                        lines.extend(wrapped(
+                            &format!("{hint}  ·  r retry · y copy"),
+                            width,
+                            "  ",
+                            "  ",
+                            theme.faint(),
+                        ));
+                    }
                 }
             }
         }
 
         self.apply_scroll(lines.len());
+        crate::trace::record_transcript_lines(lines.len());
         if self.streaming.is_none() {
+            let lines = Arc::new(lines);
             self.transcript_cache = Some(TranscriptCache {
                 width,
                 mode: theme.mode,
                 items: self.items.len(),
-                lines: lines.clone(),
+                lines: Arc::clone(&lines),
             });
+            return lines;
         }
-        lines
+        Arc::new(lines)
+    }
+
+    /// Return only the rows visible in a viewport, with a small overscan.
+    ///
+    /// The full transcript is cached and shared; the per-frame cost is
+    /// proportional to the terminal height instead of the transcript size.
+    pub fn visible_lines(
+        &self,
+        lines: &Arc<Vec<Line<'static>>>,
+        height: u16,
+        overscan: usize,
+    ) -> Vec<Line<'static>> {
+        let start = (self.scroll as usize).min(lines.len());
+        let end = (start + height as usize + overscan).min(lines.len());
+        lines[start..end].to_vec()
     }
 
     fn apply_scroll(&mut self, len: usize) {
+        if !self.auto_scroll && len > self.line_count {
+            self.pending = self.pending.saturating_add(len - self.line_count);
+        }
         self.line_count = len;
         if self.auto_scroll {
             self.scroll = len
                 .saturating_sub(self.viewport_height as usize)
                 .min(u16::MAX as usize) as u16;
+            self.pending = 0;
         } else {
             let max = len
                 .saturating_sub(self.viewport_height as usize)
                 .min(u16::MAX as usize) as u16;
             self.scroll = self.scroll.min(max);
+            if self.scroll == max {
+                self.auto_scroll = true;
+                self.pending = 0;
+            }
         }
+    }
+}
+
+fn truncate_display(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > width.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+fn error_hint(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("rate limit") {
+        Some("rate limited — retry in a moment or switch models (m)")
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("api key")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication")
+    {
+        Some("check credentials with F2 settings")
+    } else if lower.contains("context")
+        || lower.contains("token limit")
+        || lower.contains("too long")
+        || lower.contains("maximum context")
+    {
+        Some("run /compact to shrink the context")
+    } else if lower.contains("permission") || lower.contains("denied") {
+        Some("adjust rules in /permissions")
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        Some("retry, or raise tools.shell_timeout_secs")
+    } else if lower.contains("connection") || lower.contains("dns") || lower.contains("network") {
+        Some("check the provider endpoint or network")
+    } else {
+        None
     }
 }
 
@@ -581,6 +839,10 @@ mod tests {
             .join("")
     }
 
+    fn math_engine() -> MathEngine {
+        MathEngine::new(crate::config::MathMode::Unicode)
+    }
+
     #[test]
     fn reasoning_is_captured_and_rendered() {
         let theme = Theme::from_name("mono-dark");
@@ -589,7 +851,7 @@ mod tests {
         chat.append_reasoning("first thought\nsecond thought\nthird thought\nfourth thought");
         chat.append_delta("final answer");
 
-        let lines = chat.build_lines(80, &[], &theme, &syntax);
+        let lines = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
         let text = rendered_text(&lines);
         assert!(text.contains("Thinking"));
         assert!(text.contains("first thought"));
@@ -597,7 +859,7 @@ mod tests {
         assert!(text.contains("final answer"));
 
         chat.toggle_thinking();
-        let expanded = rendered_text(&chat.build_lines(80, &[], &theme, &syntax));
+        let expanded = rendered_text(&chat.build_lines(80, &[], &theme, &syntax, &math_engine()));
         assert!(expanded.contains("fourth thought"));
         assert!(!expanded.contains("more lines"));
     }
@@ -610,12 +872,12 @@ mod tests {
         for index in 0..10_000 {
             chat.push_info(format!("line {index}"));
         }
-        let first = chat.build_lines(80, &[], &theme, &syntax);
+        let first = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
         assert_eq!(first.len(), chat.line_count);
-        let cached = chat.build_lines(80, &[], &theme, &syntax);
+        let cached = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
         assert_eq!(first.len(), cached.len());
         assert!(chat.transcript_cache.is_some());
-        let resized = chat.build_lines(40, &[], &theme, &syntax);
+        let resized = chat.build_lines(40, &[], &theme, &syntax, &math_engine());
         assert_eq!(resized.len(), first.len());
         assert_eq!(chat.transcript_cache.as_ref().unwrap().width, 40);
     }
@@ -656,9 +918,18 @@ mod tests {
                 completion_tokens: 100,
                 estimated: false,
                 model: "ollama/qwen3.5:9b".to_string(),
+                clock: None,
+                tools: 0,
+                files: 0,
             },
         );
-        let lines = chat.build_lines(60, &[], &Theme::dark(), &SyntaxEngine::new());
+        let lines = chat.build_lines(
+            60,
+            &[],
+            &Theme::dark(),
+            &SyntaxEngine::new(),
+            &math_engine(),
+        );
         let text: String = lines
             .iter()
             .flat_map(|line| line.spans.iter())
@@ -672,23 +943,23 @@ mod tests {
     #[test]
     fn tool_items_reference_the_log() {
         let mut chat = ChatState::new();
-        let tools = vec![ToolLogEntry {
-            id: "1".to_string(),
-            name: "read_file".to_string(),
-            arguments: "{\"path\":\"a\"}".to_string(),
-            output: "ok".to_string(),
-            is_error: false,
-            duration_ms: Some(3),
-            expanded: false,
-        }];
+        let mut entry = ToolLogEntry::new("1", "read_file", r#"{"path":"a"}"#);
+        entry.finish("ok".to_string(), false, Some(3), None);
+        let tools = vec![entry];
         chat.push_tool(0);
-        let lines = chat.build_lines(40, &tools, &Theme::dark(), &SyntaxEngine::new());
+        let lines = chat.build_lines(
+            40,
+            &tools,
+            &Theme::dark(),
+            &SyntaxEngine::new(),
+            &math_engine(),
+        );
         let text: String = lines
             .iter()
             .flat_map(|line| line.spans.iter())
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(text.contains("read_file"));
+        assert!(text.contains("Read(a)"));
         assert!(text.contains("ok"));
     }
 }

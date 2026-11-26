@@ -1,0 +1,6 @@
+id = "rust-fizzbuzz"
+description = "Implement FizzBuzz in `fizzbuzz`: return \"Fizz\" for multiples of 3, \"Buzz\" for 5, \"FizzBuzz\" for both, otherwise the number as text. Do not modify the tests in src/lib.rs. Run `cargo test` to verify."
+fixture = "fixture"
+command = "cargo test --quiet"
+timeout_secs = 180
+language = "rust"

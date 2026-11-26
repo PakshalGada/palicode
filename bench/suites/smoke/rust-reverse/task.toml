@@ -1,0 +1,6 @@
+id = "rust-reverse"
+description = "Reverse the characters of a string in `reverse`. Do not modify the tests in src/lib.rs. Run `cargo test` to verify."
+fixture = "fixture"
+command = "cargo test --quiet"
+timeout_secs = 180
+language = "rust"

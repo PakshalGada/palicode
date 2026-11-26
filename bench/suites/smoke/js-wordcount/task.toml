@@ -1,0 +1,6 @@
+id = "js-wordcount"
+description = "Count lowercase words in `text` and return an object. Do not modify the test file. Run `node --test` to verify."
+fixture = "fixture"
+command = "node --test"
+timeout_secs = 180
+language = "js"

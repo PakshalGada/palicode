@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{RwLock, broadcast, mpsc};
-use tracing::warn;
 
 const EVENT_CAPACITY: usize = 256;
 
@@ -365,8 +364,10 @@ impl SessionManager {
         let interrupt = Arc::new(AtomicBool::new(false));
         session.set_interrupt_token(interrupt.clone());
         if let Some(store) = &self.store {
+            let writer = crate::state::checkpoint::CheckpointWriter::spawn(store.clone());
+            writer.prime(&id);
             session.set_checkpoint_sink(Arc::new(StoreCheckpoint {
-                store: store.clone(),
+                writer,
                 session_id: id.clone(),
             }));
         }
@@ -521,15 +522,13 @@ impl SessionManager {
 }
 
 struct StoreCheckpoint {
-    store: StateStore,
+    writer: Arc<crate::state::checkpoint::CheckpointWriter>,
     session_id: String,
 }
 
 impl CheckpointSink for StoreCheckpoint {
     fn checkpoint(&self, messages: &[Message], kind: &str) {
-        if let Err(err) = self.store.save_checkpoint(&self.session_id, messages, kind) {
-            warn!(error = %err, session = %self.session_id, "background checkpoint failed");
-        }
+        self.writer.enqueue(&self.session_id, messages, kind);
     }
 }
 

@@ -1,0 +1,6 @@
+id = "rust-wordcount"
+description = "Count lowercase words in `text` in `word_count`. Treat any run of non-alphanumeric characters as a separator. Do not modify the tests in src/lib.rs. Run `cargo test` to verify."
+fixture = "fixture"
+command = "cargo test --quiet"
+timeout_secs = 180
+language = "rust"

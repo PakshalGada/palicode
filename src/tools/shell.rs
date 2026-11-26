@@ -150,11 +150,19 @@ impl Tool for RunShell {
             )));
         }
 
-        let output = super::process::run_with_stdin(
+        let observer: Option<super::process::OutputObserver> =
+            ctx.progress.as_ref().map(|reporter| {
+                let reporter = reporter.clone();
+                std::sync::Arc::new(move |stream, bytes: &[u8]| {
+                    reporter.report(stream, &String::from_utf8_lossy(bytes));
+                }) as super::process::OutputObserver
+            });
+        let output = super::process::run_with_stdin_observed(
             command_builder,
             Duration::from_secs(timeout_secs),
             ctx.max_output_bytes,
             stdin_input.as_deref().map(str::as_bytes),
+            observer,
         )
         .await
         .with_context(|| format!("cannot run command: {command}"))?;

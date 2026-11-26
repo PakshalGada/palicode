@@ -1,0 +1,6 @@
+id = "py-reverse"
+description = "Reverse the characters of a string in `reverse`. Do not modify the test file. Run `python3 -m unittest -q` to verify."
+fixture = "fixture"
+command = "python3 -m unittest -q"
+timeout_secs = 180
+language = "python"

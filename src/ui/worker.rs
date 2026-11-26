@@ -10,6 +10,7 @@ use crate::config::{ApprovalMode, Config};
 use crate::event::Event;
 use crate::provider::{self, Message};
 use crate::state::StateStore;
+use crate::state::checkpoint::CheckpointWriter;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -20,19 +21,33 @@ use tracing::warn;
 #[derive(Debug)]
 pub enum AgentCommand {
     Submit(String),
-    RunCustom { name: String, arguments: String },
-    RunSkill { name: String, arguments: String },
+    RunCustom {
+        name: String,
+        arguments: String,
+    },
+    RunSkill {
+        name: String,
+        arguments: String,
+    },
     LocalShell(String),
     GeneratePlan(String),
-    ExecutePlan { plan: Plan, selected: Vec<usize> },
+    ExecutePlan {
+        plan: Plan,
+        selected: Vec<usize>,
+    },
     SetModel(String),
     SetProvider(String),
-    SetProviderModel { provider: String, model: String },
+    SetProviderModel {
+        provider: String,
+        model: String,
+    },
     ListAllModels,
     SetMode(ApprovalMode),
     SetEffort(Option<String>),
     ClearHistory,
-    InitMemory { force: bool },
+    InitMemory {
+        force: bool,
+    },
     ShowMemory,
     ShowContext,
     ShowHooks,
@@ -52,6 +67,9 @@ pub enum AgentCommand {
     NewSession(String),
     SwitchSession(String),
     DeleteSession(String),
+    /// Replace the conversation with persisted history after the TUI is up.
+    Hydrate(Vec<Message>),
+    FlushCheckpoints,
 }
 
 #[derive(Debug, Clone)]
@@ -89,13 +107,31 @@ pub enum UiMessage {
     ModeChanged(ApprovalMode),
     Status(String),
     StatusLine(Option<String>),
+    ToolProgress {
+        id: String,
+        tail: String,
+    },
     Error(String),
     TurnFinished,
     PlanFinished(PlanOutcome),
+    /// Persisted history finished loading in the background.
+    Hydrated {
+        messages: Vec<Message>,
+        plan: Option<Plan>,
+        recovered: Option<String>,
+    },
+    /// The `@` file index is ready.
+    MentionsLoaded(Vec<String>),
+    /// A background provider probe finished; used to warm the model picker.
+    ModelsLoaded {
+        provider: String,
+        model: String,
+        groups: Vec<ModelGroup>,
+    },
 }
 
 struct StateCheckpointer {
-    store: StateStore,
+    writer: Arc<CheckpointWriter>,
     session_id: Arc<Mutex<String>>,
 }
 
@@ -106,9 +142,7 @@ impl CheckpointSink for StateCheckpointer {
             .lock()
             .map(|id| id.clone())
             .unwrap_or_else(|_| "default".to_string());
-        if let Err(err) = self.store.save_checkpoint(&session_id, messages, kind) {
-            warn!(error = %err, session = %session_id, "checkpoint failed");
-        }
+        self.writer.enqueue(&session_id, messages, kind);
     }
 }
 
@@ -128,11 +162,15 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     session.set_session_id(&initial_session);
     let session_id = Arc::new(Mutex::new(initial_session.clone()));
+    let mut checkpoints = None;
     if let Some(store) = &store {
+        let writer = CheckpointWriter::spawn(store.clone());
+        writer.prime(&initial_session);
         session.set_checkpoint_sink(Arc::new(StateCheckpointer {
-            store: store.clone(),
+            writer: Arc::clone(&writer),
             session_id: Arc::clone(&session_id),
         }));
+        checkpoints = Some(writer);
     }
     session.set_approver(Arc::new(TuiApprover { tx: ui.clone() }));
     session.set_asker(Arc::new(TuiAsker { tx: ui.clone() }));
@@ -145,6 +183,7 @@ pub fn spawn(
             session_id,
             commands,
             ui,
+            checkpoints,
         )
         .await;
     })
@@ -190,6 +229,7 @@ impl Asker for TuiAsker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut session: AgentSession,
     config: Config,
@@ -198,6 +238,7 @@ async fn run(
     session_id: Arc<Mutex<String>>,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     ui: mpsc::UnboundedSender<UiMessage>,
+    checkpoints: Option<Arc<CheckpointWriter>>,
 ) {
     let mut sessions: HashMap<String, Vec<Message>> = HashMap::new();
     let mut current_session = initial_session;
@@ -680,6 +721,10 @@ async fn run(
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::NewSession(id) => {
+                if let Some(writer) = &checkpoints {
+                    writer.flush();
+                    writer.prime(&id);
+                }
                 sessions.insert(current_session.clone(), session.export_messages());
                 set_session_id(&session_id, &id);
                 session.set_session_id(&id);
@@ -689,6 +734,10 @@ async fn run(
             }
             AgentCommand::SwitchSession(id) => {
                 if id != current_session {
+                    if let Some(writer) = &checkpoints {
+                        writer.flush();
+                        writer.prime(&id);
+                    }
                     sessions.insert(current_session.clone(), session.export_messages());
                     let messages = match sessions.get(&id).cloned() {
                         Some(messages) => Some(messages),
@@ -701,11 +750,21 @@ async fn run(
                     session.set_session_id(&id);
                     current_session = id;
                     match messages {
-                        Some(messages) => session.import_messages(messages),
+                        Some(messages) => session.load_history(messages),
                         None => session.reset(),
                     }
                 }
                 let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Hydrate(messages) => {
+                if !messages.is_empty() {
+                    session.load_history(messages);
+                }
+            }
+            AgentCommand::FlushCheckpoints => {
+                if let Some(writer) = &checkpoints {
+                    writer.flush();
+                }
             }
             AgentCommand::DeleteSession(id) => {
                 if id != current_session {
@@ -723,6 +782,9 @@ async fn run(
 
     session.finish().await;
     bus_task.abort();
+    if let Some(writer) = &checkpoints {
+        writer.shutdown();
+    }
 }
 
 async fn run_turn(
@@ -854,9 +916,10 @@ mod tests {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
         let shared_id = Arc::new(Mutex::new("default".to_string()));
+        let writer = CheckpointWriter::spawn(store.clone());
         let mut session = session(dir.path());
         session.set_checkpoint_sink(Arc::new(StateCheckpointer {
-            store: store.clone(),
+            writer: Arc::clone(&writer),
             session_id: shared_id.clone(),
         }));
         let worker = tokio::spawn(run(
@@ -867,6 +930,7 @@ mod tests {
             shared_id,
             command_rx,
             ui_tx,
+            Some(writer),
         ));
 
         command_tx
@@ -928,6 +992,7 @@ mod tests {
             Arc::new(Mutex::new("default".to_string())),
             command_rx,
             ui_tx,
+            None,
         ));
 
         command_tx

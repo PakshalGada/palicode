@@ -95,6 +95,41 @@ pub struct GeneralConfig {
     /// Ask Anthropic to add prompt-cache breakpoints. Other providers cache
     /// automatically and ignore this.
     pub prompt_cache: bool,
+    /// Capability profile. `auto` infers one from the provider: frontier
+    /// providers get the full tool set, local runtimes get a small one.
+    pub model_profile: ModelProfile,
+}
+
+/// How much of the harness a model is assumed to handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelProfile {
+    /// Infer from the provider name.
+    #[default]
+    Auto,
+    /// Every built-in tool.
+    Full,
+    /// A compact tool set for unknown/self-hosted models.
+    Core,
+    /// The smallest set, for Ollama/llama.cpp/LM Studio style models.
+    Local,
+}
+
+impl ModelProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelProfile::Auto => "auto",
+            ModelProfile::Full => "full",
+            ModelProfile::Core => "core",
+            ModelProfile::Local => "local",
+        }
+    }
+}
+
+impl fmt::Display for ModelProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,11 +823,98 @@ impl Default for SandboxConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutMode {
+    /// Content-first: full-width transcript, chrome lives in overlays.
+    #[default]
+    Focus,
+    /// The classic three-column project / chat / rail layout.
+    Panes,
+}
+
+impl fmt::Display for LayoutMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Focus => "focus",
+            Self::Panes => "panes",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MotionMode {
+    #[default]
+    Full,
+    Reduced,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MathMode {
+    #[default]
+    Unicode,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpinnerMode {
+    #[default]
+    Verbs,
+    Dots,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TuiConfig {
     pub mouse: bool,
     pub vim_nav: bool,
+    pub layout: LayoutMode,
+    pub motion: MotionMode,
+    pub math: MathMode,
+    pub spinner: SpinnerMode,
+    pub timestamps: bool,
+    pub tool_tail_lines: u8,
+    pub code_wrap: bool,
+    pub queue: bool,
+    pub color: ColorMode,
+}
+
+impl TuiConfig {
+    /// True when motion effects should animate.
+    pub fn motion_enabled(&self) -> bool {
+        self.motion == MotionMode::Full
+            && std::env::var_os("PALICODE_MOTION").is_none_or(|value| {
+                !matches!(
+                    value.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "off" | "0" | "false" | "none"
+                )
+            })
+    }
+
+    /// True when reduced-motion behavior applies.
+    pub fn reduced_motion(&self) -> bool {
+        self.motion == MotionMode::Reduced
+            || std::env::var_os("PALICODE_MOTION").is_some_and(|value| {
+                matches!(
+                    value.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "reduced" | "reduce"
+                )
+            })
+    }
 }
 
 impl Default for GeneralConfig {
@@ -815,6 +937,7 @@ impl Default for GeneralConfig {
             output_cost_per_mtok: 0.0,
             reasoning_effort: None,
             prompt_cache: true,
+            model_profile: ModelProfile::Auto,
         }
     }
 }
@@ -854,6 +977,15 @@ impl Default for TuiConfig {
         Self {
             mouse: true,
             vim_nav: true,
+            layout: LayoutMode::Focus,
+            motion: MotionMode::Full,
+            math: MathMode::Unicode,
+            spinner: SpinnerMode::Verbs,
+            timestamps: true,
+            tool_tail_lines: 3,
+            code_wrap: true,
+            queue: true,
+            color: ColorMode::Auto,
         }
     }
 }
@@ -928,7 +1060,19 @@ impl ProviderConfig {
             return Some(key);
         }
         // Settings stores keys outside config.toml (user-only permissions).
-        crate::credentials::key_for(&self.name)
+        let stored = crate::credentials::key_for(&self.name);
+        if stored.is_some() {
+            return stored;
+        }
+        // OpenCode Go and Console share one API key, but credentials are saved
+        // under the provider name the user connected. Let `opencode-go` (and
+        // other opencode variants) reuse the key stored for `opencode`.
+        if self.name != crate::credentials::OPENCODE_PROVIDER
+            && self.name.starts_with(crate::credentials::OPENCODE_PROVIDER)
+        {
+            return crate::credentials::key_for(crate::credentials::OPENCODE_PROVIDER);
+        }
+        None
     }
 
     /// True when no credential is required, or one is configured.
@@ -1459,6 +1603,24 @@ action = "ask"
     }
 
     #[test]
+    fn parses_tui_layout_and_motion_knobs() {
+        let config: Config = toml::from_str(
+            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\ntool_tail_lines = 5\nqueue = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.tui.layout, LayoutMode::Panes);
+        assert_eq!(config.tui.motion, MotionMode::Off);
+        assert_eq!(config.tui.math, MathMode::Raw);
+        assert_eq!(config.tui.spinner, SpinnerMode::None);
+        assert_eq!(config.tui.tool_tail_lines, 5);
+        assert!(!config.tui.queue);
+        let default = Config::default();
+        assert_eq!(default.tui.layout, LayoutMode::Focus);
+        assert_eq!(default.tui.math, MathMode::Unicode);
+        assert!(default.tui.queue);
+    }
+
+    #[test]
     fn normalizes_ollama_hosts() {
         assert_eq!(
             normalize_ollama_host("localhost:11434"),
@@ -1635,6 +1797,16 @@ style = "concise"
             aliases.general.approval_mode,
             ApprovalMode::BypassPermissions
         );
+    }
+
+    #[test]
+    fn parses_model_profiles() {
+        let config: Config = toml::from_str("[general]\nmodel_profile = \"local\"\n").unwrap();
+        assert_eq!(config.general.model_profile, ModelProfile::Local);
+        let config: Config = toml::from_str("[general]\nmodel_profile = \"core\"\n").unwrap();
+        assert_eq!(config.general.model_profile, ModelProfile::Core);
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.general.model_profile, ModelProfile::Auto);
     }
 
     #[test]

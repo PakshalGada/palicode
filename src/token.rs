@@ -10,6 +10,73 @@ pub fn estimate_tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(4).max(1)
 }
 
+/// Approximate characters per token for a provider/model family.
+///
+/// Local SentencePiece tokenizers produce fewer characters per token than the
+/// OpenAI/Anthropic BPE families, which matters most for compaction decisions.
+pub fn chars_per_token(provider: &str, model: &str) -> f64 {
+    let provider = provider.to_ascii_lowercase();
+    let model = model.to_ascii_lowercase();
+    let local = provider.contains("ollama")
+        || provider.contains("lmstudio")
+        || provider.contains("llama")
+        || ["qwen", "llama", "mistral", "gemma", "phi", "deepseek"]
+            .iter()
+            .any(|family| model.contains(family));
+    if local {
+        3.4
+    } else if model.contains("claude") || model.contains("anthropic") {
+        3.8
+    } else {
+        4.0
+    }
+}
+
+/// Model-aware estimate. Non-ASCII text (CJK, emoji) is token-dense, so the
+/// effective ratio is lowered when it makes up a meaningful share.
+pub fn estimate_tokens_for(provider: &str, model: &str, text: &str) -> u64 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        return 1;
+    }
+    let non_ascii = text.chars().filter(|ch| !ch.is_ascii()).count();
+    let density = non_ascii as f64 / chars as f64;
+    let ratio = if density > 0.20 {
+        1.7
+    } else {
+        chars_per_token(provider, model)
+    };
+    ((chars as f64 / ratio).ceil() as u64).max(1)
+}
+
+/// Model-aware estimate for stored history, cached by a content hash.
+pub fn estimate_message_tokens(provider: &str, model: &str, content: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+
+    const CACHE_LIMIT: usize = 4_096;
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<u64, u64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut hasher = DefaultHasher::new();
+    provider.hash(&mut hasher);
+    model.hash(&mut hasher);
+    content.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Ok(mut cache) = cache.lock() {
+        if let Some(tokens) = cache.get(&key) {
+            return *tokens;
+        }
+        let tokens = estimate_tokens_for(provider, model, content);
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, tokens);
+        return tokens;
+    }
+    estimate_tokens_for(provider, model, content)
+}
+
 /// Estimated token count for a JSON value (used for tool schemas/arguments).
 pub fn estimate_json_tokens(value: &serde_json::Value) -> u64 {
     estimate_tokens(&value.to_string())
@@ -97,6 +164,35 @@ mod tests {
     fn estimates_about_four_chars_per_token() {
         assert_eq!(estimate_tokens("12345678"), 2);
         assert_eq!(estimate_tokens(""), 1);
+    }
+
+    #[test]
+    fn local_tokenizers_are_denser() {
+        let text = "a".repeat(340);
+        assert!(estimate_tokens_for("ollama", "qwen3.5:9b", &text) >= 100);
+        assert!(
+            estimate_tokens_for("ollama", "qwen3.5:9b", &text)
+                > estimate_tokens_for("openai", "gpt-4.1", &text)
+        );
+    }
+
+    #[test]
+    fn cjk_text_is_token_dense() {
+        let cjk = "你好世界".repeat(50);
+        let ascii = "hello world ".repeat(10);
+        assert!(
+            estimate_tokens_for("openai", "gpt-4.1", &cjk)
+                > estimate_tokens_for("openai", "gpt-4.1", &ascii)
+        );
+    }
+
+    #[test]
+    fn message_estimates_are_cached_and_stable() {
+        let text = "fn main() { println!(\"hello\"); }";
+        let first = estimate_message_tokens("ollama", "qwen3.5:9b", text);
+        let second = estimate_message_tokens("ollama", "qwen3.5:9b", text);
+        assert_eq!(first, second);
+        assert_eq!(first, estimate_tokens_for("ollama", "qwen3.5:9b", text));
     }
 
     #[test]

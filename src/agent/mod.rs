@@ -6,7 +6,9 @@
 
 pub mod executor;
 pub mod plan;
+pub mod profile;
 pub mod subagent;
+pub mod tool_args;
 pub mod worktree;
 
 use crate::approval::{
@@ -14,7 +16,7 @@ use crate::approval::{
     PermissionEngine, subjects_for,
 };
 use crate::commands::CommandRegistry;
-use crate::config::{ApprovalMode, Config, HookEvent};
+use crate::config::{ApprovalMode, Config, HookEvent, ModelProfile};
 use crate::event::{Event, EventBus};
 use crate::hooks::{HookEngine, HookOutcome};
 use crate::memory::{self, ProjectMemory};
@@ -112,6 +114,8 @@ struct PreparedToolCall {
     started: Instant,
     /// Set when authorization failed; the call still records a result.
     pre_error: Option<String>,
+    /// What the argument repair pipeline changed, if anything.
+    repair_note: Option<String>,
 }
 
 impl PreparedToolCall {
@@ -151,6 +155,12 @@ pub struct TurnResult {
 pub struct AgentSession {
     provider: Arc<dyn Provider>,
     model: String,
+    /// Capability profile resolved from the provider/model at construction.
+    profile: ModelProfile,
+    /// The registry before profile filtering, so provider switches can widen it.
+    full_registry: ToolRegistry,
+    base_max_read_lines: usize,
+    base_max_output_bytes: usize,
     effort: Option<String>,
     registry: ToolRegistry,
     ctx: ToolContext,
@@ -189,6 +199,18 @@ pub struct AgentSession {
     step_limit_reached: bool,
     /// Tool invocations from the current turn (JSON output schema).
     tool_results: Vec<ToolRunRecord>,
+    /// Per-turn count of identical failing calls, for loop detection.
+    failure_counts: HashMap<String, u32>,
+    loop_detections: u32,
+}
+
+/// Result of a verification command.
+#[derive(Debug, Clone)]
+pub struct VerifyOutcome {
+    pub command: String,
+    pub success: bool,
+    /// Truncated stdout/stderr suitable for feeding back to the model.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +257,20 @@ impl AgentSession {
         bus: EventBus,
         depth: usize,
     ) -> Self {
+        let profile =
+            profile::resolve_profile(config.general.model_profile, provider.name(), &model);
+        debug!(
+            provider = provider.name(),
+            model = %model,
+            profile = %profile,
+            "resolved capability profile"
+        );
+        let full_registry = registry.clone();
+        let registry = registry.for_profile(profile);
+        let mut ctx = ctx;
+        let base_max_read_lines = ctx.max_read_lines;
+        let base_max_output_bytes = ctx.max_output_bytes;
+        profile::apply_context_limits(&mut ctx, profile);
         let mut base_system_prompt = config
             .general
             .system_prompt
@@ -250,8 +286,26 @@ impl AgentSession {
             _ => {}
         }
         let memory = ProjectMemory::load(&ctx.cwd, &config.memory, config.project_trusted);
-        let system_prompt = compose_system_prompt(&base_system_prompt, &memory, &ctx);
-        let memory_tokens = estimate_tokens(&memory.render_prompt());
+        let mut system_prompt = compose_system_prompt(&base_system_prompt, &memory, &ctx);
+        // Profiles without `task` should not be told to delegate research to it.
+        if config.general.system_prompt.is_none() && registry.get("task").is_none() {
+            system_prompt = system_prompt.replace(
+                "- Use the task tool for read-only research that would otherwise flood the conversation.\n",
+                "",
+            );
+        }
+        if profile != ModelProfile::Full {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(
+                &crate::context::repo_map::prompt_section(
+                    &ctx.cwd,
+                    crate::context::repo_map::default_budget(),
+                )
+                .unwrap_or_else(|| crate::context::repo_map::hint().to_string()),
+            );
+        }
+        let memory_tokens =
+            crate::token::estimate_message_tokens(provider.name(), &model, &memory.render_prompt());
         let messages = vec![Message::system(system_prompt.clone())];
         let permissions =
             PermissionEngine::new(config.general.approval_mode, &config.permissions, &ctx.cwd);
@@ -260,6 +314,14 @@ impl AgentSession {
         let approver: Arc<dyn Approver> = Arc::new(NonInteractiveApprover::default());
         let compact_after_chars = config.general.compact_after_chars;
         let compact_keep_messages = config.general.compact_keep_messages;
+        let (compact_after_chars, compact_keep_messages) = calibrate_compaction(
+            &config,
+            provider.name(),
+            &model,
+            profile,
+            compact_after_chars,
+            compact_keep_messages,
+        );
         let verify_command = config.general.verify_command.clone();
         let verify_retries = config.general.verify_retries;
         let loaded_rules = memory.always_rules().map(|rule| rule.id.clone()).collect();
@@ -270,6 +332,10 @@ impl AgentSession {
         let mut session = Self {
             provider,
             model,
+            profile,
+            full_registry,
+            base_max_read_lines,
+            base_max_output_bytes,
             effort,
             registry,
             ctx,
@@ -306,6 +372,8 @@ impl AgentSession {
             budget_exceeded: false,
             step_limit_reached: false,
             tool_results: Vec::new(),
+            failure_counts: HashMap::new(),
+            loop_detections: 0,
         };
         session.install_subagent();
         session
@@ -337,9 +405,34 @@ impl AgentSession {
         &self.model
     }
 
+    /// Effective capability profile for this session.
+    pub fn profile(&self) -> ModelProfile {
+        self.profile
+    }
+
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.model = model.into();
+        self.refresh_profile();
+    }
+
+    /// Re-resolve the capability profile after a provider or model change.
+    fn refresh_profile(&mut self) {
+        let profile = profile::resolve_profile(
+            self.config.general.model_profile,
+            self.provider.name(),
+            &self.model,
+        );
+        self.profile = profile;
+        self.registry = self.full_registry.for_profile(profile);
+        let (read_lines, output_bytes) = profile::context_limits(
+            profile,
+            self.base_max_read_lines,
+            self.base_max_output_bytes,
+        );
+        self.ctx.max_read_lines = read_lines;
+        self.ctx.max_output_bytes = output_bytes;
         self.install_subagent();
+        self.recompose_system_prompt();
     }
 
     pub fn effort(&self) -> Option<&str> {
@@ -351,8 +444,10 @@ impl AgentSession {
     }
 
     pub fn set_checkpoint_sink(&mut self, sink: Arc<dyn CheckpointSink>) {
+        // The caller has already imported any persisted history. Persisting an
+        // empty snapshot here would race a deferred hydration and could wipe
+        // the session, so the first write happens at the next real checkpoint.
         self.checkpoint_sink = Some(sink);
-        self.checkpoint("attach");
     }
 
     fn checkpoint(&self, kind: &str) {
@@ -367,6 +462,79 @@ impl AgentSession {
 
     pub fn verify_retries(&self) -> usize {
         self.verify_retries
+    }
+
+    /// Run one verification command in the workspace.
+    ///
+    /// Shared by plan execution and the automatic post-edit check in the turn
+    /// loop. Output is truncated so it can be fed back to the model.
+    pub async fn run_verification(&self, command: &str) -> Result<VerifyOutcome> {
+        let ctx = self.context();
+        let mut builder = tokio::process::Command::new(&ctx.shell);
+        builder
+            .arg("-c")
+            .arg(command)
+            .current_dir(&ctx.cwd)
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb");
+        let output =
+            crate::tools::process::run(builder, Duration::from_secs(600), ctx.max_output_bytes)
+                .await?;
+        let success = output.success();
+        let mut detail = String::new();
+        if !output.stdout.trim().is_empty() {
+            detail.push_str("stdout:\n");
+            detail.push_str(output.stdout.trim());
+            detail.push('\n');
+        }
+        if !output.stderr.trim().is_empty() {
+            detail.push_str("stderr:\n");
+            detail.push_str(output.stderr.trim());
+            detail.push('\n');
+        }
+        detail = truncate_middle(&detail, 6_000);
+        Ok(VerifyOutcome {
+            command: command.to_string(),
+            success,
+            detail,
+        })
+    }
+
+    /// Run the configured verification command, if any.
+    pub async fn run_verify(&self) -> Option<Result<VerifyOutcome>> {
+        let command = self.verify_command.clone()?;
+        Some(self.run_verification(&command).await)
+    }
+
+    /// Unfinished todos, bounded for reminders.
+    pub fn pending_todos(&self) -> Vec<String> {
+        self.ctx
+            .todos
+            .lock()
+            .map(|todos| {
+                todos
+                    .iter()
+                    .filter(|todo| todo.status != "completed")
+                    .map(|todo| todo.content.clone())
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn loop_guard(&self, call: &ToolCall) -> Option<String> {
+        let count = self
+            .failure_counts
+            .get(&tool_signature(call))
+            .copied()
+            .unwrap_or(0);
+        (count >= 2).then(|| {
+            format!(
+                "loop detected: `{}` was already called with identical arguments and failed twice. \
+                 Do not repeat it. Change the arguments, choose a different tool, or stop and explain what is blocked.",
+                call.name
+            )
+        })
     }
 
     /// Summarize older history once it grows beyond the configured threshold.
@@ -487,7 +655,7 @@ impl AgentSession {
     pub fn set_provider(&mut self, provider: Arc<dyn Provider>, model: impl Into<String>) {
         self.provider = provider;
         self.model = model.into();
-        self.install_subagent();
+        self.refresh_profile();
     }
 
     pub fn registry(&self) -> &ToolRegistry {
@@ -508,7 +676,19 @@ impl AgentSession {
     }
 
     /// Replace the conversation (must include a system message).
-    pub fn import_messages(&mut self, mut messages: Vec<Message>) {
+    pub fn import_messages(&mut self, messages: Vec<Message>) {
+        self.install_messages(messages, true);
+    }
+
+    /// Replace the conversation without writing a checkpoint.
+    ///
+    /// Used for deferred hydration: the messages are already on disk, so an
+    /// immediate full rewrite would be wasted work.
+    pub fn load_history(&mut self, messages: Vec<Message>) {
+        self.install_messages(messages, false);
+    }
+
+    fn install_messages(&mut self, mut messages: Vec<Message>, checkpoint: bool) {
         if messages.is_empty() {
             self.reset();
             return;
@@ -536,7 +716,9 @@ impl AgentSession {
             ));
         }
         self.messages = messages;
-        self.checkpoint("import");
+        if checkpoint {
+            self.checkpoint("import");
+        }
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -547,7 +729,11 @@ impl AgentSession {
         self.base_system_prompt = prompt.into();
         self.system_prompt =
             compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
-        self.memory_tokens = estimate_tokens(&self.memory.render_prompt());
+        self.memory_tokens = crate::token::estimate_message_tokens(
+            self.provider.name(),
+            &self.model,
+            &self.memory.render_prompt(),
+        );
         self.reset();
     }
 
@@ -563,7 +749,11 @@ impl AgentSession {
             .always_rules()
             .map(|rule| rule.id.clone())
             .collect();
-        self.memory_tokens = estimate_tokens(&self.memory.render_prompt());
+        self.memory_tokens = crate::token::estimate_message_tokens(
+            self.provider.name(),
+            &self.model,
+            &self.memory.render_prompt(),
+        );
         self.system_prompt =
             compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
         if let Some(system) = self.messages.first_mut() {
@@ -650,6 +840,22 @@ impl AgentSession {
     fn recompose_system_prompt(&mut self) {
         self.system_prompt =
             compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
+        if self.profile != ModelProfile::Full {
+            self.system_prompt.push_str("\n\n");
+            self.system_prompt.push_str(
+                &crate::context::repo_map::prompt_section(
+                    &self.ctx.cwd,
+                    crate::context::repo_map::default_budget(),
+                )
+                .unwrap_or_else(|| crate::context::repo_map::hint().to_string()),
+            );
+        }
+        if self.profile != ModelProfile::Full && self.registry.get("task").is_none() {
+            self.system_prompt = self.system_prompt.replace(
+                "- Use the task tool for read-only research that would otherwise flood the conversation.\n",
+                "",
+            );
+        }
         if let Some(system) = self.messages.first_mut() {
             system.content = Some(self.system_prompt.clone());
         }
@@ -685,20 +891,26 @@ impl AgentSession {
 
     /// Estimated context usage broken down by category.
     pub fn context_usage(&self) -> ContextUsage {
+        let provider = self.provider.name();
         let conversation = self
             .messages
             .iter()
             .skip(1)
             .map(|message| {
-                message
-                    .content
-                    .as_ref()
-                    .map_or(0, |content| estimate_tokens(content))
-                    + message
-                        .tool_calls
-                        .iter()
-                        .map(|call| estimate_tokens(&call.name) + estimate_tokens(&call.arguments))
-                        .sum::<u64>()
+                message.content.as_ref().map_or(0, |content| {
+                    crate::token::estimate_message_tokens(provider, &self.model, content)
+                }) + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        estimate_tokens(&call.name)
+                            + crate::token::estimate_message_tokens(
+                                provider,
+                                &self.model,
+                                &call.arguments,
+                            )
+                    })
+                    .sum::<u64>()
             })
             .sum();
         let tools = self
@@ -713,11 +925,15 @@ impl AgentSession {
             .sum();
         ContextUsage {
             window: crate::token::context_window_with_override(
-                self.provider.name(),
+                provider,
                 &self.model,
                 self.config.general.context_window,
             ),
-            system: estimate_tokens(&self.base_system_prompt),
+            system: crate::token::estimate_message_tokens(
+                provider,
+                &self.model,
+                &self.base_system_prompt,
+            ),
             memory: self.memory_tokens,
             tools,
             conversation,
@@ -1022,6 +1238,8 @@ impl AgentSession {
         self.budget_exceeded = false;
         self.interrupt.store(false, Ordering::SeqCst);
         self.tool_results.clear();
+        self.failure_counts.clear();
+        self.loop_detections = 0;
         // Begin a file-history turn so /rewind can restore mutations.
         if let Ok(mut history) = self.ctx.history.lock() {
             history.begin_turn();
@@ -1062,6 +1280,8 @@ impl AgentSession {
 
         let mut result = TurnResult::default();
         let mut compacted_this_turn = false;
+        let mut auto_verify_runs = 0usize;
+        let mut last_verify_failure: Option<String> = None;
         'turn: for step in 0..self.max_steps {
             result.steps = step + 1;
             let response_started = Instant::now();
@@ -1141,8 +1361,13 @@ impl AgentSession {
                     .map(|usage| usage.completion_tokens)
                     .filter(|tokens| *tokens > 0);
                 let estimated = provider_tokens.is_none();
-                let completion_tokens =
-                    provider_tokens.unwrap_or_else(|| estimate_tokens(&response.content));
+                let completion_tokens = provider_tokens.unwrap_or_else(|| {
+                    crate::token::estimate_tokens_for(
+                        self.provider.name(),
+                        &self.model,
+                        &response.content,
+                    )
+                });
                 dispatch(
                     &self.bus,
                     &mut *emit,
@@ -1189,6 +1414,29 @@ impl AgentSession {
                     )));
                     continue 'turn;
                 }
+                if self.profile != ModelProfile::Full && self.stop_continuations < 2 {
+                    let mut reminders = Vec::new();
+                    let pending = self.pending_todos();
+                    if !pending.is_empty() {
+                        reminders.push(format!(
+                            "You still have unfinished todos:\n- {}",
+                            pending.join("\n- ")
+                        ));
+                    }
+                    if let Some(detail) = last_verify_failure.take() {
+                        reminders.push(format!(
+                            "The last verification failed and has not been fixed:\n{detail}"
+                        ));
+                    }
+                    if !reminders.is_empty() {
+                        self.stop_continuations += 1;
+                        self.messages.push(Message::user(format!(
+                            "<system-reminder>\n{}\n</system-reminder>",
+                            reminders.join("\n\n")
+                        )));
+                        continue 'turn;
+                    }
+                }
                 self.checkpoint("turn_end");
                 self.bus.publish(Event::Status("idle".to_string()));
                 return Ok(result);
@@ -1216,6 +1464,7 @@ impl AgentSession {
             }
 
             let mut index = 0;
+            let results_before = self.tool_results.len();
             while index < prepared_calls.len() {
                 match prepared_calls[index].clone() {
                     Prepared::Finished {
@@ -1229,6 +1478,21 @@ impl AgentSession {
                         index += 1;
                     }
                     Prepared::Ready(ready) => {
+                        if ready.pre_error.is_none()
+                            && let Some(error) = self.loop_guard(&ready.call)
+                        {
+                            self.loop_detections += 1;
+                            let observation =
+                                self.finish_ready(ready, Err(error), &mut *emit).await;
+                            self.record_observation(observation);
+                            index += 1;
+                            if self.loop_detections >= 3 {
+                                bail!(
+                                    "repeated failing tool calls; stopping to avoid a loop. Change the approach or provide more context."
+                                );
+                            }
+                            continue;
+                        }
                         if ready.is_pre_failed() || !self.tool_is_concurrency_safe(&ready.call.name)
                         {
                             let result = if let Some(error) = ready.pre_error.clone() {
@@ -1236,8 +1500,9 @@ impl AgentSession {
                             } else {
                                 let name = ready.call.name.clone();
                                 let args = ready.args.clone();
+                                let call_ctx = self.context_for_call(&ready.call.id);
                                 self.registry
-                                    .execute(&name, args, &self.ctx)
+                                    .execute(&name, args, &call_ctx)
                                     .await
                                     .map_err(|err| format!("{err:#}"))
                             };
@@ -1269,13 +1534,13 @@ impl AgentSession {
                             .collect();
 
                         let registry = &self.registry;
-                        let ctx = &self.ctx;
                         let futures = batch.iter().map(|ready| {
                             let name = ready.call.name.clone();
                             let args = ready.args.clone();
+                            let ctx = self.context_for_call(&ready.call.id);
                             async move {
                                 registry
-                                    .execute(&name, args, ctx)
+                                    .execute(&name, args, &ctx)
                                     .await
                                     .map_err(|err| format!("{err:#}"))
                             }
@@ -1286,6 +1551,60 @@ impl AgentSession {
                             self.record_observation(observation);
                         }
                         index = end;
+                    }
+                }
+            }
+
+            // Small models get a deterministic verification pass after edits
+            // instead of relying on them to remember to test.
+            let batch_mutated = self.tool_results[results_before..]
+                .iter()
+                .any(|record| !record.is_error && is_mutation_tool(&record.name));
+            if batch_mutated
+                && self.profile != ModelProfile::Full
+                && auto_verify_runs < 3
+                && let Some(command) = self.verify_command.clone()
+            {
+                auto_verify_runs += 1;
+                dispatch(
+                    &self.bus,
+                    &mut *emit,
+                    AgentEvent::Status(format!("▶ verifying: {command}")),
+                );
+                match self.run_verification(&command).await {
+                    Ok(outcome) if outcome.success => {
+                        last_verify_failure = None;
+                        self.pending_reminders.push(format!(
+                            "Automatic verification `{command}` passed after your edits."
+                        ));
+                        dispatch(
+                            &self.bus,
+                            &mut *emit,
+                            AgentEvent::Status("✓ verification passed".to_string()),
+                        );
+                    }
+                    Ok(outcome) => {
+                        let detail = if outcome.detail.trim().is_empty() {
+                            "(no output)".to_string()
+                        } else {
+                            outcome.detail
+                        };
+                        last_verify_failure = Some(detail.clone());
+                        self.pending_reminders.push(format!(
+                            "Automatic verification `{command}` FAILED after your edits:\n{detail}\nFix the failures before continuing."
+                        ));
+                        dispatch(
+                            &self.bus,
+                            &mut *emit,
+                            AgentEvent::Status(
+                                "✗ verification failed; feeding the output back".to_string(),
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.pending_reminders.push(format!(
+                            "Automatic verification `{command}` could not run: {err:#}"
+                        ));
                     }
                 }
             }
@@ -1417,6 +1736,8 @@ impl AgentSession {
         request: ChatRequest,
         emit: EventSink<'_>,
     ) -> Result<(ChatResponse, bool)> {
+        let started = Instant::now();
+        let _timing = crate::trace::provider();
         let mut stream = self
             .provider
             .chat_stream(request)
@@ -1425,6 +1746,7 @@ impl AgentSession {
 
         let mut response: Option<ChatResponse> = None;
         let mut text_streamed = false;
+        let mut first_token = false;
         loop {
             let event = tokio::select! {
                 event = stream.next() => event,
@@ -1440,10 +1762,22 @@ impl AgentSession {
             };
             match event? {
                 crate::provider::StreamEvent::TextDelta(delta) => {
+                    if !first_token {
+                        first_token = true;
+                        crate::trace::record_first_token_us(
+                            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                        );
+                    }
                     text_streamed = true;
                     dispatch(&self.bus, &mut *emit, AgentEvent::TextDelta(delta));
                 }
                 crate::provider::StreamEvent::ReasoningDelta(delta) => {
+                    if !first_token {
+                        first_token = true;
+                        crate::trace::record_first_token_us(
+                            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                        );
+                    }
                     dispatch(&self.bus, &mut *emit, AgentEvent::ReasoningDelta(delta));
                 }
                 crate::provider::StreamEvent::Finished(finished) => {
@@ -1567,6 +1901,18 @@ impl AgentSession {
         }
     }
 
+    /// Clone the context for one tool call and attach a progress reporter.
+    fn context_for_call(&self, id: &str) -> crate::tools::ToolContext {
+        let mut ctx = self.ctx.clone();
+        if let Some(tx) = &self.ctx.progress_tx {
+            ctx.progress = Some(std::sync::Arc::new(crate::tools::ProgressReporter::new(
+                tx.clone(),
+                id,
+            )));
+        }
+        ctx
+    }
+
     /// Run pre-checks (parse, PreToolUse hook, authorization) for one call.
     async fn prepare_tool_call(
         &mut self,
@@ -1575,6 +1921,44 @@ impl AgentSession {
         allowed_tools: &[String],
         emit: EventSink<'_>,
     ) -> Prepared {
+        let mut call = call;
+        let started = Instant::now();
+        let finished = |call: ToolCall, error: String, started: Instant| Prepared::Finished {
+            call,
+            output: Err(error),
+            duration_ms: started.elapsed().as_millis(),
+        };
+
+        // Repair the name and arguments before anything observes the call.
+        let (args, repair_note) = {
+            let names = self.registry.names();
+            match crate::agent::tool_args::repair_tool_call(
+                &call.name,
+                &call.arguments,
+                &names,
+                |name| self.registry.get(name).map(|tool| tool.schema()),
+            ) {
+                Ok(repaired) => {
+                    let note = repaired.note();
+                    call.name = repaired.name;
+                    call.arguments = repaired.arguments.to_string();
+                    (repaired.arguments, note)
+                }
+                Err(failure) => {
+                    dispatch(
+                        &self.bus,
+                        &mut *emit,
+                        AgentEvent::ToolCall {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        },
+                    );
+                    return finished(call, failure.message, started);
+                }
+            }
+        };
+
         dispatch(
             &self.bus,
             &mut *emit,
@@ -1584,31 +1968,9 @@ impl AgentSession {
                 arguments: call.arguments.clone(),
             },
         );
-
-        let started = Instant::now();
-        let finished = |call: ToolCall, error: String, started: Instant| Prepared::Finished {
-            call,
-            output: Err(error),
-            duration_ms: started.elapsed().as_millis(),
-        };
-
-        let parsed = if call.arguments.trim().is_empty() {
-            Ok(serde_json::json!({}))
-        } else {
-            serde_json::from_str::<Value>(&call.arguments)
-                .with_context(|| "tool arguments are not valid JSON")
-        };
-        let args = match parsed {
-            Ok(args) if args.is_object() => args,
-            Ok(_) => {
-                return finished(
-                    call,
-                    "tool arguments must be a JSON object".to_string(),
-                    started,
-                );
-            }
-            Err(err) => return finished(call, format!("{err:#}"), started),
-        };
+        if let Some(note) = &repair_note {
+            debug!(tool = %call.name, note = %note, "repaired tool call");
+        }
 
         let pre = self
             .run_hook(
@@ -1650,6 +2012,7 @@ impl AgentSession {
             args,
             started,
             pre_error,
+            repair_note,
         })
     }
 
@@ -1673,6 +2036,7 @@ impl AgentSession {
             call,
             args,
             pre_error,
+            repair_note,
             ..
         } = ready;
         let output = match pre_error {
@@ -1735,6 +2099,18 @@ impl AgentSession {
             },
         };
 
+        let output = match repair_note {
+            Some(note) => match output {
+                Ok(mut tool_output) => {
+                    tool_output.content =
+                        format!("[args repaired] {note}\n{}", tool_output.content);
+                    Ok(tool_output)
+                }
+                Err(error) => Err(format!("[args repaired] {note}\n{error}")),
+            },
+            None => output,
+        };
+
         if let Ok(tool_output) = &output
             && let Some(activation) = &tool_output.activation
         {
@@ -1783,14 +2159,20 @@ impl AgentSession {
             Err(error) => (
                 format!(
                     "ERROR: {error}\n\
-                     [reflection] The tool call failed. Diagnose the cause before proceeding; \
-                     do not repeat the same call unchanged."
+                     [reflection] {playbook}",
+                    playbook = error_playbook(&call.name)
                 ),
                 Vec::new(),
                 true,
                 crate::tools::OutputMetadata::default(),
             ),
         };
+        let signature = tool_signature(&call);
+        if is_error {
+            *self.failure_counts.entry(signature).or_insert(0) += 1;
+        } else {
+            self.failure_counts.remove(&signature);
+        }
         let content = truncate_middle(&content, self.ctx.max_output_bytes);
         debug!(
             tool = %call.name,
@@ -1831,6 +2213,51 @@ impl AgentSession {
 fn dispatch(bus: &EventBus, emit: &mut (dyn FnMut(AgentEvent) + Send), event: AgentEvent) {
     bus.publish(Event::Agent(event.clone()));
     emit(event);
+}
+
+fn tool_signature(call: &ToolCall) -> String {
+    format!("{}:{}", call.name, call.arguments)
+}
+
+fn is_mutation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+    )
+}
+
+/// Per-tool recovery hints appended to a failed observation.
+fn error_playbook(name: &str) -> &'static str {
+    match name {
+        "read_file" => {
+            "Check the path (glob/list_dir) and read a smaller range with offset/limit if the file is large."
+        }
+        "edit_file" => {
+            "Re-read the file first. old_string must match exactly and be unique; include more surrounding context or set replace_all."
+        }
+        "multi_edit" => {
+            "Re-read the file and apply edits in order; every old_string must exist and be unique unless replace_all is set."
+        }
+        "write_file" => {
+            "Check the path, parent directory permissions, and that the content is a complete file."
+        }
+        "apply_patch" => {
+            "Use a unified diff with ---/+++ headers and valid @@ hunk ranges; re-read the file before retrying."
+        }
+        "run_shell" => {
+            "Check the command, working directory, and exit code. Do not run interactive commands; use a non-interactive flag."
+        }
+        "test_runner" => {
+            "Read the first failing test and its output. Fix the cause, then run the narrowest test again."
+        }
+        "grep" | "glob" => {
+            "Simplify the pattern, check the path filter, and try a broader search before concluding the code is absent."
+        }
+        "git_status" | "git_diff" | "git_log" | "git_show" => {
+            "Check that the workspace is a git repository and that the ref/path exists."
+        }
+        _ => "Diagnose the cause before proceeding; do not repeat the same call unchanged.",
+    }
 }
 
 struct Observation {
@@ -1945,6 +2372,33 @@ fn is_context_overflow(error: &anyhow::Error) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+/// Scale the default compaction thresholds down for small windows and local
+/// models. Explicit user values are left alone.
+fn calibrate_compaction(
+    config: &Config,
+    provider: &str,
+    model: &str,
+    profile: ModelProfile,
+    after_chars: usize,
+    keep_messages: usize,
+) -> (usize, usize) {
+    const DEFAULT_AFTER: usize = 120_000;
+    const DEFAULT_KEEP: usize = 12;
+    let window =
+        crate::token::context_window_with_override(provider, model, config.general.context_window);
+    let ratio = crate::token::chars_per_token(provider, model);
+    let mut after = after_chars;
+    let mut keep = keep_messages;
+    if after == DEFAULT_AFTER && (profile == ModelProfile::Local || window <= 32_768) {
+        let target_tokens = (window as f64 * 0.55).min(96_000.0);
+        after = ((target_tokens * ratio) as usize).clamp(8_000, DEFAULT_AFTER);
+    }
+    if keep == DEFAULT_KEEP && (profile == ModelProfile::Local || window <= 16_384) {
+        keep = 6;
+    }
+    (after, keep)
+}
+
 pub fn default_system_prompt(cwd: &Path) -> String {
     format!(
         "You are palicode, a terminal coding agent working in {cwd}.\n\
@@ -2015,6 +2469,32 @@ mod tests {
 
         async fn list_models(&self) -> Result<Vec<String>> {
             Ok(vec!["scripted".to_string()])
+        }
+    }
+
+    struct NamedProvider(&'static str);
+
+    #[async_trait]
+    impl Provider for NamedProvider {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn base_url(&self) -> &str {
+            "http://localhost"
+        }
+
+        async fn chat_stream(&self, _request: ChatRequest) -> Result<ProviderStream> {
+            let (tx, stream) = ProviderStream::channel(2);
+            tx.send(Ok(StreamEvent::Finished(ChatResponse::default())))
+                .await
+                .unwrap();
+            drop(tx);
+            Ok(stream)
+        }
+
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
     }
 
@@ -2165,7 +2645,6 @@ mod tests {
         session.run_turn("hello", &mut |_| {}).await.unwrap();
         let snapshots = sink.snapshots.lock().unwrap();
         let kinds: Vec<&str> = snapshots.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert!(kinds.contains(&"attach"));
         assert!(kinds.contains(&"turn_start"));
         assert!(kinds.contains(&"turn_end"));
         assert!(snapshots.iter().any(|(_, len)| *len >= 3));
@@ -2870,5 +3349,458 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::PermissionDenied { .. }))
         );
+    }
+
+    fn transcript(session: &AgentSession) -> String {
+        session
+            .messages()
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn local_profiles_filter_tools_and_tighten_limits() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let session = AgentSession::new(
+            Arc::new(NamedProvider("ollama")),
+            "qwen3.5:9b".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert_eq!(session.profile(), ModelProfile::Local);
+        assert!(session.registry().len() <= 12);
+        assert!(session.registry().get("git_status").is_none());
+        assert!(session.context().max_read_lines <= crate::tools::LOCAL_MAX_READ_LINES);
+        assert!(session.context().max_output_bytes <= crate::tools::LOCAL_MAX_OUTPUT_BYTES);
+        assert!(!session.system_prompt().contains("Use the task tool"));
+    }
+
+    #[tokio::test]
+    async fn frontier_profiles_keep_every_tool() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let full = ToolRegistry::with_defaults().len();
+        let session = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert_eq!(session.profile(), ModelProfile::Full);
+        assert_eq!(session.registry().len(), full);
+    }
+
+    #[tokio::test]
+    async fn explicit_profiles_override_the_provider() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.model_profile = ModelProfile::Full;
+        let session = AgentSession::new(
+            Arc::new(NamedProvider("ollama")),
+            "qwen3.5:9b".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert_eq!(session.profile(), ModelProfile::Full);
+        assert!(session.registry().get("git_status").is_some());
+    }
+
+    #[tokio::test]
+    async fn switching_providers_recomputes_the_profile() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            Arc::new(NamedProvider("ollama")),
+            "qwen3.5:9b".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert_eq!(session.profile(), ModelProfile::Local);
+        assert!(session.context().max_read_lines <= crate::tools::LOCAL_MAX_READ_LINES);
+
+        session.set_provider(Arc::new(NamedProvider("anthropic")), "claude");
+        assert_eq!(session.profile(), ModelProfile::Full);
+        assert!(session.registry().get("git_status").is_some());
+        assert_eq!(
+            session.context().max_read_lines,
+            config.tools.max_read_lines
+        );
+
+        session.set_provider(Arc::new(NamedProvider("ollama")), "qwen3.5:9b");
+        assert_eq!(session.profile(), ModelProfile::Local);
+        assert!(session.registry().get("git_status").is_none());
+        assert_eq!(
+            session.context().max_read_lines,
+            config
+                .tools
+                .max_read_lines
+                .min(crate::tools::LOCAL_MAX_READ_LINES)
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_repeated_failing_calls() {
+        let mut responses = Vec::new();
+        for index in 0..5 {
+            responses.push(ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: format!("call_{index}"),
+                    name: "read_file".to_string(),
+                    arguments: r#"{"path":"missing.txt"}"#.to_string(),
+                }],
+                ..ChatResponse::default()
+            });
+        }
+        responses.push(ChatResponse {
+            content: "done".to_string(),
+            ..ChatResponse::default()
+        });
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            ScriptedProvider::new(responses),
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let error = session.run_turn("read it", &mut |_| {}).await.unwrap_err();
+        assert!(format!("{error:#}").contains("repeated failing tool calls"));
+        let all = transcript(&session);
+        assert!(all.contains("loop detected"), "{all}");
+        assert_eq!(all.matches("loop detected").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn auto_verifies_after_edits_for_small_profiles() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "write_1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "a.txt", "content": "x"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done again".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.verify_command = Some("false".to_string());
+        config.general.verify_retries = 0;
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("write it", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "done again");
+        let all = transcript(&session);
+        assert!(
+            all.contains("Automatic verification `false` FAILED"),
+            "{all}"
+        );
+        assert!(
+            all.contains("unfinished") || all.contains("verification failed"),
+            "{all}"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_profiles_do_not_auto_verify() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "write_1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "a.txt", "content": "x"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.model_profile = ModelProfile::Full;
+        config.general.verify_command = Some("false".to_string());
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("write it", &mut |_| {}).await.unwrap();
+        assert!(!transcript(&session).contains("Automatic verification"));
+    }
+
+    #[tokio::test]
+    async fn failed_edits_get_a_tool_specific_playbook() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "edit_1".to_string(),
+                    name: "edit_file".to_string(),
+                    arguments: json!({
+                        "path": "a.txt",
+                        "old_string": "not present",
+                        "new_string": "x"
+                    })
+                    .to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("edit it", &mut |_| {}).await.unwrap();
+        let all = transcript(&session);
+        assert!(all.contains("old_string must match exactly"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn pending_todos_trigger_a_bounded_continuation() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "finished".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "final answer".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        ctx.todos
+            .lock()
+            .unwrap()
+            .push(crate::tools::todo::TodoItem {
+                content: "finish the migration".to_string(),
+                status: "pending".to_string(),
+                active_form: None,
+            });
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert_eq!(
+            session.pending_todos(),
+            vec!["finish the migration".to_string()]
+        );
+        assert_ne!(session.profile(), ModelProfile::Full);
+        let result = session.run_turn("do it", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "final answer");
+        assert!(transcript(&session).contains("unfinished todos"));
+    }
+
+    #[test]
+    fn calibrates_compaction_for_small_windows() {
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.context_window = 8_192;
+        let (after, keep) = calibrate_compaction(
+            &config,
+            "openai",
+            "gpt-4.1",
+            ModelProfile::Core,
+            120_000,
+            12,
+        );
+        assert!(after < 120_000, "{after}");
+        assert_eq!(keep, 6);
+
+        let (after, keep) =
+            calibrate_compaction(&config, "openai", "gpt-4.1", ModelProfile::Core, 50_000, 4);
+        assert_eq!(after, 50_000);
+        assert_eq!(keep, 4);
+    }
+
+    #[tokio::test]
+    async fn local_prompts_include_the_repo_map_when_cached() {
+        let dir = tempdir().unwrap();
+        let cache = crate::context::repo_map::cache_path(dir.path());
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let map = palicode_context::RepoMap {
+            version: palicode_context::CACHE_VERSION,
+            root: dir.path().display().to_string(),
+            head: None,
+            generated_at: 0,
+            files: vec![palicode_context::FileEntry {
+                path: "src/lib.rs".to_string(),
+                language: "rust".to_string(),
+                mtime: 0,
+                size: 1,
+                centrality: 1,
+                symbols: vec![palicode_context::Symbol {
+                    name: "run".to_string(),
+                    kind: palicode_context::SymbolKind::Function,
+                    start_line: 1,
+                    end_line: 2,
+                    signature: None,
+                }],
+                imports: Vec::new(),
+            }],
+        };
+        std::fs::write(&cache, serde_json::to_vec(&map).unwrap()).unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let local = AgentSession::new(
+            Arc::new(NamedProvider("ollama")),
+            "qwen3.5:9b".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx.clone(),
+            &config,
+        );
+        assert!(local.system_prompt().contains("<repo_map>"));
+        assert!(local.system_prompt().contains("fn run"));
+
+        let mut full_config = config.clone();
+        full_config.general.model_profile = ModelProfile::Full;
+        let full = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &full_config,
+        );
+        assert!(!full.system_prompt().contains("<repo_map>"));
+    }
+
+    #[tokio::test]
+    async fn repairs_malformed_tool_calls() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello from the file\n").unwrap();
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "raed_file".to_string(),
+                    arguments: "{path: 'a.txt'}".to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("read a.txt", &mut |_| {}).await.unwrap();
+
+        let all = transcript(&session);
+        assert!(all.contains("[args repaired]"), "{all}");
+        assert!(all.contains("hello from the file"), "{all}");
+        assert!(all.contains("corrected tool 'raed_file'"), "{all}");
+        assert!(all.contains("quoted bare object keys"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn valid_tool_calls_are_not_annotated() {
+        let provider = ScriptedProvider::new(write_then_finish());
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("write a.txt", &mut |_| {}).await.unwrap();
+        assert!(!transcript(&session).contains("[args repaired]"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_get_actionable_suggestions() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "make_coffee".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "could not".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.run_turn("do something", &mut |_| {}).await.unwrap();
+        let all = transcript(&session);
+        assert!(all.contains("unknown tool 'make_coffee'"), "{all}");
+        assert!(all.contains("did you mean"), "{all}");
     }
 }

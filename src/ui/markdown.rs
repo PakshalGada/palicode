@@ -5,24 +5,31 @@
 //! block quotes, rules, fenced code blocks with real syntax colors, and
 //! bordered tables that shrink to fit the available width.
 
+use crate::ui::math::MathEngine;
 use crate::ui::theme::{SyntaxEngine, Theme};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
 
 pub fn render_markdown(
     text: &str,
     width: u16,
     theme: &Theme,
     syntax: &SyntaxEngine,
+    math: &MathEngine,
+    code_wrap: bool,
 ) -> Vec<Line<'static>> {
-    let mut renderer = MarkdownRenderer::new(width.max(12) as usize, theme, syntax);
+    let normalized = crate::ui::math::normalize(text);
+    let mut renderer =
+        MarkdownRenderer::new(width.max(12) as usize, theme, syntax, math, code_wrap);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
-    for event in Parser::new_ext(text, options) {
+    options.insert(Options::ENABLE_MATH);
+    for event in Parser::new_ext(&normalized, options) {
         renderer.event(event);
     }
     renderer.finish()
@@ -92,6 +99,8 @@ struct MarkdownRenderer<'a> {
     width: usize,
     theme: &'a Theme,
     syntax: &'a SyntaxEngine,
+    math: &'a MathEngine,
+    code_wrap: bool,
     lines: Vec<Line<'static>>,
     current: Vec<(char, Style)>,
     current_width: usize,
@@ -102,16 +111,25 @@ struct MarkdownRenderer<'a> {
     in_code: bool,
     code_lang: String,
     code_buffer: String,
+    math_block: bool,
     table: Option<TableBuilder>,
     link_target: Option<String>,
 }
 
 impl<'a> MarkdownRenderer<'a> {
-    fn new(width: usize, theme: &'a Theme, syntax: &'a SyntaxEngine) -> Self {
+    fn new(
+        width: usize,
+        theme: &'a Theme,
+        syntax: &'a SyntaxEngine,
+        math: &'a MathEngine,
+        code_wrap: bool,
+    ) -> Self {
         Self {
             width,
             theme,
             syntax,
+            math,
+            code_wrap,
             lines: Vec::new(),
             current: Vec::new(),
             current_width: 0,
@@ -122,6 +140,7 @@ impl<'a> MarkdownRenderer<'a> {
             in_code: false,
             code_lang: String::new(),
             code_buffer: String::new(),
+            math_block: false,
             table: None,
             link_target: None,
         }
@@ -147,22 +166,44 @@ impl<'a> MarkdownRenderer<'a> {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.append_text(&text, self.current_style()),
-            Event::Code(text) | Event::InlineMath(text) => {
+            Event::Code(text) => {
                 let style = self
                     .current_style()
                     .fg(self.theme.palette.inline_code)
                     .bg(self.theme.palette.inline_code_bg);
                 self.append_text_preserving_spaces(&text, style);
             }
+            Event::InlineMath(text) => {
+                let rendered = self.math.render_inline(&text, self.theme).map(|spans| {
+                    spans
+                        .into_iter()
+                        .map(|span| (span.content.into_owned(), span.style))
+                        .collect::<Vec<_>>()
+                });
+                match rendered {
+                    Some(spans) => {
+                        for (text, style) in spans {
+                            for ch in text.chars() {
+                                self.current.push((ch, style));
+                                self.current_width += 1;
+                                self.wrap_current();
+                            }
+                        }
+                    }
+                    None => {
+                        let style = self
+                            .current_style()
+                            .fg(self.theme.palette.inline_code)
+                            .bg(self.theme.palette.inline_code_bg);
+                        self.append_text_preserving_spaces(&text, style);
+                    }
+                }
+            }
             Event::DisplayMath(text) => {
                 self.flush_current();
-                let style = Style::default()
-                    .fg(self.theme.palette.inline_code)
-                    .bg(self.theme.palette.inline_code_bg);
-                for line in text.lines() {
-                    self.append_text_preserving_spaces(line, style);
-                    self.flush_current();
-                }
+                let width = self.available().min(160) as u16;
+                let lines = self.math.render_block(&text, width, self.theme);
+                self.lines.extend(lines);
                 self.blank();
             }
             Event::Html(text) | Event::InlineHtml(text) => {
@@ -232,6 +273,10 @@ impl<'a> MarkdownRenderer<'a> {
                         .to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };
+                self.math_block = matches!(
+                    self.code_lang.to_ascii_lowercase().as_str(),
+                    "math" | "latex" | "tex"
+                );
             }
             Tag::List(start) => {
                 if !self.current.is_empty() {
@@ -557,21 +602,33 @@ impl<'a> MarkdownRenderer<'a> {
         self.in_code = false;
         let code = std::mem::take(&mut self.code_buffer);
         let lang = std::mem::take(&mut self.code_lang);
-        self.render_code(&code, &lang);
+        if self.math_block {
+            self.math_block = false;
+            let width = self.available().min(160) as u16;
+            let lines = self.math.render_block(&code, width, self.theme);
+            self.lines.extend(lines);
+        } else {
+            self.render_code(&code, &lang);
+        }
         self.blank();
     }
 
     fn render_code(&mut self, code: &str, lang: &str) {
-        let border = Style::default().fg(self.theme.palette.code_border);
-        let code_bg = Style::default().bg(self.theme.palette.code_bg);
+        let palette = self.theme.palette;
+        let faint = Style::default().fg(palette.faint).bg(palette.code_bg);
+        let code_bg = Style::default().bg(palette.code_bg);
         let label = if lang.is_empty() { "code" } else { lang };
         let label = truncate_chars(label, 24).to_string();
         self.lines.push(Line::from(vec![
-            Span::styled("  ┌─ ", border),
-            Span::styled(label, border.add_modifier(Modifier::ITALIC)),
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(palette.faint)
+                    .add_modifier(Modifier::ITALIC),
+            ),
         ]));
 
-        let available = self.width.saturating_sub(4).max(1);
         let path = format!("code.{}", syntax_extension(lang));
         let plain_lang = matches!(
             lang.to_ascii_lowercase().as_str(),
@@ -584,44 +641,57 @@ impl<'a> MarkdownRenderer<'a> {
         if source_lines.is_empty() {
             source_lines.push("");
         }
+        let digits = source_lines.len().to_string().len().max(1);
+        let gutter = digits + 3;
+        let available = self.width.saturating_sub(gutter + 1).max(1);
 
-        for source in source_lines {
+        for (index, source) in source_lines.iter().enumerate() {
             let expanded = source.replace('\t', "    ");
-            let chars: Vec<char> = expanded.chars().collect();
-            let chunks: Vec<String> = if chars.is_empty() {
-                vec![String::new()]
-            } else {
-                chars
-                    .chunks(available)
-                    .map(|chunk| chunk.iter().collect())
-                    .collect()
-            };
-            for chunk in chunks {
-                let mut spans = vec![Span::styled("  │ ", border.patch(code_bg))];
-                if plain_lang {
-                    let style = Style::default()
-                        .fg(self.theme.palette.fg)
-                        .bg(self.theme.palette.code_bg);
-                    spans.push(Span::styled(chunk.clone(), style));
+            let is_diff = matches!(lang.to_ascii_lowercase().as_str(), "diff" | "patch");
+            let spans: Vec<(Style, String)> = if is_diff {
+                let style = if expanded.starts_with('+') {
+                    Style::default().fg(palette.success).bg(palette.added_bg)
+                } else if expanded.starts_with('-') {
+                    Style::default().fg(palette.error).bg(palette.removed_bg)
                 } else {
-                    for (style, text) in
-                        self.syntax
-                            .highlight_colored(&chunk, &path, self.theme.mode)
-                    {
-                        spans.push(Span::styled(text, style.bg(self.theme.palette.code_bg)));
-                    }
+                    Style::default().fg(palette.dim).bg(palette.code_bg)
+                };
+                vec![(style, expanded.clone())]
+            } else if plain_lang {
+                vec![(
+                    Style::default().fg(palette.fg).bg(palette.code_bg),
+                    expanded.clone(),
+                )]
+            } else {
+                self.syntax.highlight_colored(&expanded, &path, self.theme)
+            };
+            let mut chunks = wrap_spans(&spans, available);
+            if !self.code_wrap && chunks.len() > 1 {
+                let truncated = chunks.remove(0);
+                let mut spans = truncated;
+                if available > 1 {
+                    spans.push((Style::default().fg(palette.faint), "…".to_string()));
                 }
-                let used = chunk.chars().count();
+                chunks = vec![spans];
+            }
+            for (chunk_index, chunk) in chunks.iter().enumerate() {
+                let prefix = if chunk_index == 0 {
+                    format!(" {:>digits$} │ ", index + 1)
+                } else {
+                    format!(" {:>digits$} ↳ ", "")
+                };
+                let mut line_spans = vec![Span::styled(prefix, faint)];
+                let mut used = 0usize;
+                for (style, text) in chunk {
+                    used += display_width(text);
+                    line_spans.push(Span::styled(text.clone(), style.patch(code_bg)));
+                }
                 if used < available {
-                    spans.push(Span::styled(
-                        " ".repeat(available - used),
-                        Style::default().bg(self.theme.palette.code_bg),
-                    ));
+                    line_spans.push(Span::styled(" ".repeat(available - used), code_bg));
                 }
-                self.lines.push(Line::from(spans));
+                self.lines.push(Line::from(line_spans));
             }
         }
-        self.lines.push(Line::from(Span::styled("  └─", border)));
     }
 
     fn render_table(&mut self, table: TableBuilder) {
@@ -647,7 +717,7 @@ impl<'a> MarkdownRenderer<'a> {
         let mut widths = vec![3usize; cols];
         for row in &rows {
             for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(cell.chars().count().min(60));
+                widths[index] = widths[index].max(display_width(cell).min(60));
             }
         }
         let overhead = 3 * cols + 1;
@@ -778,7 +848,7 @@ fn syntax_extension(lang: &str) -> String {
 
 fn pad_cell(text: &str, width: usize, alignment: Alignment) -> String {
     let text = truncate_chars(text, width);
-    let padding = width.saturating_sub(text.chars().count());
+    let padding = width.saturating_sub(display_width(&text));
     match alignment {
         Alignment::Right => format!("{}{}", " ".repeat(padding), text),
         Alignment::Center => {
@@ -791,27 +861,73 @@ fn pad_cell(text: &str, width: usize, alignment: Alignment) -> String {
 }
 
 fn truncate_chars(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
+    if display_width(text) <= width {
         return text.to_string();
     }
     if width == 0 {
         return String::new();
     }
-    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > width.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
     out.push('…');
     out
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum()
+}
+
+/// Wrap styled spans by display width, preserving per-character styles.
+fn wrap_spans(spans: &[(Style, String)], width: usize) -> Vec<Vec<(Style, String)>> {
+    let width = width.max(1);
+    let mut chunks: Vec<Vec<(Style, String)>> = Vec::new();
+    let mut current: Vec<(Style, String)> = Vec::new();
+    let mut used = 0usize;
+    let mut push = |current: &mut Vec<(Style, String)>| {
+        if !current.is_empty() {
+            chunks.push(std::mem::take(current));
+        }
+    };
+    for (style, text) in spans {
+        for ch in text.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+            if used + ch_width > width && !current.is_empty() {
+                push(&mut current);
+                used = 0;
+            }
+            match current.last_mut() {
+                Some((last_style, last_text)) if *last_style == *style => last_text.push(ch),
+                _ => current.push((*style, ch.to_string())),
+            }
+            used += ch_width;
+        }
+    }
+    push(&mut current);
+    if chunks.is_empty() {
+        chunks.push(Vec::new());
+    }
+    chunks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Color;
 
     fn render(markdown: &str, width: u16) -> Vec<Line<'static>> {
         let theme = Theme::dark();
         let syntax = SyntaxEngine::new();
-        render_markdown(markdown, width, &theme, &syntax)
+        let math = MathEngine::new(crate::config::MathMode::Unicode);
+        render_markdown(markdown, width, &theme, &syntax, &math, true)
     }
 
     fn text(lines: &[Line<'static>]) -> String {
@@ -907,16 +1023,36 @@ mod tests {
             60,
         );
         let output = text(&lines);
-        assert!(output.contains("fn main()"));
-        assert!(!output.contains("```"));
-        assert!(output.contains('┌'));
-        assert!(output.contains('└'));
-        assert!(lines.iter().flat_map(|line| &line.spans).any(|span| {
-            match span.style.fg {
-                Some(Color::Rgb(r, g, b)) => r != g || g != b,
-                _ => false,
-            }
-        }));
+        assert!(output.contains("rust"), "missing label: {output}");
+        assert!(output.contains("fn main()"), "missing code: {output}");
+        assert!(!output.contains("```"), "fences leaked: {output}");
+        assert!(output.contains("1 │"), "missing line number: {output}");
+    }
+
+    #[test]
+    fn renders_display_math_as_a_block() {
+        let lines = render("before\n\n$$\\frac{a}{b}$$\n\nafter", 40);
+        let output = text(&lines);
+        assert!(output.contains('─'), "{output}");
+        assert!(output.contains('a'), "{output}");
+        assert!(output.contains('b'), "{output}");
+        assert!(output.contains("before"), "{output}");
+        assert!(output.contains("after"), "{output}");
+    }
+
+    #[test]
+    fn renders_inline_math_with_unicode_scripts() {
+        let lines = render("energy $E=mc^2$ here", 60);
+        let output = text(&lines);
+        assert!(output.contains('²'), "{output}");
+        assert!(!output.contains('$'), "{output}");
+    }
+
+    #[test]
+    fn renders_math_fences() {
+        let lines = render("```math\n\\sqrt{x}\n```", 40);
+        let output = text(&lines);
+        assert!(output.contains('√'), "{output}");
     }
 
     #[test]

@@ -7,12 +7,15 @@
 use ratatui::style::{Color, Modifier, Style};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use syntect::easy::HighlightLines;
-use syntect::highlighting::ThemeSet;
+use syntect::highlighting::{
+    Color as SynColor, FontStyle, ScopeSelectors, StyleModifier, Theme as SynTheme, ThemeItem,
+    ThemeSet, ThemeSettings,
+};
 use syntect::parsing::SyntaxSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemeMode {
     Dark,
     Light,
@@ -23,6 +26,7 @@ pub struct Palette {
     pub bg: Color,
     pub fg: Color,
     pub dim: Color,
+    pub faint: Color,
     pub accent: Color,
     pub accent2: Color,
     pub success: Color,
@@ -111,6 +115,7 @@ impl Theme {
             p.bg = Color::Rgb(26, 27, 38);
             p.fg = Color::Rgb(192, 202, 245);
             p.dim = Color::Rgb(86, 95, 137);
+            p.faint = Color::Rgb(59, 66, 97);
             p.accent = Color::Rgb(122, 162, 247);
             p.accent2 = Color::Rgb(187, 154, 247);
             p.success = Color::Rgb(158, 206, 106);
@@ -142,6 +147,7 @@ impl Theme {
             p.bg = Color::Rgb(30, 30, 46);
             p.fg = Color::Rgb(205, 214, 244);
             p.dim = Color::Rgb(127, 132, 156);
+            p.faint = Color::Rgb(82, 85, 104);
             p.accent = Color::Rgb(203, 166, 247);
             p.accent2 = Color::Rgb(137, 180, 250);
             p.success = Color::Rgb(166, 227, 161);
@@ -173,6 +179,7 @@ impl Theme {
             p.bg = Color::Rgb(40, 40, 40);
             p.fg = Color::Rgb(235, 219, 178);
             p.dim = Color::Rgb(146, 131, 116);
+            p.faint = Color::Rgb(96, 87, 78);
             p.accent = Color::Rgb(250, 189, 47);
             p.accent2 = Color::Rgb(131, 165, 152);
             p.success = Color::Rgb(184, 187, 38);
@@ -204,6 +211,7 @@ impl Theme {
             p.bg = Color::Rgb(40, 42, 54);
             p.fg = Color::Rgb(248, 248, 242);
             p.dim = Color::Rgb(98, 114, 164);
+            p.faint = Color::Rgb(68, 71, 90);
             p.accent = Color::Rgb(189, 147, 249);
             p.accent2 = Color::Rgb(255, 121, 198);
             p.success = Color::Rgb(80, 250, 123);
@@ -235,6 +243,7 @@ impl Theme {
             p.bg = Color::Rgb(0, 43, 54);
             p.fg = Color::Rgb(131, 148, 150);
             p.dim = Color::Rgb(88, 110, 117);
+            p.faint = Color::Rgb(38, 78, 88);
             p.accent = Color::Rgb(38, 139, 210);
             p.accent2 = Color::Rgb(42, 161, 152);
             p.success = Color::Rgb(133, 153, 0);
@@ -266,6 +275,7 @@ impl Theme {
             p.bg = Color::Rgb(0, 0, 0);
             p.fg = Color::Rgb(255, 255, 255);
             p.dim = Color::Rgb(200, 200, 200);
+            p.faint = Color::Rgb(150, 150, 150);
             p.accent = Color::Rgb(255, 255, 0);
             p.accent2 = Color::Rgb(0, 255, 255);
             p.success = Color::Rgb(0, 255, 0);
@@ -301,6 +311,7 @@ impl Theme {
                 bg: Color::Rgb(0, 0, 0),
                 fg: Color::Rgb(245, 245, 245),
                 dim: Color::Rgb(135, 135, 135),
+                faint: Color::Rgb(75, 75, 75),
                 accent: Color::Rgb(255, 255, 255),
                 accent2: Color::Rgb(195, 195, 195),
                 success: Color::Rgb(235, 235, 235),
@@ -339,6 +350,7 @@ impl Theme {
                 bg: Color::Rgb(255, 255, 255),
                 fg: Color::Rgb(10, 10, 10),
                 dim: Color::Rgb(105, 105, 105),
+                faint: Color::Rgb(175, 175, 175),
                 accent: Color::Rgb(0, 0, 0),
                 accent2: Color::Rgb(65, 65, 65),
                 success: Color::Rgb(20, 20, 20),
@@ -382,16 +394,22 @@ impl Theme {
     pub fn dim(&self) -> Style {
         Style::default().fg(self.palette.dim)
     }
+
+    pub fn faint(&self) -> Style {
+        Style::default().fg(self.palette.faint)
+    }
 }
 
-type CacheKey = (String, String, bool, bool);
+type CacheKey = (String, String, String, bool);
+type SyntaxCache = crate::util::lru::Lru<CacheKey, Arc<Vec<(Style, String)>>>;
 
 /// Loads syntect defaults lazily and highlights individual lines.
-/// Results are cached per (extension, text, mode, colored) so redraws stay cheap.
+/// Results are cached per (extension, text, theme, colored) so redraws stay cheap.
 pub struct SyntaxEngine {
     set: OnceLock<SyntaxSet>,
     themes: OnceLock<ThemeSet>,
-    cache: Mutex<HashMap<CacheKey, Vec<(Style, String)>>>,
+    custom: Mutex<HashMap<String, Arc<syntect::highlighting::Theme>>>,
+    cache: Mutex<SyntaxCache>,
 }
 
 impl SyntaxEngine {
@@ -399,7 +417,8 @@ impl SyntaxEngine {
         Self {
             set: OnceLock::new(),
             themes: OnceLock::new(),
-            cache: Mutex::new(HashMap::new()),
+            custom: Mutex::new(HashMap::new()),
+            cache: Mutex::new(crate::util::lru::Lru::new(8_192)),
         }
     }
 
@@ -411,19 +430,28 @@ impl SyntaxEngine {
         self.themes.get_or_init(ThemeSet::load_defaults)
     }
 
-    /// Grayscale highlighting for diff panes and other chrome.
-    pub fn highlight(&self, text: &str, path: &str, mode: ThemeMode) -> Vec<(Style, String)> {
-        self.highlight_impl(text, path, mode, false)
+    fn custom_theme(&self, theme: &Theme) -> Option<Arc<syntect::highlighting::Theme>> {
+        let key = format!("{}:{}", theme.name, theme.mode == ThemeMode::Light);
+        if let Ok(cache) = self.custom.lock()
+            && let Some(theme) = cache.get(&key)
+        {
+            return Some(theme.clone());
+        }
+        let loaded = Arc::new(build_theme(theme));
+        if let Ok(mut cache) = self.custom.lock() {
+            cache.insert(key, loaded.clone());
+        }
+        Some(loaded)
     }
 
-    /// Real terminal colors, used inside Markdown code blocks.
-    pub fn highlight_colored(
-        &self,
-        text: &str,
-        path: &str,
-        mode: ThemeMode,
-    ) -> Vec<(Style, String)> {
-        self.highlight_impl(text, path, mode, true)
+    /// Grayscale highlighting for diff panes and other chrome.
+    pub fn highlight(&self, text: &str, path: &str, mode: ThemeMode) -> Vec<(Style, String)> {
+        self.highlight_impl(text, path, mode, false, None)
+    }
+
+    /// Palette-matched colors, used inside Markdown code blocks.
+    pub fn highlight_colored(&self, text: &str, path: &str, theme: &Theme) -> Vec<(Style, String)> {
+        self.highlight_impl(text, path, theme.mode, true, Some(theme))
     }
 
     fn highlight_impl(
@@ -432,30 +460,29 @@ impl SyntaxEngine {
         path: &str,
         mode: ThemeMode,
         colored: bool,
+        ui_theme: Option<&Theme>,
     ) -> Vec<(Style, String)> {
         let extension = Path::new(path)
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("")
             .to_string();
+        let theme_key = ui_theme.map(|theme| theme.name).unwrap_or("mono");
         let key = (
             extension.clone(),
             text.to_string(),
-            mode == ThemeMode::Dark,
+            theme_key.to_string(),
             colored,
         );
-        if let Ok(cache) = self.cache.lock()
+        if let Ok(mut cache) = self.cache.lock()
             && let Some(hit) = cache.get(&key)
         {
-            return hit.clone();
+            return hit.as_ref().clone();
         }
 
-        let spans = self.highlight_uncached(text, &extension, mode, colored);
+        let spans = self.highlight_uncached(text, &extension, mode, colored, ui_theme);
         if let Ok(mut cache) = self.cache.lock() {
-            if cache.len() > 8_192 {
-                cache.clear();
-            }
-            cache.insert(key, spans.clone());
+            cache.insert(key, Arc::new(spans.clone()));
         }
         spans
     }
@@ -466,18 +493,24 @@ impl SyntaxEngine {
         extension: &str,
         mode: ThemeMode,
         colored: bool,
+        ui_theme: Option<&Theme>,
     ) -> Vec<(Style, String)> {
         let fallback = vec![(Style::default(), text.to_string())];
+        let custom = if colored {
+            ui_theme.and_then(|theme| self.custom_theme(theme))
+        } else {
+            None
+        };
         let theme_name = match mode {
             ThemeMode::Dark => "base16-ocean.dark",
             ThemeMode::Light => "base16-ocean.light",
         };
         let themes = self.themes();
-        let Some(theme) = themes
+        let default_theme = themes
             .themes
             .get(theme_name)
-            .or_else(|| themes.themes.values().next())
-        else {
+            .or_else(|| themes.themes.values().next());
+        let Some(theme) = custom.as_deref().or(default_theme) else {
             return fallback;
         };
 
@@ -530,6 +563,70 @@ impl SyntaxEngine {
 impl Default for SyntaxEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn to_syn_color(color: Color) -> SynColor {
+    match color {
+        Color::Rgb(r, g, b) => SynColor { r, g, b, a: 255 },
+        Color::Indexed(index) => SynColor {
+            r: index,
+            g: index,
+            b: index,
+            a: 255,
+        },
+        _ => SynColor {
+            r: 200,
+            g: 200,
+            b: 200,
+            a: 255,
+        },
+    }
+}
+
+fn build_theme(theme: &Theme) -> SynTheme {
+    let p = &theme.palette;
+    let settings = ThemeSettings {
+        foreground: Some(to_syn_color(p.fg)),
+        background: Some(to_syn_color(p.code_bg)),
+        caret: Some(to_syn_color(p.accent)),
+        selection: Some(to_syn_color(p.selection_bg)),
+        ..ThemeSettings::default()
+    };
+
+    let rules: [(&str, Color, Option<FontStyle>); 13] = [
+        ("comment", p.dim, Some(FontStyle::ITALIC)),
+        ("string", p.success, None),
+        ("constant.numeric", p.warning, None),
+        ("constant", p.warning, None),
+        ("keyword", p.accent2, Some(FontStyle::BOLD)),
+        ("storage", p.accent2, Some(FontStyle::BOLD)),
+        ("entity.name.function", p.accent, None),
+        ("support.function", p.accent, None),
+        ("entity.name.type", p.tool, None),
+        ("support.type", p.tool, None),
+        ("variable", p.fg, None),
+        ("operator", p.dim, None),
+        ("invalid", p.error, None),
+    ];
+    let mut scopes = Vec::new();
+    for (scope, color, font_style) in rules {
+        if let Ok(scope) = scope.parse::<ScopeSelectors>() {
+            scopes.push(ThemeItem {
+                scope,
+                style: StyleModifier {
+                    foreground: Some(to_syn_color(color)),
+                    background: None,
+                    font_style,
+                },
+            });
+        }
+    }
+    SynTheme {
+        name: Some("palicode".to_string()),
+        author: None,
+        settings,
+        scopes,
     }
 }
 
@@ -609,7 +706,7 @@ mod tests {
     #[test]
     fn colored_syntax_highlighting_preserves_hue() {
         let engine = SyntaxEngine::new();
-        let spans = engine.highlight_colored("fn main() {}", "a.rs", ThemeMode::Dark);
+        let spans = engine.highlight_colored("fn main() {}", "a.rs", &Theme::tokyo_night());
         assert!(spans.iter().any(|(style, _)| match style.fg {
             Some(Color::Rgb(r, g, b)) => r != g || g != b,
             _ => false,
