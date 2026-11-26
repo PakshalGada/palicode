@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- MCP server: `palicode mcp serve` exposes read-only tools over stdio JSON-RPC;
+  `--full` adds mutating tools. `initialize`, `ping`, `tools/list`, and
+  `tools/call` are implemented with the standard MCP protocol version.
+- Slack/Discord notifications: opt-in webhook messages for approvals, errors,
+  and turn completions, with redaction and non-blocking delivery.
+- Integrations: GitLab issue/MR flows via `glab` (alongside GitHub `gh`), MCP
+  setup examples for Playwright visual checks and Sentry/Grafana/Jira-style
+  servers, and OpenAPI/Terraform/Kubernetes review starter skills.
+- New docs: `docs/mcp-server.md`, `docs/notifications.md`,
+  `docs/integrations.md`.
+
 - Product flows: `palicode review --diff|--pr` (read-only review, optional PR
   comment), `palicode issue <ref>` (clean-worktree check, branch, implement,
   verify, commit, push, PR), and `palicode ci fix --run|--log` for failing CI.

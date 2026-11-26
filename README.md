@@ -83,6 +83,7 @@ palicode skill list            # loaded skills (version, tests, inputs)
 palicode skill pack install --user  # install the 12 starter skills
 palicode skill test --all      # run skill tests (CI gate)
 palicode skill install review  # starter, local dir, or git URL
+palicode mcp serve           # expose tools to MCP clients (--full for writes)
 palicode review --diff <file> # review a diff (or --pr <number>)
 palicode issue <number|url>   # implement an issue on a branch and open a PR
 palicode ci fix --run <id>    # diagnose and fix a failing GitHub Actions run

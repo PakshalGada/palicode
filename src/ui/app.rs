@@ -3650,6 +3650,11 @@ impl App {
 
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
+        crate::notify::send(
+            &self.config.notifications,
+            crate::notify::Event::Error,
+            &text,
+        );
         self.chat.push_error(&text);
         self.status_text = "error".to_string();
         self.notify(text, self.theme.palette.error);
@@ -3703,6 +3708,11 @@ impl App {
             UiMessage::Bus(event) => self.on_bus_event(event),
             UiMessage::Approval { request, reply } => {
                 self.terminal_notify();
+                crate::notify::send(
+                    &self.config.notifications,
+                    crate::notify::Event::Approval,
+                    &format!("approval required: {} — {}", request.tool, request.subject),
+                );
                 self.close_overlay();
                 self.approval = Some(ApprovalModal {
                     request,
@@ -3841,10 +3851,16 @@ impl App {
                     .unwrap_or(0);
                 if self.turn_files > 0 || self.turn_tools > 0 {
                     let (added, removed) = self.diff_stat();
-                    self.chat.push_info(format!(
+                    let summary = format!(
                         "turn summary: {} file(s) · +{added}/−{removed} lines · {} tool(s) · {}s",
                         self.turn_files, self.turn_tools, elapsed
-                    ));
+                    );
+                    self.chat.push_info(&summary);
+                    crate::notify::send(
+                        &self.config.notifications,
+                        crate::notify::Event::TurnEnd,
+                        &format!("{summary} · {}", self.status_text),
+                    );
                 }
                 self.busy = false;
                 self.turn_started = None;

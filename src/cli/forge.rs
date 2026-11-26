@@ -22,6 +22,35 @@ struct Issue {
     url: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitLabIssue {
+    iid: u64,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    web_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forge {
+    GitHub,
+    GitLab,
+}
+
+impl Forge {
+    fn detect(reference: &str) -> Self {
+        if reference.to_ascii_lowercase().contains("gitlab")
+            || std::env::var_os("PALICODE_FORGE")
+                .is_some_and(|value| value.to_string_lossy().eq_ignore_ascii_case("gitlab"))
+        {
+            Forge::GitLab
+        } else {
+            Forge::GitHub
+        }
+    }
+}
+
 pub struct ReviewOptions {
     pub pr: Option<String>,
     pub diff: Option<std::path::PathBuf>,
@@ -53,7 +82,12 @@ pub async fn review(
     model: Option<&str>,
     options: ReviewOptions,
 ) -> Result<i32> {
-    let diff = read_diff(options.diff.as_deref(), options.pr.as_deref())?;
+    let forge = options
+        .pr
+        .as_deref()
+        .map(Forge::detect)
+        .unwrap_or(Forge::GitHub);
+    let diff = read_diff(options.diff.as_deref(), options.pr.as_deref(), forge)?;
     if diff.trim().is_empty() {
         bail!("no diff to review");
     }
@@ -87,7 +121,14 @@ pub async fn review(
             println!("not posted");
             return Ok(0);
         }
-        gh(&["pr", "comment", pr, "--body", text.trim()])?;
+        match forge {
+            Forge::GitHub => {
+                gh(&["pr", "comment", pr, "--body", text.trim()])?;
+            }
+            Forge::GitLab => {
+                glab(&["mr", "note", pr, "--message", text.trim()])?;
+            }
+        }
         println!("posted review to {pr}");
     }
     if options.json {
@@ -106,7 +147,8 @@ pub async fn issue(
     model: Option<&str>,
     options: IssueOptions,
 ) -> Result<i32> {
-    let issue = fetch_issue(&options.reference)?;
+    let forge = Forge::detect(&options.reference);
+    let issue = fetch_issue(&options.reference, forge)?;
     let branch = options
         .branch
         .unwrap_or_else(|| format!("issue-{}-{}", issue.number, slug(&issue.title)));
@@ -184,16 +226,29 @@ pub async fn issue(
             .find_map(|message| message.content.as_deref())
             .unwrap_or("")
     );
-    let output = gh(&[
-        "pr",
-        "create",
-        "--title",
-        &issue.title,
-        "--body",
-        &body,
-        "--head",
-        &branch,
-    ])?;
+    let output = match forge {
+        Forge::GitHub => gh(&[
+            "pr",
+            "create",
+            "--title",
+            &issue.title,
+            "--body",
+            &body,
+            "--head",
+            &branch,
+        ])?,
+        Forge::GitLab => glab(&[
+            "mr",
+            "create",
+            "--title",
+            &issue.title,
+            "--description",
+            &body,
+            "--source-branch",
+            &branch,
+            "--yes",
+        ])?,
+    };
     println!("{}", output.trim());
     if options.json {
         println!(
@@ -274,9 +329,12 @@ async fn verify(session: &AgentSession) -> Result<bool> {
     Ok(outcome.success)
 }
 
-fn read_diff(path: Option<&Path>, pr: Option<&str>) -> Result<String> {
+fn read_diff(path: Option<&Path>, pr: Option<&str>, forge: Forge) -> Result<String> {
     if let Some(pr) = pr {
-        return gh(&["pr", "diff", pr]);
+        return match forge {
+            Forge::GitHub => gh(&["pr", "diff", pr]),
+            Forge::GitLab => glab(&["mr", "diff", pr]),
+        };
     }
     if let Some(path) = path {
         return std::fs::read_to_string(path)
@@ -287,18 +345,40 @@ fn read_diff(path: Option<&Path>, pr: Option<&str>) -> Result<String> {
     Ok(buffer)
 }
 
-fn fetch_issue(reference: &str) -> Result<Issue> {
-    if !has_gh() {
-        bail!("the `gh` CLI is required for issue flows; install it and run `gh auth login`");
+fn fetch_issue(reference: &str, forge: Forge) -> Result<Issue> {
+    match forge {
+        Forge::GitHub => {
+            if !has_gh() {
+                bail!(
+                    "the `gh` CLI is required for GitHub issue flows; install it and run `gh auth login`"
+                );
+            }
+            let output = gh(&[
+                "issue",
+                "view",
+                reference,
+                "--json",
+                "number,title,body,url",
+            ])?;
+            serde_json::from_str(&output).context("invalid issue JSON from gh")
+        }
+        Forge::GitLab => {
+            if !has_glab() {
+                bail!(
+                    "the `glab` CLI is required for GitLab issue flows; install it and run `glab auth login`"
+                );
+            }
+            let output = glab(&["issue", "view", reference, "--output", "json"])?;
+            let issue: GitLabIssue =
+                serde_json::from_str(&output).context("invalid issue JSON from glab")?;
+            Ok(Issue {
+                number: issue.iid,
+                title: issue.title,
+                body: issue.description,
+                url: issue.web_url,
+            })
+        }
     }
-    let output = gh(&[
-        "issue",
-        "view",
-        reference,
-        "--json",
-        "number,title,body,url",
-    ])?;
-    serde_json::from_str(&output).context("invalid issue JSON from gh")
 }
 
 fn ensure_git_repo(cwd: &Path) -> Result<()> {
@@ -335,6 +415,29 @@ fn git(cwd: &Path, args: &[&str]) -> Result<()> {
         bail!("git {} failed", args.join(" "));
     }
     Ok(())
+}
+
+fn has_glab() -> bool {
+    Command::new("glab")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn glab(args: &[&str]) -> Result<String> {
+    let output = Command::new("glab")
+        .args(args)
+        .output()
+        .context("cannot run glab; install GitLab CLI and run `glab auth login`")?;
+    if !output.status.success() {
+        bail!(
+            "glab {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 fn has_gh() -> bool {
@@ -404,8 +507,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("change.diff");
         std::fs::write(&path, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
-        let diff = read_diff(Some(&path), None).unwrap();
+        let diff = read_diff(Some(&path), None, Forge::GitHub).unwrap();
         assert!(diff.contains("+new"));
+    }
+
+    #[test]
+    fn detects_forge_from_urls() {
+        assert_eq!(
+            Forge::detect("https://gitlab.com/g/p/-/issues/1"),
+            Forge::GitLab
+        );
+        assert_eq!(
+            Forge::detect("https://github.com/o/r/issues/1"),
+            Forge::GitHub
+        );
     }
 
     #[test]

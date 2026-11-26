@@ -34,6 +34,7 @@ pub struct Config {
     pub tui: TuiConfig,
     pub semantic: SemanticConfig,
     pub retrieval: RetrievalConfig,
+    pub notifications: NotificationsConfig,
     /// False when `.palicode/` exists but the workspace has not been trusted.
     /// Project config, rules, and imports are ignored while this is false.
     #[serde(skip)]
@@ -59,6 +60,7 @@ impl Default for Config {
             tui: TuiConfig::default(),
             semantic: SemanticConfig::default(),
             retrieval: RetrievalConfig::default(),
+            notifications: NotificationsConfig::default(),
             project_trusted: true,
         }
     }
@@ -965,6 +967,31 @@ impl Default for SemanticConfig {
             max_files: 10_000,
             max_chunks: 20_000,
             chunk_lines: 80,
+        }
+    }
+}
+
+/// Opt-in chat/webhook notifications.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Slack incoming webhook URL.
+    pub slack_webhook: String,
+    /// Discord incoming webhook URL.
+    pub discord_webhook: String,
+    pub on_approval: bool,
+    pub on_error: bool,
+    pub on_turn_end: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            slack_webhook: String::new(),
+            discord_webhook: String::new(),
+            on_approval: true,
+            on_error: true,
+            on_turn_end: false,
         }
     }
 }

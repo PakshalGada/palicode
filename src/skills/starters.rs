@@ -26,13 +26,16 @@ pub const STARTERS: &[Starter] = &[
     starter!("changelog"),
     starter!("ci-fix"),
     starter!("commit"),
+    starter!("kubernetes-review"),
     starter!("onboard"),
+    starter!("openapi-review"),
     starter!("perf-profile"),
     starter!("pr-describe"),
     starter!("refactor"),
     starter!("review"),
     starter!("security-audit"),
     starter!("tdd"),
+    starter!("terraform-review"),
     starter!("test-gaps"),
     starter!("upgrade-deps"),
 ];
@@ -63,12 +66,12 @@ mod tests {
 
     #[test]
     fn every_starter_is_a_valid_v2_skill() {
-        assert_eq!(STARTERS.len(), 12);
+        assert_eq!(STARTERS.len(), 15);
         let dir = tempdir().unwrap();
         install_all(dir.path()).unwrap();
         let registry = crate::skills::SkillRegistry::load_from_dir(dir.path());
         assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-        assert_eq!(registry.list().count(), 12);
+        assert_eq!(registry.list().count(), 15);
         for skill in registry.list() {
             assert_eq!(skill.version, 2, "{}", skill.name);
             assert!(!skill.tests.is_empty(), "{} has no tests", skill.name);

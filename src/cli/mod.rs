@@ -91,6 +91,16 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Serve palicode tools over MCP stdio
+    Serve {
+        /// Expose mutating tools as well as read-only tools
+        #[arg(long)]
+        full: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum CiAction {
     /// Fix a failing run
     Fix {
@@ -408,6 +418,11 @@ enum Command {
         /// Print JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Serve palicode as an MCP server
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Review a diff or pull request
     Review {
@@ -1107,6 +1122,12 @@ pub async fn run() -> Result<i32> {
                 json,
             },
         )?,
+        Command::Mcp { action } => match action {
+            McpAction::Serve { full } => {
+                crate::mcp_server::serve(&config, &ctx, full).await?;
+                0
+            }
+        },
         Command::Review {
             pr,
             diff,

@@ -293,3 +293,20 @@ enabled = true
 auto = false
 top_k = 8
 budget_tokens = 1200
+
+[notifications]
+# Send short messages to Slack/Discord webhooks. Off without a URL.
+slack_webhook = ""
+discord_webhook = ""
+on_approval = true
+on_error = true
+on_turn_end = false
+
+# MCP servers are connected lazily. Examples:
+# [mcp.servers.playwright]
+# command = "npx"
+# args = ["-y", "@playwright/mcp@latest"]
+#
+# [mcp.servers.sentry]
+# command = "npx"
+# args = ["-y", "@sentry/mcp-server"]
