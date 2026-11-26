@@ -22,6 +22,20 @@ compact_keep_messages = 12
 # self-heal turns (up to verify_retries).
 # verify_command = "cargo test"
 verify_retries = 1
+# Verify automatically after edits (true).
+auto_verify = true
+# Narrow generic test commands to impacted tests from the repo map.
+verify_impacted = true
+# Best-of-N candidates for headless text runs (0 = auto: 3 for local models).
+best_of_n = 0
+best_of_budget_tokens = 150000
+# Review the turn's diff before finishing.
+self_critique = true
+# Stop a turn after these limits (0 = unlimited).
+max_turn_seconds = 0
+max_turn_tokens = 0
+# Remind the model when edits fall outside the active plan step.
+scope_guard = true
 handoff_on_exit = true
 # Optional cost override (USD per million tokens); 0 uses the model catalog in
 # assets/models.json and hides the dollar value only when pricing is unknown.

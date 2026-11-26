@@ -61,7 +61,7 @@ pub enum AgentCommand {
     Shutdown,
     Compact(Option<String>),
     AddNote(String),
-    Rewind,
+    Rewind(usize),
     Undo(usize),
     Redo,
     Trust,
@@ -680,8 +680,8 @@ async fn run(
                 }
                 let _ = ui.send(UiMessage::TurnFinished);
             }
-            AgentCommand::Rewind => {
-                match session.rewind_files() {
+            AgentCommand::Rewind(count) => {
+                match session.undo_files(count.max(1)) {
                     Ok(Some(summary)) => {
                         let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
                             "Rewound file changes from the last turn: {summary}"

@@ -78,6 +78,7 @@ palicode agents                # primary and subagent definitions
 palicode --agent plan          # start with the read-only plan agent
 palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
 palicode index query <text>    # query files/symbols from the repo map
+palicode codemod rename-symbol old_name new_name  # identifier-only rename
 palicode bench --suite smoke --check  # validate the eval suite without a model
 palicode update --check        # compare with the latest GitHub Release
 palicode update                # download, checksum-verify, and replace this binary

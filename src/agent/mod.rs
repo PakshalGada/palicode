@@ -4,6 +4,7 @@
 //! [`EventBus`] for future front-ends. Tool calls pass through the permission
 //! engine and approval gate before execution.
 
+pub mod best_of;
 pub mod executor;
 pub mod plan;
 pub mod profile;
@@ -143,6 +144,8 @@ pub struct TurnOptions {
     pub allowed_tools: Vec<String>,
     /// Optional model override for this turn (skill frontmatter).
     pub model: Option<String>,
+    /// Files declared by the active plan step (scope guard).
+    pub scope_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +215,14 @@ pub struct AgentSession {
     /// Per-turn count of identical failing calls, for loop detection.
     failure_counts: HashMap<String, u32>,
     loop_detections: u32,
+    /// Diffs produced by tools this turn (for the self-critique pass).
+    turn_diffs: Vec<String>,
+    critiques: usize,
+    /// Files declared by the active plan step, for the scope guard.
+    scope_files: Vec<String>,
+    scope_warned: HashSet<String>,
+    /// Paths mutated during the current turn (for test-impact narrowing).
+    turn_files: HashSet<String>,
 }
 
 /// Result of a verification command.
@@ -389,6 +400,11 @@ impl AgentSession {
             tool_results: Vec::new(),
             failure_counts: HashMap::new(),
             loop_detections: 0,
+            turn_diffs: Vec::new(),
+            critiques: 0,
+            scope_files: Vec::new(),
+            scope_warned: HashSet::new(),
+            turn_files: HashSet::new(),
         };
         session.install_subagent();
         session
@@ -676,6 +692,61 @@ impl AgentSession {
         })
     }
 
+    /// One-shot completion with no tools and no streaming to the UI.
+    async fn complete_once(&mut self, request: ChatRequest) -> Result<String> {
+        let mut stream = self.provider.chat_stream(request).await?;
+        let mut content = String::new();
+        while let Some(event) = stream.next().await {
+            match event? {
+                crate::provider::StreamEvent::TextDelta(delta) => content.push_str(&delta),
+                crate::provider::StreamEvent::ReasoningDelta(_) => {}
+                crate::provider::StreamEvent::Finished(finished) => {
+                    if !finished.content.is_empty() {
+                        content = finished.content;
+                    }
+                    if let Some(usage) = finished.usage {
+                        self.record_usage(usage);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(content)
+    }
+
+    /// Review the turn's diffs before claiming the task is done.
+    async fn critique_turn(&mut self) -> Result<String> {
+        let diff = truncate_middle(&self.turn_diffs.join("\n\n"), 24_000);
+        let request = ChatRequest {
+            model: self.model.clone(),
+            messages: vec![
+                Message::system(
+                    "You are a strict code reviewer. Review the diff for concrete bugs, missing tests, \
+                     or broken verification. Reply with short bullets, or exactly OK when the change \
+                     is sound.",
+                ),
+                Message::user(format!("Diff:\n{diff}")),
+            ],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(800),
+            effort: None,
+            prompt_cache: false,
+        };
+        let text = self.complete_once(request).await?;
+        let text = text.trim();
+        let lower = text.to_ascii_lowercase();
+        if text.is_empty()
+            || lower == "ok"
+            || lower.starts_with("ok\n")
+            || (lower.contains("no issues") && text.chars().count() < 40)
+            || (lower.contains("looks good") && text.chars().count() < 40)
+        {
+            return Ok(String::new());
+        }
+        Ok(text.to_string())
+    }
+
     /// Run the configured verification command, if any.
     pub async fn run_verify(&self) -> Option<Result<VerifyOutcome>> {
         let command = self.verify_command.clone()?;
@@ -696,6 +767,28 @@ impl AgentSession {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn check_scope(&mut self, name: &str, args: &Value) {
+        if !self.config.general.scope_guard || self.scope_files.is_empty() {
+            return;
+        }
+        for path in mutation_paths(name, args) {
+            if scope_allows(&path, &self.scope_files) || self.scope_warned.contains(&path) {
+                continue;
+            }
+            if self.scope_warned.len() >= 5 {
+                break;
+            }
+            self.scope_warned.insert(path.clone());
+            self.pending_reminders.push(format!(
+                "Scope guard: modified '{path}' outside the active plan step files ({}). \
+                 Confirm this is necessary or update the plan before continuing.",
+                self.scope_files.join(", ")
+            ));
+            self.bus
+                .publish(Event::Status(format!("scope: {path} outside plan step")));
+        }
     }
 
     fn loop_guard(&self, call: &ToolCall) -> Option<String> {
@@ -1416,6 +1509,11 @@ impl AgentSession {
         self.tool_results.clear();
         self.failure_counts.clear();
         self.loop_detections = 0;
+        self.turn_diffs.clear();
+        self.critiques = 0;
+        self.scope_files = options.scope_files.clone();
+        self.scope_warned.clear();
+        self.turn_files.clear();
         // Begin a file-history turn so /rewind can restore mutations.
         if let Ok(mut history) = self.ctx.history.lock() {
             history.begin_turn();
@@ -1454,12 +1552,36 @@ impl AgentSession {
         self.checkpoint("turn_start");
         self.bus.publish(Event::Status("thinking".to_string()));
 
+        let turn_started = Instant::now();
+        let turn_tokens_start = self.total_prompt_tokens + self.total_completion_tokens;
         let mut result = TurnResult::default();
         let mut compacted_this_turn = false;
         let mut auto_verify_runs = 0usize;
         let mut last_verify_failure: Option<String> = None;
         'turn: for step in 0..self.max_steps {
             result.steps = step + 1;
+            if self.config.general.max_turn_seconds > 0
+                && turn_started.elapsed().as_secs() >= self.config.general.max_turn_seconds
+            {
+                let message = format!(
+                    "turn time budget reached ({}s); stopping",
+                    self.config.general.max_turn_seconds
+                );
+                self.bus.publish(Event::Error(message.clone()));
+                bail!(message);
+            }
+            let turn_tokens = (self.total_prompt_tokens + self.total_completion_tokens)
+                .saturating_sub(turn_tokens_start);
+            if self.config.general.max_turn_tokens > 0
+                && turn_tokens >= self.config.general.max_turn_tokens
+            {
+                let message = format!(
+                    "turn token budget reached ({} tokens); stopping",
+                    self.config.general.max_turn_tokens
+                );
+                self.bus.publish(Event::Error(message.clone()));
+                bail!(message);
+            }
             let response_started = Instant::now();
             let (response, text_streamed) = loop {
                 if self.interrupt.load(Ordering::SeqCst) {
@@ -1613,6 +1735,39 @@ impl AgentSession {
                         continue 'turn;
                     }
                 }
+                if self.config.general.self_critique
+                    && self.profile != ModelProfile::Full
+                    && self.critiques == 0
+                    && !self.turn_diffs.is_empty()
+                    && self.stop_continuations < 2
+                {
+                    self.critiques += 1;
+                    dispatch(
+                        &self.bus,
+                        &mut *emit,
+                        AgentEvent::Status("reviewing the diff…".to_string()),
+                    );
+                    match self.critique_turn().await {
+                        Ok(issues) if !issues.trim().is_empty() => {
+                            self.stop_continuations += 1;
+                            self.messages.push(Message::user(format!(
+                                "<system-reminder>\nSelf-review found issues in your changes:\n{}\nFix them before finishing.\n</system-reminder>",
+                                issues.trim()
+                            )));
+                            continue 'turn;
+                        }
+                        Ok(_) => {
+                            dispatch(
+                                &self.bus,
+                                &mut *emit,
+                                AgentEvent::Status("self-review: no issues".to_string()),
+                            );
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "self-review failed");
+                        }
+                    }
+                }
                 self.checkpoint("turn_end");
                 self.bus.publish(Event::Status("idle".to_string()));
                 return Ok(result);
@@ -1737,17 +1892,28 @@ impl AgentSession {
                 .iter()
                 .any(|record| !record.is_error && is_mutation_tool(&record.name));
             if batch_mutated
-                && self.profile != ModelProfile::Full
+                && self.config.general.auto_verify
                 && auto_verify_runs < 3
                 && let Some(command) = self.verify_command.clone()
             {
                 auto_verify_runs += 1;
+                let verify_command = if self.config.general.verify_impacted {
+                    let changed: Vec<String> = self.turn_files.iter().cloned().collect();
+                    crate::context::test_impact::narrow_verify_command(
+                        &self.ctx.cwd,
+                        &command,
+                        &changed,
+                    )
+                    .unwrap_or_else(|| command.clone())
+                } else {
+                    command.clone()
+                };
                 dispatch(
                     &self.bus,
                     &mut *emit,
-                    AgentEvent::Status(format!("▶ verifying: {command}")),
+                    AgentEvent::Status(format!("▶ verifying: {verify_command}")),
                 );
-                match self.run_verification(&command).await {
+                match self.run_verification(&verify_command).await {
                     Ok(outcome) if outcome.success => {
                         last_verify_failure = None;
                         self.pending_reminders.push(format!(
@@ -2218,6 +2384,10 @@ impl AgentSession {
             repair_note,
             ..
         } = ready;
+        for path in mutation_paths(&call.name, &args) {
+            self.turn_files.insert(path);
+        }
+        self.check_scope(&call.name, &args);
         let output = match pre_error {
             Some(error) => Err(error),
             None => match output {
@@ -2290,10 +2460,16 @@ impl AgentSession {
             None => output,
         };
 
-        if let Ok(tool_output) = &output
-            && let Some(activation) = &tool_output.activation
-        {
-            self.active_skill = Some(activation.clone());
+        if let Ok(tool_output) = &output {
+            if let Some(diff) = &tool_output.diff {
+                if self.turn_diffs.len() >= 8 {
+                    self.turn_diffs.remove(0);
+                }
+                self.turn_diffs.push(truncate_middle(diff, 8_000));
+            }
+            if let Some(activation) = &tool_output.activation {
+                self.active_skill = Some(activation.clone());
+            }
         }
         self.finish_observation(call, output, duration_ms, &mut *emit)
     }
@@ -2396,6 +2572,50 @@ fn dispatch(bus: &EventBus, emit: &mut (dyn FnMut(AgentEvent) + Send), event: Ag
 
 fn tool_signature(call: &ToolCall) -> String {
     format!("{}:{}", call.name, call.arguments)
+}
+
+fn mutation_paths(name: &str, args: &Value) -> Vec<String> {
+    match name {
+        "write_file" | "edit_file" | "multi_edit" | "replace_symbol" | "insert_after_symbol" => {
+            args.get("path")
+                .and_then(Value::as_str)
+                .map(|path| vec![path.to_string()])
+                .unwrap_or_default()
+        }
+        "apply_patch" => args
+            .get("patch")
+            .and_then(Value::as_str)
+            .and_then(|patch| crate::tools::patch::parse_unified_patch(patch).ok())
+            .map(|files| {
+                files
+                    .into_iter()
+                    .filter_map(|file| file.new_path.or(file.old_path))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn scope_allows(path: &str, scope: &[String]) -> bool {
+    let path = path.trim_start_matches("./");
+    for entry in scope {
+        let entry = entry.trim_start_matches("./");
+        if entry == path {
+            return true;
+        }
+        if entry.ends_with('/') && path.starts_with(entry) {
+            return true;
+        }
+        if entry.contains('*')
+            && globset::Glob::new(entry)
+                .map(|glob| glob.compile_matcher().is_match(path))
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_mutation_tool(name: &str) -> bool {
@@ -3689,6 +3909,7 @@ mod tests {
         let mut config = test_config(ApprovalMode::FullAuto);
         config.general.verify_command = Some("false".to_string());
         config.general.verify_retries = 0;
+        config.general.self_critique = false;
         let mut session = AgentSession::new(
             provider,
             "scripted".to_string(),
@@ -3710,7 +3931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_profiles_do_not_auto_verify() {
+    async fn auto_verify_can_be_disabled() {
         let provider = ScriptedProvider::new(vec![
             ChatResponse {
                 content: String::new(),
@@ -3730,6 +3951,7 @@ mod tests {
         let ctx = context(dir.path());
         let mut config = test_config(ApprovalMode::FullAuto);
         config.general.model_profile = ModelProfile::Full;
+        config.general.auto_verify = false;
         config.general.verify_command = Some("false".to_string());
         let mut session = AgentSession::new(
             provider,
@@ -4006,6 +4228,168 @@ mod tests {
         );
         let error = session.set_primary_agent_by_name("missing").unwrap_err();
         assert!(format!("{error:#}").contains("primary agents"));
+    }
+
+    #[tokio::test]
+    async fn self_critique_feeds_issues_back() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "write_1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "a.txt", "content": "x"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "Issue: the change has no test coverage.".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "fixed".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("write it", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "fixed");
+        let all = transcript(&session);
+        assert!(all.contains("Self-review found issues"), "{all}");
+        assert!(all.contains("no test coverage"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn self_critique_accepts_ok_without_continuing() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "write_1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "a.txt", "content": "x"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "OK".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "should not be used".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("write it", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "done");
+        assert!(!transcript(&session).contains("Self-review found issues"));
+    }
+
+    #[tokio::test]
+    async fn token_budget_stops_the_turn() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "write_1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "a.txt", "content": "x"}).to_string(),
+                }],
+                usage: Some(crate::provider::Usage {
+                    prompt_tokens: 20,
+                    completion_tokens: 0,
+                    total_tokens: 20,
+                    ..crate::provider::Usage::default()
+                }),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.max_turn_tokens = 5;
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let error = session.run_turn("write it", &mut |_| {}).await.unwrap_err();
+        assert!(format!("{error:#}").contains("token budget"));
+    }
+
+    #[tokio::test]
+    async fn scope_guard_flags_edits_outside_the_plan_step() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "write_1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "other.txt", "content": "x"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session
+            .run_turn_with(
+                "do the step",
+                TurnOptions {
+                    plan_step: Some(1),
+                    scope_files: vec!["src/lib.rs".to_string()],
+                    ..TurnOptions::default()
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(transcript(&session).contains("Scope guard"));
     }
 
     #[tokio::test]

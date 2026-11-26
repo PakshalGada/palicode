@@ -20,6 +20,7 @@ pub mod sandbox;
 pub mod search;
 pub mod shell;
 pub mod shell_state;
+pub mod symbol_edit;
 pub mod task;
 pub mod test;
 pub mod todo;
@@ -547,8 +548,15 @@ impl ToolCategory {
 
 fn category_for(name: &str) -> ToolCategory {
     match name {
-        "read_file" | "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "list_dir"
-        | "read_media" => ToolCategory::Filesystem,
+        "read_file"
+        | "write_file"
+        | "edit_file"
+        | "multi_edit"
+        | "apply_patch"
+        | "list_dir"
+        | "read_media"
+        | "replace_symbol"
+        | "insert_after_symbol" => ToolCategory::Filesystem,
         "grep" | "glob" => ToolCategory::Search,
         "run_shell" | "process_output" | "process_stop" | "test_runner" => ToolCategory::Shell,
         "git_status" | "git_diff" | "git_log" | "git_show" | "git_blame" | "git_commit"
@@ -587,6 +595,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "test_runner",
     "todo_write",
     "repo_map",
+    "replace_symbol",
     "ask_user",
 ];
 
@@ -603,6 +612,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
     "test_runner",
     "todo_write",
     "repo_map",
+    "replace_symbol",
 ];
 
 /// Read cap for local profiles (lines per `read_file`).
@@ -703,6 +713,8 @@ impl ToolRegistry {
         registry.register(todo::TodoWrite);
         registry.register(todo::TodoRead);
         registry.register(repo_map::RepoMapTool);
+        registry.register(symbol_edit::ReplaceSymbol);
+        registry.register(symbol_edit::InsertAfterSymbol);
         let plugins = crate::plugins::PluginRegistry::load(cwd, config.project_trusted);
         for runtime in plugins.runtimes() {
             for spec in runtime.tools().to_vec() {
@@ -1071,7 +1083,7 @@ mod tests {
         assert_eq!(full.len(), registry.len());
 
         let core = registry.for_profile(ModelProfile::Core);
-        assert!(core.len() <= 12);
+        assert!(core.len() <= 14);
         for name in core.names() {
             assert!(CORE_TOOLS.contains(&name), "{name} is not a core tool");
         }

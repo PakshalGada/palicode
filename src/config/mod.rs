@@ -84,6 +84,22 @@ pub struct GeneralConfig {
     pub verify_command: Option<String>,
     /// Self-heal attempts when verification fails.
     pub verify_retries: usize,
+    /// Run verification automatically after edits (default true).
+    pub auto_verify: bool,
+    /// Narrow test commands to impacted tests using the repo map.
+    pub verify_impacted: bool,
+    /// Candidate count for best-of-N diff selection (0 = auto: 3 for local).
+    pub best_of_n: usize,
+    /// Token budget shared by all best-of-N candidates.
+    pub best_of_budget_tokens: u64,
+    /// Run a review pass over the turn's diff before finishing.
+    pub self_critique: bool,
+    /// Stop a turn after this many seconds (0 = unlimited).
+    pub max_turn_seconds: u64,
+    /// Stop a turn after this many estimated tokens (0 = unlimited).
+    pub max_turn_tokens: u64,
+    /// Remind the model when edits fall outside the active plan step.
+    pub scope_guard: bool,
     /// Write HANDOFF.md in the workspace when the TUI exits.
     pub handoff_on_exit: bool,
     /// Optional cost meter rates (USD per million tokens).
@@ -932,6 +948,14 @@ impl Default for GeneralConfig {
             compact_keep_messages: 12,
             verify_command: None,
             verify_retries: 1,
+            auto_verify: true,
+            verify_impacted: true,
+            best_of_n: 0,
+            best_of_budget_tokens: 150_000,
+            self_critique: true,
+            max_turn_seconds: 0,
+            max_turn_tokens: 0,
+            scope_guard: true,
             handoff_on_exit: true,
             input_cost_per_mtok: 0.0,
             output_cost_per_mtok: 0.0,

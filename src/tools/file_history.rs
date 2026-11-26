@@ -87,6 +87,11 @@ impl FileHistory {
         self.undo(1)
     }
 
+    /// Restore the last `count` turns.
+    pub fn rewind_n(&mut self, count: usize) -> Result<Option<Vec<PathBuf>>> {
+        self.undo(count)
+    }
+
     #[cfg(test)]
     pub fn redo_count(&self) -> usize {
         self.redo.len()

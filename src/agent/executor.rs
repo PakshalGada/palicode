@@ -50,6 +50,7 @@ pub async fn execute_plan(
                 &prompt,
                 TurnOptions {
                     plan_step: Some(index + 1),
+                    scope_files: plan.steps[index].files.clone(),
                     ..TurnOptions::default()
                 },
                 &mut *emit,

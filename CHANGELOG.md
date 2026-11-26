@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Best-of-N: headless text runs can generate up to five diff-only candidates in
+  isolated workspace copies (default three for local profiles), rank them
+  statically (applies cleanly, no conflict markers, no test deletions, smaller
+  diffs), then apply the winner and run verification. Failed candidates are
+  reverted before the next one; token and USD budgets cap the run.
+- Self-review: small-model turns review their own diff before finishing; concrete
+  issues are fed back as a bounded continuation. Config `general.self_critique`.
+- Verification: automatic post-edit verification is configurable for every
+  profile (`general.auto_verify`) and can narrow `cargo test`/`pytest` to impacted
+  test files from the repo map (`general.verify_impacted`).
+- Symbol editing: `replace_symbol` and `insert_after_symbol` edit exact line
+  ranges from the repo-map cache and refuse stale ranges. The indexer gains
+  `codemod rename-symbol` (identifier-only, deterministic) and `palicode codemod`
+  forwards to it.
+- Guards: per-turn time/token budgets, a plan-step scope guard for out-of-scope
+  edits, and `/rewind [turns]` for restoring up to ten turns of file changes.
+
 - Phase 2 agents: built-in `build` and `plan` primaries, primary/subagent modes,
   `deny`, per-agent approval modes, exact-path `write_allow` for the read-only
   plan agent, and custom primaries from `.palicode/agents/*.md`. Switching agents

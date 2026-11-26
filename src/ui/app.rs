@@ -2247,10 +2247,17 @@ impl App {
             self.open_models();
             return;
         }
-        if value.trim_end() == "/rewind" {
-            self.chat.push_user("/rewind");
+        if value.trim_end() == "/rewind" || value.starts_with("/rewind ") {
+            let count = value
+                .strip_prefix("/rewind")
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .and_then(|text| text.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 10);
+            self.chat.push_user(format!("/rewind {count}"));
             self.status_text = "rewinding".to_string();
-            self.send(AgentCommand::Rewind);
+            self.send(AgentCommand::Rewind(count));
             return;
         }
         if value == "/undo" || value.starts_with("/undo ") {

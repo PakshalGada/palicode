@@ -158,6 +158,11 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run a deterministic source codemod (requires palicode-index)
+    Codemod {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run the Agent Client Protocol adapter over stdio (Zed, Neovim)
     Acp,
     /// Run the local HTTP API for editors, scripts, and SDKs
@@ -718,6 +723,11 @@ pub async fn run() -> Result<i32> {
             0
         }
         Command::Index { args } => index::run(&args)?,
+        Command::Codemod { args } => {
+            let mut command = vec!["codemod".to_string()];
+            command.extend(args);
+            index::run(&command)?
+        }
         Command::Acp => {
             crate::acp::run(config, ctx, cli.provider, cli.model).await?;
             0

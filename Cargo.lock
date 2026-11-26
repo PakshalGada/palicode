@@ -1952,6 +1952,7 @@ dependencies = [
  "palicode-context",
  "serde",
  "serde_json",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-javascript",

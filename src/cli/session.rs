@@ -377,6 +377,57 @@ pub async fn run_once(
         return Ok(0);
     }
 
+    let candidates = crate::agent::best_of::effective_candidates(&config, session.profile());
+    if candidates > 1
+        && matches!(options.output_format, OutputFormat::Text)
+        && matches!(options.input_format, InputFormat::Text)
+        && !options.plan
+        && options.tools.is_empty()
+        && options.json_schema.is_none()
+        && prompts.len() == 1
+        && !prompts[0].trim_start().starts_with('/')
+        && matches!(
+            config.general.approval_mode,
+            ApprovalMode::FullAuto | ApprovalMode::BypassPermissions
+        )
+    {
+        let outcome = crate::agent::best_of::run(
+            &config,
+            session.provider().clone(),
+            session.model(),
+            session.context(),
+            &prompts[0],
+            crate::agent::best_of::BestOfOptions {
+                candidates,
+                budget_tokens: config.general.best_of_budget_tokens,
+                max_budget_usd: options.max_budget_usd,
+            },
+        )
+        .await?;
+        if outcome.applied {
+            if !outcome.text.trim().is_empty() {
+                println!("{}", outcome.text);
+            }
+            eprintln!(
+                "best-of: applied candidate affecting {} file(s){}",
+                outcome.files.len(),
+                if outcome.verify.as_ref().is_some_and(|verify| verify.success) {
+                    " · verified"
+                } else {
+                    ""
+                }
+            );
+            session.finish().await;
+            return Ok(0);
+        }
+        eprintln!(
+            "best-of: no candidate was applied ({} generated)",
+            outcome.reports.len()
+        );
+        session.finish().await;
+        return Ok(1);
+    }
+
     let mut emitter = match options.output_format {
         OutputFormat::Text => Emitter::Text(Printer::new(Mode::Run)),
         OutputFormat::Json => Emitter::Json,
@@ -736,13 +787,16 @@ async fn handle_command(
             session.reset();
             printer.info("history cleared");
         }
-        "rewind" => match session.rewind_files() {
-            Ok(Some(summary)) => printer.info(&format!(
-                "rewound file changes from the last turn: {summary}"
-            )),
-            Ok(None) => printer.info("nothing to rewind: no file history from recent turns"),
-            Err(err) => printer.error(&format!("{err:#}")),
-        },
+        "rewind" => {
+            let count = argument.parse::<usize>().unwrap_or(1).clamp(1, 10);
+            match session.undo_files(count) {
+                Ok(Some(summary)) => printer.info(&format!(
+                    "rewound file changes from the last {count} turn(s): {summary}"
+                )),
+                Ok(None) => printer.info("nothing to rewind: no file history from recent turns"),
+                Err(err) => printer.error(&format!("{err:#}")),
+            }
+        }
         "undo" => {
             let count = argument.parse::<usize>().unwrap_or(1).clamp(1, 10);
             match session.undo_files(count) {

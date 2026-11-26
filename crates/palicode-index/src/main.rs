@@ -106,6 +106,11 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         interval_secs: u64,
     },
+    /// Deterministic source codemods
+    Codemod {
+        #[command(subcommand)]
+        action: CodemodAction,
+    },
     /// Query files and symbols from the cache
     Query {
         #[arg(value_name = "QUERY", trailing_var_arg = true)]
@@ -121,6 +126,26 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum CodemodAction {
+    /// Rename every identifier matching OLD to NEW
+    RenameSymbol {
+        old: String,
+        new: String,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Print a JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct CodemodSummary {
+    files: usize,
+    replacements: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -189,6 +214,25 @@ fn main() -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(interval_secs.max(1)));
             }
         }
+        Command::Codemod { action } => match action {
+            CodemodAction::RenameSymbol {
+                old,
+                new,
+                root,
+                json,
+            } => {
+                let root = root.unwrap_or(std::env::current_dir()?);
+                let summary = codemod_rename(&root, &old, &new)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    println!(
+                        "renamed '{}' to '{}' in {} files ({} replacements)",
+                        old, new, summary.files, summary.replacements
+                    );
+                }
+            }
+        },
         Command::Query {
             query,
             root,
@@ -376,6 +420,95 @@ fn import_segments(import: &str) -> Vec<String> {
         .collect()
 }
 
+fn codemod_rename(root: &Path, old: &str, new: &str) -> Result<CodemodSummary> {
+    if old.trim().is_empty() || new.trim().is_empty() {
+        anyhow::bail!("old and new names must not be empty");
+    }
+    let mut files = 0usize;
+    let mut replacements = 0usize;
+    let walker = WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .build();
+    for entry in walker.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(name)
+                    if name == ".git" || name == "target" || name == "node_modules" || name == "dist"
+            )
+        }) {
+            continue;
+        }
+        let Some(language) = Language::from_path(path) else {
+            continue;
+        };
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let mut parser = tree_sitter::Parser::new();
+        if parser.set_language(&language.ts_language()).is_err() {
+            continue;
+        }
+        let Some(tree) = parser.parse(&source, None) else {
+            continue;
+        };
+        let mut ranges = Vec::new();
+        collect_identifiers(tree.root_node(), &source, old, &mut ranges);
+        if ranges.is_empty() {
+            continue;
+        }
+        let mut updated = source.clone().into_bytes();
+        ranges.sort_by_key(|(start, _)| *start);
+        for (start, end) in ranges.iter().rev() {
+            updated.splice(*start..*end, new.bytes());
+        }
+        let Ok(text) = String::from_utf8(updated) else {
+            continue;
+        };
+        std::fs::write(path, text)?;
+        files += 1;
+        replacements += ranges.len();
+    }
+    Ok(CodemodSummary {
+        files,
+        replacements,
+    })
+}
+
+fn collect_identifiers(
+    node: tree_sitter::Node<'_>,
+    source: &str,
+    old: &str,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    if matches!(
+        node.kind(),
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
+            | "package_identifier"
+    ) && node
+        .utf8_text(source.as_bytes())
+        .map(|text| text == old)
+        .unwrap_or(false)
+    {
+        ranges.push((node.start_byte(), node.end_byte()));
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_identifiers(child, source, old, ranges);
+    }
+}
+
 fn read_map(path: &Path) -> Result<RepoMap> {
     let bytes =
         std::fs::read(path).with_context(|| format!("cannot read repo map {}", path.display()))?;
@@ -493,6 +626,23 @@ impl Beta {
                 .iter()
                 .any(|symbol| symbol.name == "Server")
         );
+    }
+
+    #[test]
+    fn renames_identifiers_without_touching_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "fn old_name() { old_name(); println!(\"old_name\"); }\n",
+        )
+        .unwrap();
+        let summary = codemod_rename(dir.path(), "old_name", "new_name").unwrap();
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.replacements, 2);
+        let text = std::fs::read_to_string(dir.path().join("lib.rs")).unwrap();
+        assert!(text.contains("fn new_name()"));
+        assert!(text.contains("new_name();"));
+        assert!(text.contains("println!(\"old_name\")"));
     }
 
     #[test]
