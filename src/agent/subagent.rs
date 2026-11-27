@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_SUBAGENT_DEPTH: usize = 2;
-const MAX_SUBAGENT_STEPS: usize = 16;
+const MAX_SUBAGENT_STEPS: usize = 32;
 
 #[derive(Default)]
 struct Shared {
@@ -200,7 +200,10 @@ impl SessionSubagentRunner {
         });
 
         let mut config = (*self.config).clone();
-        config.general.max_steps = config.general.max_steps.clamp(2, MAX_SUBAGENT_STEPS);
+        config.general.max_steps = config
+            .general
+            .max_subagent_steps
+            .clamp(2, MAX_SUBAGENT_STEPS);
         let config = Arc::new(config);
 
         let mutating = tools.names().iter().any(|name| {

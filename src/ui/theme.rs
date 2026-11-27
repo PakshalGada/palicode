@@ -43,6 +43,9 @@ pub struct Palette {
     pub word_added_bg: Color,
     pub word_removed_bg: Color,
     pub status_bg: Color,
+    /// Mode badge colors (Plan / Build).
+    pub mode_plan: Color,
+    pub mode_build: Color,
     // Semantic colors used only by rendered Markdown answers.
     pub heading: Color,
     pub link: Color,
@@ -55,11 +58,75 @@ pub struct Palette {
     pub table_header: Color,
 }
 
+/// Semantic glyphs for chrome. These are geometric symbols, not emoji, and
+/// every one has an ASCII fallback for terminals without Unicode.
+#[derive(Debug, Clone, Copy)]
+pub struct Glyphs {
+    pub running: &'static str,
+    pub ok: &'static str,
+    pub fail: &'static str,
+    pub pending: &'static str,
+    pub prompt: &'static str,
+    pub result: &'static str,
+    pub fold_closed: &'static str,
+    pub fold_open: &'static str,
+    pub caret: &'static str,
+    pub vertical: &'static str,
+    pub horizontal: &'static str,
+    pub spinner: &'static [&'static str],
+}
+
+pub const UNICODE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub const ASCII_SPINNER: &[&str] = &["|", "/", "-", "\\"];
+
+impl Glyphs {
+    pub const fn unicode() -> Self {
+        Self {
+            running: "●",
+            ok: "✓",
+            fail: "✗",
+            pending: "○",
+            prompt: "›",
+            result: "└",
+            fold_closed: "▸",
+            fold_open: "▾",
+            caret: "▌",
+            vertical: "│",
+            horizontal: "─",
+            spinner: UNICODE_SPINNER,
+        }
+    }
+
+    pub const fn ascii() -> Self {
+        Self {
+            running: "*",
+            ok: "+",
+            fail: "x",
+            pending: "o",
+            prompt: ">",
+            result: "\\",
+            fold_closed: ">",
+            fold_open: "v",
+            caret: "|",
+            vertical: "|",
+            horizontal: "-",
+            spinner: ASCII_SPINNER,
+        }
+    }
+}
+
+impl Default for Glyphs {
+    fn default() -> Self {
+        Self::unicode()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub mode: ThemeMode,
     pub name: &'static str,
     pub palette: Palette,
+    pub glyphs: Glyphs,
 }
 
 impl Theme {
@@ -83,6 +150,7 @@ impl Theme {
             "dracula" => Self::dracula(),
             "solarized" | "solarized-dark" => Self::solarized_dark(),
             "high-contrast" | "contrast" => Self::high_contrast(),
+            "plain" | "mono" | "no-color" => Self::plain(),
             _ if key.contains("light") => Self::light(),
             _ => Self::dark(),
         }
@@ -93,6 +161,7 @@ impl Theme {
         &[
             "mono-dark",
             "mono-light",
+            "plain",
             "tokyo-night",
             "catppuccin",
             "gruvbox",
@@ -328,6 +397,8 @@ impl Theme {
                 word_added_bg: Color::Rgb(55, 70, 55),
                 word_removed_bg: Color::Rgb(80, 52, 52),
                 status_bg: Color::Rgb(16, 16, 16),
+                mode_plan: Color::Rgb(122, 162, 247),
+                mode_build: Color::Rgb(158, 206, 106),
                 heading: Color::Rgb(122, 162, 247),
                 link: Color::Rgb(97, 175, 239),
                 inline_code: Color::Rgb(229, 192, 123),
@@ -338,6 +409,7 @@ impl Theme {
                 table_border: Color::Rgb(90, 90, 90),
                 table_header: Color::Rgb(255, 255, 255),
             },
+            glyphs: Glyphs::unicode(),
         }
     }
 
@@ -367,6 +439,8 @@ impl Theme {
                 word_added_bg: Color::Rgb(200, 225, 200),
                 word_removed_bg: Color::Rgb(235, 205, 205),
                 status_bg: Color::Rgb(240, 240, 240),
+                mode_plan: Color::Rgb(30, 80, 180),
+                mode_build: Color::Rgb(30, 120, 50),
                 heading: Color::Rgb(30, 80, 180),
                 link: Color::Rgb(0, 90, 180),
                 inline_code: Color::Rgb(140, 80, 0),
@@ -377,14 +451,69 @@ impl Theme {
                 table_border: Color::Rgb(150, 150, 150),
                 table_header: Color::Rgb(0, 0, 0),
             },
+            glyphs: Glyphs::unicode(),
         }
     }
 
+    /// Colorless fallback for `NO_COLOR` and `[tui] color = "never"`.
+    ///
+    /// All semantic hues collapse to the terminal default; hierarchy comes from
+    /// bold/dim modifiers and the glyph set. Grayscale is kept only for
+    /// secondary text, borders, and selection so the UI remains legible.
+    pub fn plain() -> Self {
+        let mut theme = Self::dark();
+        theme.name = "plain";
+        theme.palette = Palette {
+            bg: Color::Reset,
+            fg: Color::Reset,
+            dim: Color::DarkGray,
+            faint: Color::DarkGray,
+            accent: Color::Reset,
+            accent2: Color::Reset,
+            success: Color::Reset,
+            error: Color::Reset,
+            warning: Color::Reset,
+            user: Color::Reset,
+            tool: Color::Reset,
+            border: Color::DarkGray,
+            border_focus: Color::Reset,
+            selection_bg: Color::DarkGray,
+            input_bg: Color::Reset,
+            added_bg: Color::Reset,
+            removed_bg: Color::Reset,
+            word_added_bg: Color::Reset,
+            word_removed_bg: Color::Reset,
+            status_bg: Color::Reset,
+            mode_plan: Color::Reset,
+            mode_build: Color::Reset,
+            heading: Color::Reset,
+            link: Color::Reset,
+            inline_code: Color::Reset,
+            inline_code_bg: Color::Reset,
+            quote: Color::DarkGray,
+            code_border: Color::DarkGray,
+            code_bg: Color::Reset,
+            table_border: Color::DarkGray,
+            table_header: Color::Reset,
+        };
+        theme
+    }
+
+    pub fn with_glyphs(mut self, glyphs: Glyphs) -> Self {
+        self.glyphs = glyphs;
+        self
+    }
+
     pub fn toggle(&mut self) {
+        let glyphs = self.glyphs;
+        if self.name == "plain" {
+            return;
+        }
         *self = match self.mode {
             ThemeMode::Dark => Self::light(),
             ThemeMode::Light => Self::dark(),
         };
+        self.glyphs = glyphs;
     }
 
     pub fn text(&self) -> Style {
@@ -731,5 +860,84 @@ mod tests {
         assert_ne!(tokyo.palette.bg, dark.palette.bg);
         assert_eq!(Theme::from_name("gruvbox").name, "gruvbox");
         assert_eq!(Theme::from_name("high-contrast").name, "high-contrast");
+        assert_eq!(Theme::from_name("plain").name, "plain");
+        assert_eq!(Theme::from_name("no-color").name, "plain");
+    }
+
+    #[test]
+    fn plain_theme_has_no_rgb_colors() {
+        let theme = Theme::plain();
+        for color in [
+            theme.palette.bg,
+            theme.palette.fg,
+            theme.palette.accent,
+            theme.palette.success,
+            theme.palette.error,
+            theme.palette.warning,
+            theme.palette.heading,
+            theme.palette.link,
+            theme.palette.code_bg,
+            theme.palette.status_bg,
+        ] {
+            assert!(
+                !matches!(color, Color::Rgb(..)),
+                "plain theme leaked RGB: {color:?}"
+            );
+        }
+        assert_eq!(theme.palette.bg, Color::Reset);
+        assert_eq!(theme.palette.fg, Color::Reset);
+    }
+
+    #[test]
+    fn ascii_glyphs_are_ascii_and_unicode_has_no_emoji() {
+        let ascii = Glyphs::ascii();
+        for glyph in [
+            ascii.running,
+            ascii.ok,
+            ascii.fail,
+            ascii.pending,
+            ascii.prompt,
+            ascii.result,
+            ascii.fold_closed,
+            ascii.fold_open,
+            ascii.caret,
+            ascii.vertical,
+            ascii.horizontal,
+        ] {
+            assert!(glyph.is_ascii(), "non-ASCII glyph: {glyph:?}");
+        }
+        for frame in ascii.spinner {
+            assert!(frame.is_ascii(), "non-ASCII spinner frame: {frame:?}");
+        }
+
+        let unicode = Glyphs::unicode();
+        for glyph in [
+            unicode.running,
+            unicode.ok,
+            unicode.fail,
+            unicode.pending,
+            unicode.prompt,
+            unicode.result,
+            unicode.fold_closed,
+            unicode.fold_open,
+            unicode.caret,
+        ] {
+            assert!(
+                !glyph.chars().any(is_emoji),
+                "emoji in chrome glyph: {glyph:?}"
+            );
+        }
+    }
+
+    fn is_emoji(ch: char) -> bool {
+        matches!(ch as u32, 0x1F000..=0x1FAFF | 0xFE0F | 0x200D)
+    }
+
+    #[test]
+    fn toggling_theme_preserves_glyph_set() {
+        let mut theme = Theme::dark().with_glyphs(Glyphs::ascii());
+        theme.toggle();
+        assert_eq!(theme.mode, ThemeMode::Light);
+        assert_eq!(theme.glyphs.running, "*");
     }
 }

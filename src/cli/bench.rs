@@ -169,7 +169,11 @@ async fn run_task(
     bench_config.general.approval_mode = ApprovalMode::FullAuto;
     bench_config.general.verify_command = None;
     bench_config.general.handoff_on_exit = false;
-    bench_config.general.max_steps = bench_config.general.max_steps.min(36);
+    if bench_config.general.max_steps == 0 {
+        bench_config.general.max_steps = 36;
+    } else {
+        bench_config.general.max_steps = bench_config.general.max_steps.min(36);
+    }
     let ctx = match ToolContext::from_config_full(
         temp.path(),
         &bench_config.tools,

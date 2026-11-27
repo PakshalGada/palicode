@@ -23,6 +23,7 @@ use crate::ui::chat::ChatState;
 use anyhow::{Context, Result, bail};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -137,6 +138,7 @@ pub async fn run(
     // Opening the terminal before the database read means first paint never
     // waits on session history.
     let mut guard = TerminalGuard::enter(mouse)?;
+    app.set_keyboard_enhanced(guard.keyboard_enhanced);
 
     spawn_hydration(
         store.clone(),
@@ -362,6 +364,31 @@ fn hydrate_bootstrap(bootstrap: &mut Bootstrap, store: &StateStore) -> Result<()
 
 pub(crate) struct TerminalGuard {
     pub(crate) terminal: Terminal<CrosstermBackend<Stdout>>,
+    pub(crate) keyboard_enhanced: bool,
+}
+
+/// Terminals known to implement the kitty keyboard protocol. We avoid probing
+/// because crossterm's query can block for two seconds on unsupported terms.
+fn supports_keyboard_protocol() -> bool {
+    if std::env::var_os("KITTY_WINDOW_ID").is_some() {
+        return true;
+    }
+    if std::env::var("TERM_PROGRAM").is_ok_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "wezterm" | "ghostty" | "kitty" | "alacritty"
+        )
+    }) {
+        return true;
+    }
+    std::env::var("TERM").is_ok_and(|value| {
+        let value = value.to_ascii_lowercase();
+        value.contains("kitty")
+            || value.contains("foot")
+            || value.contains("ghostty")
+            || value.contains("alacritty")
+            || value.contains("wezterm")
+    })
 }
 
 impl TerminalGuard {
@@ -383,11 +410,24 @@ impl TerminalGuard {
             return Err(err).context("cannot enter alternate screen");
         }
 
+        // Shift+Enter is only distinguishable with the kitty protocol. Push it
+        // where support is likely; the pop on exit restores terminal state.
+        let keyboard_enhanced = if supports_keyboard_protocol() {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        } else {
+            false
+        };
+
         let original_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = disable_raw_mode();
             let _ = execute!(
                 std::io::stdout(),
+                PopKeyboardEnhancementFlags,
                 LeaveAlternateScreen,
                 crossterm::cursor::Show
             );
@@ -401,6 +441,7 @@ impl TerminalGuard {
                 let _ = disable_raw_mode();
                 let _ = execute!(
                     std::io::stdout(),
+                    PopKeyboardEnhancementFlags,
                     DisableMouseCapture,
                     DisableBracketedPaste,
                     LeaveAlternateScreen,
@@ -409,7 +450,10 @@ impl TerminalGuard {
                 return Err(err).context("cannot create terminal");
             }
         };
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            keyboard_enhanced,
+        })
     }
 }
 
@@ -418,6 +462,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             std::io::stdout(),
+            PopKeyboardEnhancementFlags,
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,

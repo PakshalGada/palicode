@@ -268,8 +268,7 @@ fn builtin_agents() -> Vec<AgentDefinition> {
         },
         AgentDefinition {
             name: "plan".to_string(),
-            description: "Research the repository and write a concrete plan to .palicode/PLAN.md."
-                .to_string(),
+            description: "Research and plan a task without modifying the workspace.".to_string(),
             tools: [
                 "read_file",
                 "grep",
@@ -283,17 +282,19 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             .map(|name| name.to_string())
             .collect(),
             model: None,
-            prompt: "You are the plan agent. This session is read-only except for the single file \
-                     .palicode/PLAN.md. Inspect the repository with read-only tools, identify the \
-                     relevant files and risks, then write a concrete, ordered plan to that file. \
-                     Include goals, steps with file paths, verification commands, and open questions. \
-                     Do not modify any other file and do not run mutating shell commands."
-                .to_string(),
+            prompt:
+                "You are the plan agent. This session is read-only: do not modify files or run \
+                     mutating shell commands. Answer conceptual questions directly. When the user \
+                     asks for a plan, inspect only what is needed with a few focused read-only \
+                     calls, then reply with a concise, ordered plan: goals, steps with file paths, \
+                     verification, and open questions. Do not write files; the user can run \
+                     /plan save to export the plan."
+                    .to_string(),
             source: AgentSource::BuiltIn,
             mode: AgentMode::Primary,
             deny: Vec::new(),
             approval: Some(ApprovalMode::Plan),
-            write_allow: vec![".palicode/PLAN.md".to_string()],
+            write_allow: Vec::new(),
         },
     ]
 }
@@ -495,7 +496,7 @@ mod tests {
         let plan = registry.get("plan").unwrap();
         assert_eq!(plan.mode, AgentMode::Primary);
         assert_eq!(plan.approval, Some(ApprovalMode::Plan));
-        assert!(plan.write_allow.contains(&".palicode/PLAN.md".to_string()));
+        assert!(plan.write_allow.is_empty());
         assert!(!registry.prompt_index().contains("build"));
     }
 

@@ -25,11 +25,11 @@ pub enum HunkStatus {
 }
 
 impl HunkStatus {
-    fn icon(self) -> &'static str {
+    fn icon(self, theme: &Theme) -> &'static str {
         match self {
             HunkStatus::Pending => "·",
-            HunkStatus::Accepted => "✓",
-            HunkStatus::Rejected => "✗",
+            HunkStatus::Accepted => theme.glyphs.ok,
+            HunkStatus::Rejected => theme.glyphs.fail,
         }
     }
 }
@@ -394,7 +394,7 @@ impl DiffPane {
         };
         truncate_chars(
             &format!(
-                "j/k hunk · h/l file · a/A accept · r/R reject · u {mode} · ←/→ scroll{review}"
+                "j/k hunk · h/l file · a/A accept · r/R reject · u {mode} · left/right scroll{review}"
             ),
             width,
         )
@@ -725,7 +725,7 @@ fn hunk_header(hunk: &HunkView, selected: bool, width: u16, theme: &Theme) -> Li
     };
     let text = format!(
         "{} @@ -{},{} +{},{} @@",
-        hunk.status.icon(),
+        hunk.status.icon(theme),
         hunk.hunk.old_start,
         hunk.hunk.old_len,
         hunk.hunk.new_start,
@@ -852,7 +852,7 @@ fn split_row(
     };
     let separator_style = base.fg(palette.border);
     let mut spans = side_spans(left, half_width, path, x_scroll, theme, syntax, base);
-    spans.push(Span::styled("│", separator_style));
+    spans.push(Span::styled(theme.glyphs.vertical, separator_style));
     spans.extend(side_spans(
         right, half_width, path, x_scroll, theme, syntax, base,
     ));

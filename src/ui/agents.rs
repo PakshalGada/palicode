@@ -115,9 +115,9 @@ impl AgentPane {
         for (index, entry) in self.entries.iter().enumerate() {
             self.entry_lines.push(lines.len());
             let (icon, color) = match entry.state {
-                SubagentState::Started => ("●", palette.warning),
-                SubagentState::Finished => ("✓", palette.success),
-                SubagentState::Failed => ("✗", palette.error),
+                SubagentState::Started => (theme.glyphs.running, palette.warning),
+                SubagentState::Finished => (theme.glyphs.ok, palette.success),
+                SubagentState::Failed => (theme.glyphs.fail, palette.error),
             };
             let elapsed = entry.started.elapsed().as_secs();
             let suffix = match entry.state {

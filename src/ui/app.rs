@@ -18,7 +18,7 @@ use crate::ui::diff::DiffPane;
 use crate::ui::math::MathEngine;
 use crate::ui::plan::PlanPane;
 use crate::ui::theme::{SyntaxEngine, Theme};
-use crate::ui::util::{TextInput, display_width, popup_rect, slice_chars, spinner, truncate_chars};
+use crate::ui::util::{TextInput, display_width, popup_rect, slice_chars, truncate_chars};
 use crate::ui::worker::{AgentCommand, ModelGroup, UiMessage};
 use crate::util::text::one_line;
 use anyhow::{Context, Result};
@@ -79,6 +79,53 @@ enum MainView {
     Diff,
 }
 
+/// The two user-facing modes. Plan maps to the read-only plan agent; Build
+/// maps to the writable build agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiMode {
+    Plan,
+    #[default]
+    Build,
+}
+
+impl UiMode {
+    fn from_agent(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("plan") {
+            UiMode::Plan
+        } else {
+            UiMode::Build
+        }
+    }
+
+    fn agent_name(self) -> &'static str {
+        match self {
+            UiMode::Plan => "plan",
+            UiMode::Build => "build",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            UiMode::Plan => "PLAN",
+            UiMode::Build => "BUILD",
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            UiMode::Plan => "read-only planning",
+            UiMode::Build => "edits enabled",
+        }
+    }
+
+    fn color(self, theme: &Theme) -> Color {
+        match self {
+            UiMode::Plan => theme.palette.mode_plan,
+            UiMode::Build => theme.palette.mode_build,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Action {
     PlanTask,
@@ -91,7 +138,7 @@ enum Action {
     ToolLog,
     ToggleDiffMode,
     ToggleTheme,
-    Mode(ApprovalMode),
+    Mode(UiMode),
     Agent(String),
     Provider(String),
     CustomCommand(String),
@@ -120,7 +167,7 @@ impl Action {
             Action::ToolLog => "Open tool log".to_string(),
             Action::ToggleDiffMode => "Diff: toggle unified/split".to_string(),
             Action::ToggleTheme => "Theme: toggle dark/light".to_string(),
-            Action::Mode(mode) => format!("Approval mode: {mode}"),
+            Action::Mode(mode) => format!("Mode: {}", mode.label()),
             Action::Agent(name) => format!("Agent: {name}"),
             Action::Provider(name) => format!("Switch provider: {name}"),
             Action::CustomCommand(name) => format!("Command: /{name}"),
@@ -147,7 +194,7 @@ impl Action {
             Action::ToolLog => "inspect tool calls",
             Action::ToggleDiffMode => "unified/split",
             Action::ToggleTheme => "dark/light",
-            Action::Mode(_) => "approval policy",
+            Action::Mode(mode) => mode.describe(),
             Action::Agent(_) => "switch primary agent",
             Action::Provider(_) => "switch provider",
             Action::CustomCommand(_) => "project/user command",
@@ -386,6 +433,7 @@ pub struct App {
     provider: String,
     model: String,
     active_agent: String,
+    ui_mode: UiMode,
     git_branch: Option<String>,
     mode: ApprovalMode,
     effort: Option<String>,
@@ -407,6 +455,8 @@ pub struct App {
     last_input: Instant,
     busy: bool,
     should_quit: bool,
+    quit_armed: Option<Instant>,
+    keyboard_enhanced: bool,
     dirty: bool,
     spinner: usize,
     status_text: String,
@@ -442,11 +492,12 @@ impl App {
             || config.tui.color == crate::config::ColorMode::Never
             || std::env::var_os("NO_COLOR").is_some()
         {
-            theme = match theme.mode {
-                crate::ui::theme::ThemeMode::Dark => Theme::dark(),
-                crate::ui::theme::ThemeMode::Light => Theme::light(),
-            };
+            theme = Theme::plain();
         }
+        theme = theme.with_glyphs(match config.tui.icons {
+            crate::config::IconSet::Unicode => crate::ui::theme::Glyphs::unicode(),
+            crate::config::IconSet::Ascii => crate::ui::theme::Glyphs::ascii(),
+        });
         let tool_tail_lines = config.tui.tool_tail_lines as usize;
         let mode = config.general.approval_mode;
         let effort = config.general.reasoning_effort.clone();
@@ -488,6 +539,7 @@ impl App {
             .as_ref()
             .and_then(|store| store.session_agent(&current_session).ok().flatten())
             .unwrap_or_else(|| "build".to_string());
+        let ui_mode = UiMode::from_agent(&active_agent);
         let mut plan = PlanPane::new();
         if let Some(saved_plan) = bootstrap.plan.clone() {
             plan.set_plan(saved_plan);
@@ -540,6 +592,7 @@ impl App {
             provider,
             model,
             active_agent,
+            ui_mode,
             git_branch,
             mode,
             effort,
@@ -561,6 +614,8 @@ impl App {
             last_input: Instant::now(),
             busy: false,
             should_quit: false,
+            quit_armed: None,
+            keyboard_enhanced: false,
             dirty: true,
             spinner: 0,
             status_text: "ready".to_string(),
@@ -578,7 +633,7 @@ impl App {
                 env!("CARGO_PKG_VERSION"),
                 app.provider,
                 app.model,
-                app.mode
+                app.ui_mode.label()
             ));
         }
         let stored_todos = app
@@ -593,7 +648,7 @@ impl App {
         }
         if classic_layout {
             app.chat.push_info(
-                "Esc: normal · i/Enter: type · Ctrl+K: palette · Tab: panes · /plan <task>",
+                "Esc: normal · i/Enter: type · Ctrl+K: palette · Ctrl+Tab: panes · Shift+Tab: plan/build · /plan <task>",
             );
         }
         if !app.config_path.is_file() {
@@ -606,6 +661,12 @@ impl App {
             app.chat.push_info(format!(
                 "Recovered interrupted session: {recovered} (press s to switch)"
             ));
+        }
+        if app.ui_mode == UiMode::Plan {
+            app.chat.push_info(
+                "Recovered in PLAN mode (read-only). Shift+Tab or Ctrl+P switches to BUILD.",
+            );
+            app.status_text = "plan mode".to_string();
         }
         app.chat.tail_lines = tool_tail_lines;
         app.chat.code_wrap = app.config.tui.code_wrap;
@@ -683,12 +744,9 @@ impl App {
             .entries
             .iter()
             .any(|entry| entry.state == SubagentState::Started);
-        if self.busy
-            || agents_running
-            || self.toast.is_some()
-            || self.hovered_session.is_some()
-            || self.focus == Focus::Sessions
-        {
+        let animating_sessions = self.config.tui.motion_enabled()
+            && (self.hovered_session.is_some() || self.focus == Focus::Sessions);
+        if self.busy || agents_running || self.toast.is_some() || animating_sessions {
             self.dirty = true;
         }
     }
@@ -714,7 +772,39 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.approval.is_some() || self.overlay.is_some() {
+        let scroll = match mouse.kind {
+            MouseEventKind::ScrollUp => Some(true),
+            MouseEventKind::ScrollDown => Some(false),
+            _ => None,
+        };
+        if let Some(up) = scroll {
+            if let Some(approval) = &mut self.approval {
+                approval.scroll = if up {
+                    approval.scroll.saturating_sub(2)
+                } else {
+                    approval.scroll.saturating_add(2)
+                };
+                self.dirty = true;
+                return;
+            }
+            if let Some(question) = &mut self.question {
+                if !question.request.choices.is_empty() {
+                    question.selected = if up {
+                        question.selected.saturating_sub(1)
+                    } else {
+                        (question.selected + 1).min(question.request.choices.len() - 1)
+                    };
+                    self.dirty = true;
+                }
+                return;
+            }
+            if self.overlay.is_some() {
+                self.handle_overlay_scroll(if up { -1 } else { 1 });
+                self.dirty = true;
+                return;
+            }
+        }
+        if self.approval.is_some() || self.overlay.is_some() || self.question.is_some() {
             if self.hovered_session.take().is_some() {
                 self.dirty = true;
             }
@@ -735,6 +825,57 @@ impl App {
                 self.handle_mouse_click(mouse.column, mouse.row)
             }
             _ => {}
+        }
+    }
+
+    /// Move the selection in whichever list overlay is open. Wheel events route
+    /// here before the overlay early-return in `handle_mouse`.
+    fn handle_overlay_scroll(&mut self, delta: isize) {
+        let tools_len = self.tools.len();
+        let models_len = match &self.overlay {
+            Some(Overlay::Models(picker)) => filtered_models(picker).len(),
+            _ => 0,
+        };
+        let sessions_len = match &self.overlay {
+            Some(Overlay::Sessions(state)) => self.filtered_sessions(&state.filter.value()).len(),
+            _ => 0,
+        };
+        let palette_len = match &self.overlay {
+            Some(Overlay::Palette(state)) => self.filtered_actions(&state.input.value()).len(),
+            _ => 0,
+        };
+        let commands_len = match &self.overlay {
+            Some(Overlay::Commands(state)) => state.entries.len(),
+            _ => 0,
+        };
+        let mentions_len = match &self.overlay {
+            Some(Overlay::Mentions(state)) => state.matches.len(),
+            _ => 0,
+        };
+        let tasks_len = match &self.overlay {
+            Some(Overlay::Tasks(state)) => state.tasks.len(),
+            _ => 0,
+        };
+
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        match overlay {
+            Overlay::Tools(state) => step(&mut state.selected, tools_len, delta),
+            Overlay::Models(picker) => step(&mut picker.selected, models_len, delta),
+            Overlay::Sessions(state) => step(&mut state.selected, sessions_len, delta),
+            Overlay::Palette(state) => step(&mut state.selected, palette_len, delta),
+            Overlay::Commands(state) => step(&mut state.selected, commands_len, delta),
+            Overlay::Mentions(state) => step(&mut state.selected, mentions_len, delta),
+            Overlay::Tasks(state) => step(&mut state.selected, tasks_len, delta),
+            Overlay::Permissions { scroll, .. } => {
+                *scroll = if delta < 0 {
+                    scroll.saturating_sub(1)
+                } else {
+                    scroll.saturating_add(1)
+                };
+            }
+            Overlay::Help | Overlay::PlanEdit(_) | Overlay::Settings(_) | Overlay::Rail(_) => {}
         }
     }
 
@@ -763,23 +904,7 @@ impl App {
     fn handle_mouse_scroll(&mut self, x: u16, y: u16, up: bool) {
         let delta = if up { -1isize } else { 1 };
         if self.overlay.is_some() {
-            match &mut self.overlay {
-                Some(Overlay::Tools(state)) => {
-                    let len = self.tools.len();
-                    if len > 0 {
-                        state.selected =
-                            (state.selected as isize + delta).clamp(0, len as isize - 1) as usize;
-                    }
-                }
-                Some(Overlay::Models(picker)) => {
-                    let len = filtered_models(picker).len();
-                    if len > 0 {
-                        picker.selected =
-                            (picker.selected as isize + delta).clamp(0, len as isize - 1) as usize;
-                    }
-                }
-                _ => {}
-            }
+            self.handle_overlay_scroll(delta);
             return;
         }
 
@@ -910,7 +1035,7 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) {
         self.last_input = Instant::now();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+            self.handle_ctrl_c();
             return;
         }
 
@@ -1060,7 +1185,7 @@ impl App {
             return;
         }
 
-        // Ctrl+Tab moves panes/views; plain Tab switches primary agents.
+        // Ctrl+Tab moves panes/views; plain Tab toggles Plan/Build.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         {
@@ -1089,21 +1214,75 @@ impl App {
             return;
         }
 
+        if key.code == KeyCode::BackTab {
+            self.toggle_ui_mode();
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+            self.toggle_ui_mode();
+            return;
+        }
         if self.focus == Focus::Chat && self.chat_insert {
             self.handle_chat_insert(key);
             return;
         }
 
         if key.code == KeyCode::Tab {
-            self.cycle_agent(true);
-            return;
-        }
-        if key.code == KeyCode::BackTab {
-            self.cycle_agent(false);
+            self.toggle_ui_mode();
             return;
         }
 
         self.handle_normal_key(key);
+    }
+
+    /// Ctrl+C interrupts first and quits on a second press within 1.5s.
+    fn handle_ctrl_c(&mut self) {
+        let now = Instant::now();
+        if self
+            .quit_armed
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(1500))
+        {
+            self.should_quit = true;
+            return;
+        }
+        self.quit_armed = Some(now);
+        if self.approval.is_some() || self.question.is_some() || self.overlay.is_some() {
+            self.notify("Ctrl+C again to quit", self.theme.palette.warning);
+            return;
+        }
+        if self.busy {
+            self.interrupt
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.status_text = "interrupting".to_string();
+            self.notify(
+                "Interrupting — Ctrl+C again to quit",
+                self.theme.palette.warning,
+            );
+        } else {
+            self.notify("Press Ctrl+C again to quit", self.theme.palette.warning);
+        }
+    }
+
+    /// Quit from normal mode. A running turn requires a second press so a
+    /// stray `q` never throws away in-flight work.
+    fn request_quit(&mut self) {
+        if !self.busy {
+            self.should_quit = true;
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .quit_armed
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(1500))
+        {
+            self.should_quit = true;
+        } else {
+            self.quit_armed = Some(now);
+            self.notify(
+                "Turn running — press q again to quit",
+                self.theme.palette.warning,
+            );
+        }
     }
 
     fn handle_chat_insert(&mut self, key: KeyEvent) {
@@ -1121,6 +1300,40 @@ impl App {
             self.paste_image();
             return;
         }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => {
+                    self.input.home();
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    self.input.delete_to_start();
+                    return;
+                }
+                KeyCode::Char('w') => {
+                    self.input.delete_word_back();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Left => {
+                    self.input.move_word_left();
+                    return;
+                }
+                KeyCode::Right => {
+                    self.input.move_word_right();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.input.insert_newline();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 if self.busy {
@@ -1131,6 +1344,9 @@ impl App {
                 } else {
                     self.chat_insert = false;
                 }
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.input.insert_newline()
             }
             KeyCode::Enter => self.submit_input(),
             KeyCode::Tab => {
@@ -1143,8 +1359,20 @@ impl App {
             KeyCode::Right => self.input.right(),
             KeyCode::Home => self.input.home(),
             KeyCode::End => self.input.end(),
-            KeyCode::Up => self.chat.scroll_by(-3),
-            KeyCode::Down => self.chat.scroll_by(3),
+            KeyCode::Up => {
+                if self.input.value().contains('\n') {
+                    self.input.move_up();
+                } else {
+                    self.chat.scroll_by(-3);
+                }
+            }
+            KeyCode::Down => {
+                if self.input.value().contains('\n') {
+                    self.input.move_down();
+                } else {
+                    self.chat.scroll_by(3);
+                }
+            }
             KeyCode::PageUp => self.chat.scroll_by(-12),
             KeyCode::PageDown => self.chat.scroll_by(12),
             KeyCode::Char(ch)
@@ -1167,7 +1395,7 @@ impl App {
         let bindings = self.config.keybindings.clone();
         if crate::config::KeybindingsConfig::matches(&bindings.quit, key.code, control) {
             if self.focus == Focus::Chat {
-                self.should_quit = true;
+                self.request_quit();
             } else {
                 self.focus_pane(Focus::Chat, false);
             }
@@ -1263,7 +1491,9 @@ impl App {
             }
             KeyCode::Esc => {
                 if self.focus == Focus::Chat {
-                    self.input.clear();
+                    // Back out to insert without discarding the draft.
+                    self.main_view = MainView::Chat;
+                    self.chat_insert = true;
                 } else {
                     self.focus_pane(Focus::Chat, false);
                 }
@@ -1271,7 +1501,7 @@ impl App {
             }
             KeyCode::Char('q') => {
                 if self.focus == Focus::Chat {
-                    self.should_quit = true;
+                    self.request_quit();
                 } else {
                     self.focus_pane(Focus::Chat, false);
                 }
@@ -2584,17 +2814,6 @@ impl App {
             self.send(AgentCommand::Trust);
             return;
         }
-        if value == "/mode" {
-            self.notify(
-                format!("Approval mode: {}", self.mode),
-                self.theme.palette.dim,
-            );
-            return;
-        }
-        if let Some(mode) = value.strip_prefix("/mode ") {
-            self.set_mode_text(mode);
-            return;
-        }
         if value == "/effort" {
             self.notify(
                 format!(
@@ -2683,8 +2902,48 @@ impl App {
             }
             return;
         }
+        if value == "/mode" {
+            self.toggle_ui_mode();
+            return;
+        }
+        if let Some(rest) = value.strip_prefix("/mode ") {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "plan" => self.set_ui_mode(UiMode::Plan),
+                "build" => self.set_ui_mode(UiMode::Build),
+                other => self.notify(
+                    format!("Unknown mode '{other}' (use plan or build)"),
+                    self.theme.palette.warning,
+                ),
+            }
+            return;
+        }
+        if value == "/continue" {
+            let prompt =
+                "Continue from where you left off. Do not repeat completed work.".to_string();
+            if self.ui_mode == UiMode::Plan {
+                self.start_plan(&prompt);
+            } else {
+                self.record_prompt(&prompt);
+                self.chat.push_user(&prompt);
+                self.chat_insert = false;
+                self.busy = true;
+                self.turn_started = Some(Instant::now());
+                self.turn_tools = 0;
+                self.turn_files = 0;
+                self.status_text = "continuing".to_string();
+                self.send(AgentCommand::Submit(prompt));
+            }
+            return;
+        }
         if value == "/plan" {
-            self.notify("Usage: /plan <task>", self.theme.palette.warning);
+            self.notify(
+                "Usage: /plan <task> | /plan save",
+                self.theme.palette.warning,
+            );
+            return;
+        }
+        if value == "/plan save" {
+            self.save_plan_markdown();
             return;
         }
         if let Some(task) = value.strip_prefix("/plan ") {
@@ -2725,6 +2984,11 @@ impl App {
             return;
         }
 
+        if self.ui_mode == UiMode::Plan {
+            self.start_plan(&value);
+            return;
+        }
+
         self.record_prompt(&value);
         self.chat.push_user(&value);
         self.chat_insert = false;
@@ -2749,6 +3013,10 @@ impl App {
             return;
         }
         self.record_prompt(task);
+        if self.ui_mode != UiMode::Plan || self.active_agent != "plan" {
+            self.ui_mode = UiMode::Plan;
+            self.send(AgentCommand::SetAgent("plan".to_string()));
+        }
         self.plan.clear_for_new();
         self.focus_pane(Focus::Plan, false);
         self.busy = true;
@@ -2780,6 +3048,7 @@ impl App {
         }
         self.plan.running = true;
         self.plan.review = false;
+        self.ui_mode = UiMode::Build;
         self.busy = true;
         self.turn_started = Some(Instant::now());
         self.turn_tools = 0;
@@ -2804,18 +3073,54 @@ impl App {
         }));
     }
 
-    fn set_mode_text(&mut self, value: &str) {
-        match ApprovalMode::parse(value) {
-            Some(mode) => {
-                self.send(AgentCommand::SetMode(mode));
-                self.notify(format!("Approval mode: {mode}"), self.theme.palette.accent);
-            }
-            None => self.notify(
-                format!(
-                    "Invalid mode '{value}' (suggest | auto-edit | full-auto | plan | dont-ask | bypass-permissions)"
-                ),
+    fn set_ui_mode(&mut self, mode: UiMode) {
+        if self.busy {
+            self.notify(
+                "Wait for the current turn to finish",
                 self.theme.palette.warning,
-            ),
+            );
+            return;
+        }
+        if self.ui_mode == mode {
+            return;
+        }
+        self.ui_mode = mode;
+        self.send(AgentCommand::SetAgent(mode.agent_name().to_string()));
+        if mode == UiMode::Build {
+            let build_mode = match self.config.general.approval_mode {
+                ApprovalMode::Plan | ApprovalMode::DontAsk => ApprovalMode::AutoEdit,
+                mode => mode,
+            };
+            self.send(AgentCommand::SetMode(build_mode));
+        }
+        self.focus_pane(Focus::Chat, true);
+        self.notify(
+            format!("{} · {}", mode.label(), mode.describe()),
+            mode.color(&self.theme),
+        );
+    }
+
+    fn toggle_ui_mode(&mut self) {
+        let next = match self.ui_mode {
+            UiMode::Plan => UiMode::Build,
+            UiMode::Build => UiMode::Plan,
+        };
+        self.set_ui_mode(next);
+    }
+
+    fn save_plan_markdown(&mut self) {
+        let Some(plan) = self.plan.plan.clone() else {
+            self.notify("No plan to save", self.theme.palette.warning);
+            return;
+        };
+        let path = self.ctx.cwd.join(".palicode").join("PLAN.md");
+        match plan.save_markdown(&path) {
+            Ok(()) => {
+                self.chat
+                    .push_info(format!("Plan saved to {}", path.display()));
+                self.notify("Plan saved", self.theme.palette.success);
+            }
+            Err(err) => self.error(format!("cannot save plan: {err:#}")),
         }
     }
 
@@ -3490,10 +3795,7 @@ impl App {
                     self.theme.palette.dim,
                 );
             }
-            Action::Mode(mode) => {
-                self.send(AgentCommand::SetMode(mode));
-                self.notify(format!("Approval mode: {mode}"), self.theme.palette.accent);
-            }
+            Action::Mode(mode) => self.set_ui_mode(mode),
             Action::CustomCommand(name) | Action::Skill(name) => {
                 self.input.set(format!("/{name} "));
                 self.chat_insert = true;
@@ -3552,12 +3854,8 @@ impl App {
             Action::ToolLog,
             Action::ToggleDiffMode,
             Action::ToggleTheme,
-            Action::Mode(ApprovalMode::Suggest),
-            Action::Mode(ApprovalMode::AutoEdit),
-            Action::Mode(ApprovalMode::FullAuto),
-            Action::Mode(ApprovalMode::Plan),
-            Action::Mode(ApprovalMode::DontAsk),
-            Action::Mode(ApprovalMode::BypassPermissions),
+            Action::Mode(UiMode::Plan),
+            Action::Mode(UiMode::Build),
             Action::ClearChat,
             Action::Help,
             Action::Quit,
@@ -3595,6 +3893,10 @@ impl App {
             .collect();
         actions.sort_by_key(|left| std::cmp::Reverse(left.0));
         actions.into_iter().map(|(_, action)| action).collect()
+    }
+
+    pub fn set_keyboard_enhanced(&mut self, enhanced: bool) {
+        self.keyboard_enhanced = enhanced;
     }
 
     pub fn set_interrupt_token(&mut self, token: std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -3797,6 +4099,7 @@ impl App {
             }
             UiMessage::AgentChanged { name, model, mode } => {
                 self.active_agent = name.clone();
+                self.ui_mode = UiMode::from_agent(&name);
                 self.model = model;
                 self.mode = mode;
                 self.recompute_cost();
@@ -4033,7 +4336,19 @@ impl App {
             }
             AgentEvent::StepLimit { steps } => {
                 self.chat
-                    .push_error(format!("step limit reached ({steps} steps)"));
+                    .push_info(format!("step budget reached ({steps} steps)"));
+            }
+            AgentEvent::TurnStopped { reason } => {
+                if reason.is_partial() {
+                    self.chat.push_info(format!(
+                        "stopped early ({}) · partial answer above · type /continue to resume",
+                        reason.label()
+                    ));
+                    self.notify(
+                        format!("stopped early: {}", reason.label()),
+                        self.theme.palette.warning,
+                    );
+                }
             }
         }
         self.dirty = true;
@@ -4387,32 +4702,50 @@ impl App {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.ctx.cwd.display().to_string());
         let session = truncate_chars(&self.current_session_title(), 34);
+        let glyphs = self.theme.glyphs;
         let state = if self.busy {
+            let stage = if self.status_text.is_empty()
+                || self.status_text == "ready"
+                || self.status_text == "error"
+            {
+                self.status_verb().to_string()
+            } else {
+                truncate_chars(&self.status_text, 28)
+            };
             format!(
                 "{} {} {}s",
                 self.spinner_glyph(),
-                self.status_verb(),
+                stage,
                 self.turn_started
                     .map(|t| t.elapsed().as_secs())
                     .unwrap_or(0)
             )
         } else {
-            "● idle".to_string()
+            format!("{} idle", glyphs.pending)
         };
-        let mut right = format!("{state}  {}", self.context_meter());
+        let mode = self.ui_mode;
+        let badge = format!("{} {} ", glyphs.running, mode.label());
+        let mut details = format!("{state}  {}", self.context_meter());
         let cost = self.estimated_cost();
-        if cost > 0.0001 {
-            right = format!("{right}  ${cost:.2}");
+        if cost > 0.0001 && area.width >= 70 {
+            details = format!("{details}  ${cost:.2}");
         }
-        right = format!("{right}  {} ", truncate_chars(&self.model, 24));
+        if area.width >= 84 {
+            details = format!("{details}  {} ", truncate_chars(&self.model, 24));
+        } else {
+            details.push(' ');
+        }
 
         let left_full = if project == "palicode" {
-            format!(" palicode  ›  {session}")
+            format!(" palicode  {}  {session}", glyphs.prompt)
         } else {
-            format!(" palicode  ›  {project}  ›  {session}")
+            format!(
+                " palicode  {}  {project}  {}  {session}",
+                glyphs.prompt, glyphs.prompt
+            )
         };
-        let left_short = format!(" palicode  ›  {session}");
-        let right_width = display_width(&right);
+        let left_short = format!(" palicode  {}  {session}", glyphs.prompt);
+        let right_width = display_width(&badge) + display_width(&details);
         let left = if display_width(&left_full) + right_width + 2 <= area.width as usize {
             left_full
         } else if display_width(&left_short) + right_width + 2 <= area.width as usize {
@@ -4429,7 +4762,13 @@ impl App {
                     Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" ".repeat(padding)),
-                Span::styled(right, Style::default().fg(palette.dim)),
+                Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(mode.color(&self.theme))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(details, Style::default().fg(palette.dim)),
             ])),
             area,
         );
@@ -4441,21 +4780,29 @@ impl App {
             Block::default().style(Style::default().bg(palette.status_bg)),
             area,
         );
-        let (mode, hints) = if self.main_view == MainView::Diff {
-            ("DIFF", "c chat · j/k hunk · a accept · x reject · ? help")
-        } else if self.chat_insert {
-            if self.busy {
-                ("INSERT", "esc stop · ⏎ queue · ^K commands")
-            } else {
-                (
-                    "INSERT",
-                    "⏎ send · ⇧⏎ newline · ^K commands · t tools · ^O expand · ? help",
-                )
-            }
-        } else {
+        let (mode, mode_color, hints) = if self.main_view == MainView::Diff {
             (
-                "NORMAL",
-                "i insert · tab views · d diff · s sessions · ? help",
+                "DIFF".to_string(),
+                self.theme.palette.accent,
+                "c chat · j/k hunk · a accept · x reject · ? help",
+            )
+        } else {
+            let editor = if self.chat_insert { "insert" } else { "normal" };
+            let hints = if self.chat_insert {
+                if self.busy {
+                    "Esc stop · Enter queue · Ctrl+K commands"
+                } else if self.keyboard_enhanced {
+                    "Enter send · Shift+Enter newline · Shift+Tab plan/build · Ctrl+K · ? help"
+                } else {
+                    "Enter send · Ctrl+J newline · Shift+Tab plan/build · Ctrl+K · ? help"
+                }
+            } else {
+                "i insert · Tab plan/build · d diff · s sessions · ? help"
+            };
+            (
+                format!("{} · {editor}", self.ui_mode.label()),
+                self.ui_mode.color(&self.theme),
+                hints,
             )
         };
         let (message, message_style) = if let Some(toast) = &self.toast {
@@ -4465,7 +4812,13 @@ impl App {
             )
         } else if self.busy && !self.status_text.is_empty() && self.status_text != "ready" {
             (
-                truncate_chars(&self.status_text, area.width.saturating_sub(14) as usize),
+                truncate_chars(
+                    &format!(
+                        "Esc stop · Enter queue · {}",
+                        truncate_chars(&self.status_text, 32)
+                    ),
+                    area.width.saturating_sub(14) as usize,
+                ),
                 Style::default().fg(palette.accent),
             )
         } else {
@@ -4477,9 +4830,7 @@ impl App {
         let mut spans = vec![
             Span::styled(
                 format!(" {mode} "),
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" ", Style::default()),
             Span::styled(message, message_style),
@@ -4510,15 +4861,7 @@ impl App {
         if area.width >= 100 {
             let branch = self.git_branch.as_deref().unwrap_or("no git");
             spans.push(Span::styled(
-                format!(
-                    "  · {} · {}/{} · {} · ${:.3} · {} ",
-                    self.active_agent,
-                    self.provider,
-                    self.model,
-                    self.context_meter(),
-                    self.estimated_cost(),
-                    branch
-                ),
+                format!("  · {branch} "),
                 Style::default().fg(palette.dim),
             ));
         }
@@ -4532,9 +4875,10 @@ impl App {
         if self.config.tui.spinner == crate::config::SpinnerMode::None
             || self.config.tui.motion == crate::config::MotionMode::Off
         {
-            "●"
+            self.theme.glyphs.running
         } else {
-            spinner(self.spinner / 3)
+            let frames = self.theme.glyphs.spinner;
+            frames[(self.spinner / 3) % frames.len()]
         }
     }
 
@@ -4578,13 +4922,7 @@ impl App {
     }
 
     fn context_meter(&self) -> String {
-        let percent = self.context_percent();
-        let filled = (percent as usize).div_ceil(20);
-        let mut bar = String::new();
-        for index in 0..5 {
-            bar.push(if index < filled { '▰' } else { '▱' });
-        }
-        format!("{bar} {percent}%")
+        format!("{}%", self.context_percent())
     }
 
     fn render_focus_chat(&mut self, frame: &mut Frame, area: Rect) {
@@ -4639,7 +4977,11 @@ impl App {
             frame,
             sections[2],
             focused && self.chat_insert,
-            "Ask anything, or /plan <task>…",
+            if self.ui_mode == UiMode::Plan {
+                "Describe the task to plan…"
+            } else {
+                "Ask anything, or /plan <task>…"
+            },
         );
     }
 
@@ -4685,7 +5027,14 @@ impl App {
             .map(|command| format!(" · verify: {command}"))
             .unwrap_or_default();
         let onboarding = if self.config_path.is_file() {
-            format!("Tab: agents · /agent <name> · /plan <task> · ? help{verify}")
+            format!(
+                "Shift+Tab or Ctrl+P: {} · /plan <task> · @ files · ? help{verify}",
+                if self.ui_mode == UiMode::Plan {
+                    "switch to BUILD"
+                } else {
+                    "switch to PLAN"
+                }
+            )
         } else {
             format!("No config yet · F2 settings to connect a provider · /plan <task>{verify}")
         };
@@ -4705,7 +5054,11 @@ impl App {
             frame,
             rows[5],
             self.focus == Focus::Chat && self.chat_insert,
-            "Ask palicode…  (/plan <task>)",
+            if self.ui_mode == UiMode::Plan {
+                "Describe the task to plan…"
+            } else {
+                "Ask palicode…  (/plan <task>)"
+            },
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -4731,11 +5084,11 @@ impl App {
             .front()
             .map(|queued| now_epoch().saturating_sub(queued.queued_at).max(0))
             .unwrap_or(0);
-        let hint = " ctrl+x cancel ";
+        let hint = " Ctrl+X remove ";
         let hint_width = display_width(hint) as u16;
         let left_width = area.width.saturating_sub(hint_width).max(1) as usize;
         let left = truncate_chars(
-            &format!(" ⏳ {} queued · {age}s · “{first}”", self.queue.len()),
+            &format!(" queue {} · {age}s · \"{first}\"", self.queue.len()),
             left_width,
         );
         let padding =
@@ -4772,7 +5125,11 @@ impl App {
         };
         let mut rendered = Vec::new();
         for (index, text) in lines.iter().take(area.height as usize).enumerate() {
-            let prefix = if index == 0 { "❯ " } else { "  " };
+            let prefix = if index == 0 {
+                format!("{} ", self.theme.glyphs.prompt)
+            } else {
+                "  ".to_string()
+            };
             let shown = if index == 0 && empty {
                 truncate_chars(placeholder, width)
             } else {
@@ -4799,7 +5156,7 @@ impl App {
         if pending == 0 || area.height < 2 || area.width < 18 {
             return;
         }
-        let text = format!(" ↓ {pending} new · end ");
+        let text = format!(" {pending} more below · G ");
         let width = display_width(&text) as u16;
         let rect = Rect {
             x: area.right().saturating_sub(width + 2),
@@ -4848,7 +5205,10 @@ impl App {
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" ❯ ", Style::default().fg(self.theme.palette.accent)),
+                Span::styled(
+                    format!(" {} ", self.theme.glyphs.prompt),
+                    Style::default().fg(self.theme.palette.accent),
+                ),
                 Span::styled(
                     truncate_chars(&filter, max.max(1)),
                     if query.is_empty() {
@@ -4894,9 +5254,9 @@ impl App {
                 format!("{}h", age / 3_600)
             };
             let dot = match meta.status.as_str() {
-                "active" => "●",
-                "interrupted" => "!",
-                _ => "◌",
+                "active" => self.theme.glyphs.running,
+                "interrupted" => self.theme.glyphs.fail,
+                _ => self.theme.glyphs.pending,
             };
             let label = format!(
                 " {} {}  {}  ({}t, {when})",
@@ -4919,7 +5279,7 @@ impl App {
         frame.render_widget(Paragraph::new(Text::from(lines)), sections[2]);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " ctrl+n new · ⏎ open · ctrl+d delete · esc close",
+                " Ctrl+N new · Enter open · Ctrl+D delete · Esc close",
                 self.theme.faint(),
             ))),
             sections[3],
@@ -5057,8 +5417,9 @@ impl App {
                 format!("{}h", age / 3_600)
             };
             let label = format!("{}  ({}t, {when})", meta.title, meta.turns);
-            let animate =
-                self.hovered_session == Some(index) || (focused && self.session_cursor == index);
+            let animate = self.config.tui.motion_enabled()
+                && (self.hovered_session == Some(index)
+                    || (focused && self.session_cursor == index));
             let shown = if animate {
                 marquee_text(&label, self.marquee_tick, available)
             } else {
@@ -5103,15 +5464,15 @@ impl App {
         self.layout.input = sections[3];
         let focused = self.focus == Focus::Chat;
         let title = if focused && self.chat_insert {
-            "Chat · INSERT"
+            format!("Chat · {} · INSERT", self.ui_mode.label())
         } else if focused {
-            "Chat · NORMAL"
+            format!("Chat · {} · NORMAL", self.ui_mode.label())
         } else if self.diff.files.is_empty() {
-            "Chat"
+            format!("Chat · {}", self.ui_mode.label())
         } else {
-            "Chat · d: diff"
+            "Chat · d: diff".to_string()
         };
-        let inner = pane(frame, sections[1], title, focused, &self.theme);
+        let inner = pane(frame, sections[1], &title, focused, &self.theme);
         self.chat.viewport_height = inner.height;
         let lines = self.chat.build_lines(
             inner.width.max(1),
@@ -5260,14 +5621,9 @@ impl App {
     }
 
     fn render_input_meta(&self, frame: &mut Frame, meta: Rect) {
-        if meta.width < 4 || meta.height < 2 {
+        if meta.width < 4 || meta.height < 1 {
             return;
         }
-        let mode = if self.chat_insert { "INSERT" } else { "NORMAL" };
-        let identity = format!(
-            "{} · {} · {}/{}",
-            mode, self.mode, self.provider, self.model
-        );
         let used = self.tokens_in.saturating_add(self.tokens_out);
         let window = crate::token::context_window_with_override(
             &self.provider,
@@ -5280,19 +5636,21 @@ impl App {
             .unwrap_or(0)
             .min(100);
         let cost = self.estimated_cost();
-        let mut tokens = format!(
-            "{} / {} tok ({}%)  ·  ${cost:.4}  ·  Ctrl+K commands",
+        let tokens = format!(
+            "{} / {} tok ({}%)  ·  ${cost:.4}",
             format_tokens(used),
             format_tokens(window),
             percent
         );
-        if let Some(line) = &self.status_line {
-            tokens = format!("{line}  ·  {tokens}");
-        }
+        let status = self
+            .status_line
+            .as_deref()
+            .map(|line| truncate_chars(line, meta.width as usize))
+            .unwrap_or_default();
         frame.render_widget(
             Paragraph::new(Text::from(vec![
-                Line::from(Span::styled(identity, self.theme.dim())),
                 Line::from(Span::styled(tokens, self.theme.dim())),
+                Line::from(Span::styled(status, self.theme.dim())),
             ])),
             meta,
         );
@@ -5519,17 +5877,17 @@ impl App {
 
         let focus = if self.focus == Focus::Chat {
             if self.chat_insert {
-                "CHAT·INSERT"
+                format!("{}·INSERT", self.ui_mode.label())
             } else {
-                "CHAT"
+                self.ui_mode.label().to_string()
             }
         } else {
             match self.focus {
-                Focus::Sessions => "SESSIONS",
-                Focus::Plan => "PLAN",
-                Focus::Diff => "DIFF",
-                Focus::Agents => "AGENTS",
-                Focus::Chat => "CHAT",
+                Focus::Sessions => "SESSIONS".to_string(),
+                Focus::Plan => "PLAN".to_string(),
+                Focus::Diff => "DIFF".to_string(),
+                Focus::Agents => "AGENTS".to_string(),
+                Focus::Chat => "CHAT".to_string(),
             }
         };
 
@@ -5654,12 +6012,12 @@ impl App {
         let text = vec![
             help_line(
                 "Global",
-                "Ctrl+K palette · Ctrl+B sidebar · Ctrl+E rail · Tab agents · Ctrl+Tab panes · F1 help · F2 settings · F12 perf · Ctrl+C quit",
+                "Ctrl+K palette · Ctrl+B sessions · Ctrl+E rail · Ctrl+O tools · Shift+Tab/Ctrl+P plan/build · Ctrl+C interrupt/quit · F1 help · F2 settings · F12 perf",
                 &self.theme,
             ),
             help_line(
                 "Chat",
-                "Esc normal · i/Enter insert · Enter send · j/k scroll · g/G top/bottom · z thinking · Tab agent (normal)",
+                "Esc normal · i/Enter insert · Enter send · Shift+Enter (or Ctrl+J) newline · Up/Down scroll · Ctrl+A/Home/End line · Ctrl+W/U delete · Alt+Left/Right word · g/G top/bottom · z thinking",
                 &self.theme,
             ),
             help_line(
@@ -5700,7 +6058,7 @@ impl App {
             help_line("Config", &config_hint, &self.theme),
             Line::from(""),
             Line::from(Span::styled(
-                "Mouse: click to focus panes; wheel scrolls chat / plan / diff / agents.",
+                "Mouse: click to focus panes; wheel scrolls chat / plan / diff / agents / pickers. Shift+drag for native selection.",
                 self.theme.dim(),
             )),
             Line::from(Span::styled("Esc or ? closes this help.", self.theme.dim())),
@@ -5752,7 +6110,7 @@ impl App {
                 Span::styled("/", Style::default().fg(self.theme.palette.accent)),
                 Span::styled(state.query.clone(), self.theme.text()),
                 Span::styled(
-                    "  (↑/↓ select · Enter insert · Esc close)",
+                    "  (Up/Down select · Enter insert · Esc close)",
                     self.theme.dim(),
                 ),
             ])),
@@ -5999,12 +6357,13 @@ impl App {
             if selected {
                 selected_line = lines.len();
             }
+            let glyphs = self.theme.glyphs;
             let (icon, color) = if tool.output.is_empty() {
-                ("▸", self.theme.palette.tool)
+                (glyphs.fold_closed, self.theme.palette.tool)
             } else if tool.is_error {
-                ("✗", self.theme.palette.error)
+                (glyphs.fail, self.theme.palette.error)
             } else {
-                ("✓", self.theme.palette.success)
+                (glyphs.ok, self.theme.palette.success)
             };
             let duration = tool
                 .duration_ms
@@ -6175,7 +6534,7 @@ impl App {
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "After saving, use Ctrl+K → “Switch provider: opencode”.",
+                    "After saving, use Ctrl+K -> \"Switch provider: opencode\".",
                     self.theme.dim(),
                 )),
             ])),
@@ -6200,9 +6559,9 @@ impl App {
                 self.theme.text()
             };
             let icon = match task.status.as_str() {
-                "done" => "✓",
-                "failed" => "✗",
-                "running" => "▸",
+                "done" => self.theme.glyphs.ok,
+                "failed" => self.theme.glyphs.fail,
+                "running" => self.theme.glyphs.fold_closed,
                 "skipped" => "-",
                 _ => "·",
             };
@@ -6351,7 +6710,11 @@ impl App {
             lines.push(Line::from(""));
             for (index, choice) in modal.request.choices.iter().enumerate() {
                 let selected = index == modal.selected;
-                let marker = if selected { "❯" } else { " " };
+                let marker = if selected {
+                    self.theme.glyphs.prompt
+                } else {
+                    " "
+                };
                 let number = index + 1;
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -6376,7 +6739,7 @@ impl App {
             lines.push(Line::from(vec![
                 Span::styled("your answer: ", self.theme.dim()),
                 Span::styled(
-                    format!("{visible}▏"),
+                    format!("{visible}|"),
                     Style::default().fg(self.theme.palette.fg),
                 ),
             ]));
@@ -6384,7 +6747,7 @@ impl App {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
-                "↑/↓",
+                "Up/Down",
                 Style::default()
                     .fg(self.theme.palette.accent)
                     .add_modifier(Modifier::BOLD),
@@ -6485,6 +6848,14 @@ fn help_line<'a>(section: &'a str, text: &'a str, theme: &Theme) -> Line<'a> {
         ),
         Span::styled(text, theme.text()),
     ])
+}
+
+fn step(selected: &mut usize, len: usize, delta: isize) {
+    if len == 0 {
+        *selected = 0;
+        return;
+    }
+    *selected = (*selected as isize + delta).clamp(0, len as isize - 1) as usize;
 }
 
 fn filtered_models(picker: &ModelPicker) -> Vec<ModelChoice> {
@@ -6815,8 +7186,9 @@ mod tests {
         let text = screen_text(&terminal);
         assert!(text.contains("palicode"), "{text}");
         assert!(text.contains("hello focus"), "{text}");
-        assert!(text.contains("❯"), "{text}");
-        assert!(text.contains("INSERT"), "{text}");
+        assert!(text.contains("›"), "{text}");
+        assert!(text.contains("BUILD"), "{text}");
+        assert!(text.contains("BUILD · insert"), "{text}");
         assert_eq!(app.layout.sessions, Rect::default());
         assert!(app.layout.input.width > 0);
     }
@@ -7079,6 +7451,114 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_interrupts_then_quits_on_second_press() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.busy = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(
+            app.interrupt.load(std::sync::atomic::Ordering::SeqCst),
+            "first Ctrl+C should interrupt the turn"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_normal_mode_keeps_the_draft() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.chat_insert = false;
+        app.input.set("keep me");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.chat_insert);
+        assert_eq!(app.input.value(), "keep me");
+    }
+
+    #[test]
+    fn q_while_busy_requires_confirmation() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.chat_insert = false;
+        app.busy = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.should_quit);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.input.set("first");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.input.insert('s');
+        assert_eq!(app.input.value(), "first\ns");
+    }
+
+    #[test]
+    fn overlay_wheel_moves_the_selection() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.tools.push(crate::ui::chat::ToolLogEntry::new(
+            "1",
+            "read_file",
+            r#"{"path":"a.rs"}"#,
+        ));
+        app.tools.push(crate::ui::chat::ToolLogEntry::new(
+            "2",
+            "read_file",
+            r#"{"path":"b.rs"}"#,
+        ));
+        app.overlay = Some(Overlay::Tools(ToolsOverlay { selected: 0 }));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        match &app.overlay {
+            Some(Overlay::Tools(state)) => assert_eq!(state.selected, 1),
+            _ => panic!("expected tools overlay"),
+        }
+    }
+
+    #[test]
+    fn ascii_glyphs_replace_unicode_chrome() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.theme = app.theme.with_glyphs(crate::ui::theme::Glyphs::ascii());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("hello");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains('>'), "{text}");
+        assert!(!text.contains('›'), "{text}");
+    }
+
+    #[test]
+    fn rendered_focus_layout_has_no_emoji() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("hello");
+        app.chat.append_delta("a reply");
+        app.chat.end_streaming();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        for ch in text.chars() {
+            assert!(
+                !matches!(ch as u32, 0x1F000..=0x1FAFF),
+                "emoji in rendered UI: {ch:?}"
+            );
+        }
+    }
+
+    #[test]
     fn mouse_click_focuses_panes() {
         let dir = tempdir().unwrap();
         let (mut app, _rx) = test_app(dir.path());
@@ -7217,27 +7697,29 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_primary_agents_in_normal_mode() {
+    fn tab_toggles_plan_and_build_in_normal_mode() {
         let dir = tempdir().unwrap();
         let (mut app, mut rx) = test_app(dir.path());
         app.chat_insert = false;
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "plan"));
         // The worker reports the change asynchronously; simulate it.
+        app.ui_mode = UiMode::Plan;
         app.active_agent = "plan".to_string();
         app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
         assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "build"));
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetMode(_))));
     }
 
     #[test]
-    fn tab_never_switches_agents_while_typing() {
+    fn tab_never_switches_modes_while_typing() {
         let dir = tempdir().unwrap();
         let (mut app, mut rx) = test_app(dir.path());
         assert!(app.chat_insert);
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(
             rx.try_recv().is_err(),
-            "Tab must not switch agents in insert mode"
+            "Tab must not switch modes in insert mode"
         );
         assert_eq!(app.input.value(), "  ");
     }
@@ -7303,6 +7785,8 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.plan.pending);
+        assert_eq!(app.ui_mode, UiMode::Plan);
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "plan"));
         match rx.try_recv() {
             Ok(AgentCommand::GeneratePlan(task)) => assert_eq!(task, "create x"),
             _ => panic!("expected GeneratePlan command"),

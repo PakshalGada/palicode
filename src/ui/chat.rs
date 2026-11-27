@@ -455,6 +455,9 @@ impl ChatState {
         }
         crate::trace::record_cache(false);
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let prompt_prefix = format!("{} ", theme.glyphs.prompt);
+        let result_prefix = format!("  {} ", theme.glyphs.result);
+        let result_continuation = "     ";
 
         for (index, item) in self.items.iter().enumerate() {
             if !lines.is_empty() {
@@ -466,16 +469,16 @@ impl ChatState {
                     let style = Style::default()
                         .fg(palette.user)
                         .add_modifier(Modifier::BOLD);
-                    lines.extend(wrapped(text, width, "❯ ", "  ", style));
+                    lines.extend(wrapped(text, width, &prompt_prefix, "  ", style));
                 }
                 ChatItem::Assistant(text) => {
                     let reasoning = self.reasoning_for(index).map(str::to_string);
                     let thinking_expanded = self.thinking_expanded;
                     if let Some(reasoning) = reasoning {
                         let label = if thinking_expanded {
-                            "▾ Thinking"
+                            format!("{} Thinking", theme.glyphs.fold_open)
                         } else {
-                            "▸ Thinking (z to expand)"
+                            format!("{} Thinking (z to expand)", theme.glyphs.fold_closed)
                         };
                         lines.push(Line::from(Span::styled(
                             label,
@@ -574,8 +577,10 @@ impl ChatState {
                     if self.streaming == Some(index)
                         && let Some(last) = item_lines.last_mut()
                     {
-                        last.spans
-                            .push(Span::styled("▌", Style::default().fg(palette.accent)));
+                        last.spans.push(Span::styled(
+                            theme.glyphs.caret,
+                            Style::default().fg(palette.accent),
+                        ));
                     }
                     lines.extend(item_lines);
                     if self.streaming != Some(index)
@@ -586,9 +591,7 @@ impl ChatState {
                         let estimate = if stats.estimated { "~" } else { "" };
                         let mut footer = String::new();
                         if let Some(clock) = &stats.clock {
-                            footer.push_str(&format!("✻ {clock} · "));
-                        } else {
-                            footer.push_str("✻ ");
+                            footer.push_str(&format!("{clock} · "));
                         }
                         footer.push_str(&format!(
                             "{seconds:.2}s · {estimate}{tokens_per_second:.1} tok/s"
@@ -608,9 +611,9 @@ impl ChatState {
                         continue;
                     };
                     let (glyph, color) = match tool.status {
-                        ToolStatus::Running => ("⏺", palette.accent),
-                        ToolStatus::Ok => ("✓", palette.success),
-                        ToolStatus::Failed => ("✗", palette.error),
+                        ToolStatus::Running => (theme.glyphs.running, palette.accent),
+                        ToolStatus::Ok => (theme.glyphs.ok, palette.success),
+                        ToolStatus::Failed => (theme.glyphs.fail, palette.error),
                     };
                     let detail = tool.detail();
                     let available = width.saturating_sub(2) as usize;
@@ -653,19 +656,22 @@ impl ChatState {
                             lines.extend(wrapped(
                                 "running…",
                                 width,
-                                "  ⎿ ",
-                                "     ",
+                                &result_prefix,
+                                result_continuation,
                                 theme.faint(),
                             ));
                         } else {
                             for (line_index, line) in tail.iter().enumerate() {
-                                let prefix = if line_index == 0 { "  ⎿ " } else { "     " };
-                                let continuation = "     ";
+                                let prefix = if line_index == 0 {
+                                    &result_prefix
+                                } else {
+                                    result_continuation
+                                };
                                 lines.extend(wrapped(
                                     line,
                                     width,
                                     prefix,
-                                    continuation,
+                                    result_continuation,
                                     theme.faint(),
                                 ));
                             }
@@ -683,8 +689,12 @@ impl ChatState {
                             theme.faint()
                         };
                         for (line_index, line) in output_lines.iter().take(limit).enumerate() {
-                            let prefix = if line_index == 0 { "  ⎿ " } else { "     " };
-                            lines.extend(wrapped(line, width, prefix, "     ", style));
+                            let prefix = if line_index == 0 {
+                                &result_prefix
+                            } else {
+                                result_continuation
+                            };
+                            lines.extend(wrapped(line, width, prefix, result_continuation, style));
                         }
                         if tool.is_error {
                             lines.extend(wrapped(
@@ -713,10 +723,11 @@ impl ChatState {
                     lines.extend(wrapped(text, width, "· ", "  ", theme.dim()));
                 }
                 ChatItem::Error(text) => {
+                    let prefix = format!("{} ", theme.glyphs.fail);
                     lines.extend(wrapped(
                         text,
                         width,
-                        "✗ ",
+                        &prefix,
                         "  ",
                         Style::default().fg(palette.error),
                     ));

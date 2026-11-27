@@ -110,11 +110,93 @@ impl TextInput {
     }
 
     pub fn home(&mut self) {
-        self.cursor = 0;
+        self.cursor = self.line_start(self.cursor);
     }
 
     pub fn end(&mut self) {
-        self.cursor = self.chars.len();
+        self.cursor = self.line_end(self.cursor);
+    }
+
+    /// Move one visual/logical line up, preserving the column when possible.
+    pub fn move_up(&mut self) {
+        let (line, column) = self.cursor_position();
+        if line == 0 {
+            return;
+        }
+        let start = self.line_start(self.cursor);
+        let previous_end = start.saturating_sub(1);
+        let previous_start = self.line_start(previous_end);
+        self.cursor = previous_start + column.min(previous_end.saturating_sub(previous_start));
+    }
+
+    /// Move one visual/logical line down, preserving the column when possible.
+    pub fn move_down(&mut self) {
+        let (_, column) = self.cursor_position();
+        let end = self.line_end(self.cursor);
+        if end >= self.chars.len() {
+            return;
+        }
+        let next_start = end + 1;
+        let next_end = self.line_end(next_start);
+        self.cursor = next_start + column.min(next_end.saturating_sub(next_start));
+    }
+
+    pub fn move_word_left(&mut self) {
+        self.cursor = self.word_start_before(self.cursor);
+    }
+
+    pub fn move_word_right(&mut self) {
+        self.cursor = self.word_end_after(self.cursor);
+    }
+
+    pub fn delete_word_back(&mut self) {
+        let start = self.word_start_before(self.cursor);
+        self.chars.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
+    pub fn delete_to_start(&mut self) {
+        let start = self.line_start(self.cursor);
+        self.chars.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
+    fn line_start(&self, index: usize) -> usize {
+        self.chars[..index.min(self.chars.len())]
+            .iter()
+            .rposition(|ch| *ch == '\n')
+            .map(|position| position + 1)
+            .unwrap_or(0)
+    }
+
+    fn line_end(&self, index: usize) -> usize {
+        self.chars[index.min(self.chars.len())..]
+            .iter()
+            .position(|ch| *ch == '\n')
+            .map(|position| index.min(self.chars.len()) + position)
+            .unwrap_or(self.chars.len())
+    }
+
+    fn word_start_before(&self, index: usize) -> usize {
+        let mut position = index.min(self.chars.len());
+        while position > 0 && self.chars[position - 1].is_whitespace() {
+            position -= 1;
+        }
+        while position > 0 && !self.chars[position - 1].is_whitespace() {
+            position -= 1;
+        }
+        position
+    }
+
+    fn word_end_after(&self, index: usize) -> usize {
+        let mut position = index.min(self.chars.len());
+        while position < self.chars.len() && !self.chars[position].is_whitespace() {
+            position += 1;
+        }
+        while position < self.chars.len() && self.chars[position].is_whitespace() {
+            position += 1;
+        }
+        position
     }
 
     /// Visible slice and cursor column for a fixed-width single-line editor.
@@ -216,11 +298,6 @@ pub fn slice_chars(text: &str, skip: usize, max: usize) -> String {
     text.chars().skip(skip).take(max).collect()
 }
 
-pub fn spinner(frame: usize) -> &'static str {
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    FRAMES[frame % FRAMES.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +316,36 @@ mod tests {
         input.end();
         input.insert('!');
         assert_eq!(input.value(), "c!");
+    }
+
+    #[test]
+    fn text_input_moves_by_word_and_line() {
+        let mut input = TextInput::with_value("alpha beta");
+        input.move_word_left();
+        assert_eq!(input.cursor_position(), (0, 6));
+        input.end();
+        input.delete_word_back();
+        assert_eq!(input.value(), "alpha ");
+        assert_eq!(input.cursor_position(), (0, 6));
+
+        let mut lines = TextInput::with_value("ab\ncdef");
+        lines.end();
+        lines.move_up();
+        assert_eq!(lines.cursor_position(), (0, 2));
+        lines.move_down();
+        assert_eq!(lines.cursor_position(), (1, 2));
+        lines.home();
+        assert_eq!(lines.cursor_position(), (1, 0));
+        lines.end();
+        assert_eq!(lines.cursor_position(), (1, 4));
+    }
+
+    #[test]
+    fn text_input_deletes_to_line_start() {
+        let mut input = TextInput::with_value("one\ntwo");
+        input.delete_to_start();
+        assert_eq!(input.value(), "one\n");
+        assert_eq!(input.cursor_position(), (1, 0));
     }
 
     #[test]

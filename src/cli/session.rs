@@ -137,6 +137,9 @@ impl StreamWriter {
             AgentEvent::StepLimit { steps } => {
                 json!({"type":"step_limit","steps":steps})
             }
+            AgentEvent::TurnStopped { reason } => {
+                json!({"type":"turn_stopped","reason":reason.label()})
+            }
         };
         if value.get("type").is_some() {
             self.emit(value);

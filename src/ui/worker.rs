@@ -383,9 +383,11 @@ async fn run(
             AgentCommand::GeneratePlan(task) => {
                 let _ = ui.send(UiMessage::Status("planning…".to_string()));
                 let tools = session.registry().names();
+                let context = session.plan_context();
+                let cwd = session.context().cwd.clone();
                 match session
                     .planner()
-                    .create(&task, &session.context().cwd, &tools)
+                    .create_with_context(&task, &cwd, &tools, &context)
                     .await
                 {
                     Ok(plan) => {
@@ -405,6 +407,23 @@ async fn run(
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::ExecutePlan { mut plan, selected } => {
+                // A plan is executed by the writable build agent. Otherwise a
+                // plan started in Plan mode would be denied every edit.
+                if session.approval_mode() == ApprovalMode::Plan
+                    || session.active_agent() != Some("build")
+                {
+                    let _ = session.set_primary_agent_by_name("build");
+                    let build_mode = match config.general.approval_mode {
+                        ApprovalMode::Plan | ApprovalMode::DontAsk => ApprovalMode::AutoEdit,
+                        mode => mode,
+                    };
+                    session.set_approval_mode(build_mode);
+                    let _ = ui.send(UiMessage::AgentChanged {
+                        name: "build".to_string(),
+                        model: session.model().to_string(),
+                        mode: session.approval_mode(),
+                    });
+                }
                 let tx = ui.clone();
                 let mut sink = move |event: AgentEvent| {
                     let _ = tx.send(UiMessage::Agent(event));

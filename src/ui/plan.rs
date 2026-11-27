@@ -196,6 +196,16 @@ impl PlanPane {
             return lines;
         };
 
+        lines.push(Line::from(vec![Span::styled(
+            format!(
+                "PLAN · {} steps · {} selected",
+                plan.steps.len(),
+                self.selected.iter().filter(|selected| **selected).count()
+            ),
+            Style::default()
+                .fg(palette.mode_plan)
+                .add_modifier(Modifier::BOLD),
+        )]));
         lines.push(Line::from(vec![
             Span::styled("Plan: ", theme.dim()),
             Span::styled(
@@ -311,9 +321,9 @@ impl PlanPane {
         } else if self.reorder {
             "REORDER: j/k move step · Enter/Esc done"
         } else if self.review {
-            "space approve · e edit · r reorder · d delete · Enter execute · a/n all/none"
+            "space approve · e edit · r reorder · d delete · Enter build & run · /plan save"
         } else {
-            "idle · /plan <task> to create another plan"
+            "idle · /plan <task> to create another plan · /plan save"
         };
         Line::from(Span::styled(
             truncate_chars(text, 200),

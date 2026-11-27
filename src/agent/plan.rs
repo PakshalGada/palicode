@@ -185,6 +185,40 @@ impl Plan {
             self.steps.len()
         )
     }
+
+    /// Render the plan as Markdown and write it atomically.
+    pub fn save_markdown(&self, path: &Path) -> Result<()> {
+        let mut output = String::new();
+        output.push_str(&format!("# Plan: {}\n\n", self.title));
+        output.push_str(&format!("**Goal:** {}\n\n", self.goal));
+        output.push_str("## Steps\n\n");
+        for (index, step) in self.steps.iter().enumerate() {
+            output.push_str(&format!(
+                "{}. [{}] {}\n",
+                index + 1,
+                match step.status {
+                    StepStatus::Pending => " ",
+                    StepStatus::Running => "~",
+                    StepStatus::Done => "x",
+                    StepStatus::Failed => "!",
+                    StepStatus::Skipped => "-",
+                },
+                step.description
+            ));
+            if !step.files.is_empty() {
+                output.push_str(&format!("   - files: {}\n", step.files.join(", ")));
+            }
+            if step.risk != Risk::Medium {
+                output.push_str(&format!("   - risk: {}\n", step.risk.label()));
+            }
+        }
+        if let Some(notes) = &self.notes {
+            output.push_str("\n## Notes\n\n");
+            output.push_str(notes);
+            output.push('\n');
+        }
+        crate::util::fsio::write_atomic(path, output.as_bytes())
+    }
 }
 
 /// Generates plans through the active provider.
@@ -204,6 +238,16 @@ impl Planner {
     }
 
     pub async fn create(&self, task: &str, cwd: &Path, tools: &[&str]) -> Result<Plan> {
+        self.create_with_context(task, cwd, tools, "").await
+    }
+
+    pub async fn create_with_context(
+        &self,
+        task: &str,
+        cwd: &Path,
+        tools: &[&str],
+        context: &str,
+    ) -> Result<Plan> {
         let system = "You are palicode's planning engine. Turn a coding task into a short, \
                       concrete, ordered plan.\n\
                       Return ONLY one JSON object (no markdown fences, no prose) with these keys:\n\
@@ -217,10 +261,15 @@ impl Planner {
                       Do not include code blocks or tool call syntax. Do not repeat the plan in prose.";
 
         let user = format!(
-            "Workspace: {}\nAvailable tools: {}\nMaximum steps: {}\n\nTask:\n{}",
+            "Workspace: {}\nAvailable tools: {}\nMaximum steps: {}\n{}\nTask:\n{}",
             cwd.display(),
             tools.join(", "),
             self.max_steps,
+            if context.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\nRepository context:\n{}\n", context.trim())
+            },
             task.trim()
         );
 
@@ -545,5 +594,27 @@ mod tests {
         assert!(prompt.contains("Current step: Do the thing"));
         assert!(prompt.contains("src/a.rs"));
         assert!(prompt.contains(GOAL));
+    }
+
+    #[test]
+    fn saves_markdown_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".palicode/PLAN.md");
+        let plan = Plan {
+            title: "Test plan".to_string(),
+            goal: GOAL.to_string(),
+            steps: vec![PlanStep {
+                description: "Do the thing".to_string(),
+                files: vec!["src/a.rs".to_string()],
+                risk: Risk::High,
+                status: StepStatus::Pending,
+            }],
+            notes: Some("Be careful".to_string()),
+        };
+        plan.save_markdown(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Plan: Test plan"));
+        assert!(text.contains("src/a.rs"));
+        assert!(text.contains("Be careful"));
     }
 }

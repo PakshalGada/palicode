@@ -87,6 +87,73 @@ pub enum AgentEvent {
     StepLimit {
         steps: usize,
     },
+    /// The turn stopped early and a final answer was written.
+    TurnStopped {
+        reason: StopReason,
+    },
+}
+
+/// Why a turn ended. Only `Completed` means the model finished normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopReason {
+    #[default]
+    Completed,
+    NoProgress,
+    StepCap,
+    TimeCap,
+    TokenCap,
+    ToolCap,
+    EmptyResponse,
+    Truncated,
+}
+
+impl StopReason {
+    pub fn is_partial(self) -> bool {
+        self != StopReason::Completed
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StopReason::Completed => "completed",
+            StopReason::NoProgress => "no progress",
+            StopReason::StepCap => "step cap",
+            StopReason::TimeCap => "time cap",
+            StopReason::TokenCap => "token cap",
+            StopReason::ToolCap => "tool cap",
+            StopReason::EmptyResponse => "empty response",
+            StopReason::Truncated => "output truncated",
+        }
+    }
+
+    fn directive(self) -> &'static str {
+        match self {
+            StopReason::Completed => "Finish the answer.",
+            StopReason::NoProgress => {
+                "The previous steps repeated work or produced no new information."
+            }
+            StopReason::StepCap => "The configured step cap was reached.",
+            StopReason::TimeCap => "The turn time limit was reached.",
+            StopReason::TokenCap => "The turn token limit was reached.",
+            StopReason::ToolCap => "The configured tool-call cap was reached.",
+            StopReason::EmptyResponse => "The previous response contained no answer text.",
+            StopReason::Truncated => "The previous response was cut off by the output limit.",
+        }
+    }
+}
+
+/// Per-turn anti-loop bookkeeping.
+#[derive(Debug, Default)]
+struct TurnProgress {
+    /// Canonical tool signature -> (calls, mutation epoch when last seen).
+    signatures: HashMap<String, (u32, u32)>,
+    /// Hashes of read-only results already returned this turn.
+    result_hashes: HashMap<u64, u32>,
+    tool_calls: u32,
+    read_only_calls: u32,
+    mutations: u32,
+    consecutive_unproductive: u32,
+    warned: bool,
+    research_nudged: bool,
 }
 
 pub type EventSink<'a> = &'a mut (dyn FnMut(AgentEvent) + Send);
@@ -117,6 +184,8 @@ struct PreparedToolCall {
     pre_error: Option<String>,
     /// What the argument repair pipeline changed, if anything.
     repair_note: Option<String>,
+    /// True when an identical read-only call was short-circuited.
+    repeated: bool,
 }
 
 impl PreparedToolCall {
@@ -132,6 +201,7 @@ enum Prepared {
         call: ToolCall,
         output: std::result::Result<ToolOutput, String>,
         duration_ms: u128,
+        repeated: bool,
     },
 }
 
@@ -153,6 +223,13 @@ pub struct TurnResult {
     pub text: String,
     pub steps: usize,
     pub tool_calls: usize,
+    pub stop_reason: StopReason,
+}
+
+impl TurnResult {
+    pub fn partial(&self) -> bool {
+        self.stop_reason.is_partial()
+    }
 }
 
 pub struct AgentSession {
@@ -179,6 +256,17 @@ pub struct AgentSession {
     ctx: ToolContext,
     messages: Vec<Message>,
     max_steps: usize,
+    max_output_tokens: u32,
+    max_tool_calls: u32,
+    max_tool_result_chars: usize,
+    no_progress_warn: u32,
+    no_progress_stop: u32,
+    research_reminder_calls: u32,
+    planner_model: String,
+    critic_model: String,
+    progress: TurnProgress,
+    truncation_continuations: u32,
+    length_retries: u32,
     /// The user-configured prompt, before project memory is appended.
     base_system_prompt: String,
     system_prompt: String,
@@ -383,7 +471,18 @@ impl AgentSession {
             registry,
             ctx,
             messages,
-            max_steps: config.general.max_steps.max(1),
+            max_steps: config.general.max_steps,
+            max_output_tokens: config.general.max_output_tokens,
+            max_tool_calls: config.general.max_tool_calls,
+            max_tool_result_chars: config.general.max_tool_result_chars,
+            no_progress_warn: config.general.no_progress_warn,
+            no_progress_stop: config.general.no_progress_stop,
+            research_reminder_calls: config.general.research_reminder_calls,
+            planner_model: config.general.planner_model.clone(),
+            critic_model: config.general.critic_model.clone(),
+            progress: TurnProgress::default(),
+            truncation_continuations: 0,
+            length_retries: 0,
             base_system_prompt,
             system_prompt,
             permissions,
@@ -502,12 +601,17 @@ impl AgentSession {
         let same = self.active_agent.as_deref() == Some(agent.name.as_str());
         self.active_agent = Some(agent.name.clone());
 
+        let builtin = agent.source == crate::agents::AgentSource::BuiltIn;
         if let Some(model) = &agent.model {
             if self.previous_model.is_none() {
                 self.previous_model = Some(self.model.clone());
             }
-            self.model = model.clone();
-        } else if let Some(previous) = self.previous_model.take() {
+            if self.model != *model {
+                self.model = model.clone();
+                self.bus
+                    .publish(Event::Status(format!("model: {}", self.model)));
+            }
+        } else if !builtin && let Some(previous) = self.previous_model.take() {
             self.model = previous;
         }
 
@@ -516,6 +620,15 @@ impl AgentSession {
                 self.previous_approval = Some(self.approval_mode());
             }
             self.set_approval_mode(mode);
+        } else if agent.name == "build" && builtin {
+            // Build always starts writable, never inheriting Plan's read-only
+            // policy from a previous switch.
+            self.previous_approval = None;
+            let build_mode = match self.config.general.approval_mode {
+                ApprovalMode::Plan | ApprovalMode::DontAsk => ApprovalMode::AutoEdit,
+                mode => mode,
+            };
+            self.set_approval_mode(build_mode);
         } else if let Some(previous) = self.previous_approval.take() {
             self.set_approval_mode(previous);
         }
@@ -747,7 +860,11 @@ impl AgentSession {
             review_prompt.push_str(&conventions);
         }
         let request = ChatRequest {
-            model: self.model.clone(),
+            model: if self.critic_model.trim().is_empty() {
+                self.model.clone()
+            } else {
+                self.critic_model.clone()
+            },
             messages: vec![
                 Message::system(review_prompt),
                 Message::user(format!("Diff:\n{diff}")),
@@ -1295,11 +1412,35 @@ impl AgentSession {
         &self.bus
     }
 
+    /// Repository context handed to the structured planner so plans are
+    /// concrete without an extra research turn.
+    pub fn plan_context(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(section) = crate::context::repo_map::prompt_section(
+            &self.ctx.cwd,
+            crate::context::repo_map::default_budget(),
+        ) {
+            parts.push(section);
+        }
+        let memory = self.memory.render_prompt();
+        if !memory.trim().is_empty() {
+            parts.push(format!(
+                "Project memory:\n{}",
+                crate::util::text::truncate_middle(memory.trim(), 4_000)
+            ));
+        }
+        parts.join("\n\n")
+    }
+
     pub fn planner(&self) -> plan::Planner {
         plan::Planner::new(
             Arc::clone(&self.provider),
-            self.model.clone(),
-            self.max_steps,
+            if self.planner_model.trim().is_empty() {
+                self.model.clone()
+            } else {
+                self.planner_model.clone()
+            },
+            self.config.general.max_plan_steps,
         )
     }
 
@@ -1559,6 +1700,7 @@ impl AgentSession {
                 text: output.summary,
                 steps: output.steps,
                 tool_calls: output.tool_calls,
+                stop_reason: StopReason::Completed,
             });
         }
         self.run_turn_with(
@@ -1590,6 +1732,9 @@ impl AgentSession {
         self.active_skill = None;
         self.step_limit_reached = false;
         self.budget_exceeded = false;
+        self.progress = TurnProgress::default();
+        self.truncation_continuations = 0;
+        self.length_retries = 0;
         self.interrupt.store(false, Ordering::SeqCst);
         self.tool_results.clear();
         self.failure_counts.clear();
@@ -1634,6 +1779,12 @@ impl AgentSession {
             ));
         }
         self.messages.push(Message::user(input));
+        if looks_like_question(input) {
+            self.pending_reminders.push(
+                "This looks like a question or explanation request. Answer it directly and concisely; use tools only if the answer depends on this repository or fresh external information."
+                    .to_string(),
+            );
+        }
         if let Ok(skills) = self.ctx.skills.lock() {
             let suggestions: Vec<(String, String)> = skills
                 .suggest(input, 2)
@@ -1674,29 +1825,29 @@ impl AgentSession {
         let mut compacted_this_turn = false;
         let mut auto_verify_runs = 0usize;
         let mut last_verify_failure: Option<String> = None;
-        'turn: for step in 0..self.max_steps {
-            result.steps = step + 1;
+        let mut step = 0usize;
+        #[allow(unused_assignments)]
+        let mut stop_reason = StopReason::Completed;
+        'turn: loop {
+            step += 1;
+            result.steps = step;
+            if self.max_steps > 0 && step > self.max_steps {
+                stop_reason = StopReason::StepCap;
+                break 'turn;
+            }
             if self.config.general.max_turn_seconds > 0
                 && turn_started.elapsed().as_secs() >= self.config.general.max_turn_seconds
             {
-                let message = format!(
-                    "turn time budget reached ({}s); stopping",
-                    self.config.general.max_turn_seconds
-                );
-                self.bus.publish(Event::Error(message.clone()));
-                bail!(message);
+                stop_reason = StopReason::TimeCap;
+                break 'turn;
             }
             let turn_tokens = (self.total_prompt_tokens + self.total_completion_tokens)
                 .saturating_sub(turn_tokens_start);
             if self.config.general.max_turn_tokens > 0
                 && turn_tokens >= self.config.general.max_turn_tokens
             {
-                let message = format!(
-                    "turn token budget reached ({} tokens); stopping",
-                    self.config.general.max_turn_tokens
-                );
-                self.bus.publish(Event::Error(message.clone()));
-                bail!(message);
+                stop_reason = StopReason::TokenCap;
+                break 'turn;
             }
             let response_started = Instant::now();
             let (response, text_streamed) = loop {
@@ -1716,7 +1867,7 @@ impl AgentSession {
                     messages: self.messages.clone(),
                     tools: self.registry.specs(),
                     temperature: None,
-                    max_tokens: None,
+                    max_tokens: self.output_token_limit(),
                     effort: self.effort.clone(),
                     prompt_cache: self.config.general.prompt_cache,
                 };
@@ -1749,11 +1900,8 @@ impl AgentSession {
                 self.record_usage(usage);
                 dispatch(&self.bus, &mut *emit, AgentEvent::Usage(usage));
                 if self.budget_exceeded {
-                    bail!(
-                        "budget cap reached (${:.4} >= ${:.4})",
-                        self.cost_usd(),
-                        self.max_budget_usd.unwrap_or(0.0)
-                    );
+                    stop_reason = StopReason::TokenCap;
+                    break 'turn;
                 }
             }
 
@@ -1798,6 +1946,8 @@ impl AgentSession {
                 tool_calls = response.tool_calls.len(),
                 "model response complete"
             );
+            let finish_reason = response.finish_reason.clone();
+            let had_content = !response.content.trim().is_empty();
             let calls = response.tool_calls.clone();
             dispatch(&self.bus, &mut *emit, AgentEvent::AssistantMessage);
 
@@ -1811,6 +1961,28 @@ impl AgentSession {
             self.checkpoint("assistant");
 
             if calls.is_empty() {
+                if finish_reason.as_deref() == Some("length") {
+                    if !had_content && self.length_retries == 0 {
+                        self.length_retries += 1;
+                        self.drop_empty_assistant_tail();
+                        self.messages.push(Message::user(
+                            "<system-reminder>The previous response was cut off while reasoning. \
+                             Return the final answer in the content channel now. Do not return only \
+                             reasoning.</system-reminder>",
+                        ));
+                        continue 'turn;
+                    }
+                    if had_content && self.truncation_continuations == 0 {
+                        self.truncation_continuations += 1;
+                        self.messages.push(Message::user(
+                            "<system-reminder>Your previous answer was cut off by the output limit. \
+                             Continue exactly where you left off; do not repeat text.</system-reminder>",
+                        ));
+                        continue 'turn;
+                    }
+                    stop_reason = StopReason::Truncated;
+                    break 'turn;
+                }
                 let stop = self
                     .run_hook(
                         HookEvent::Stop,
@@ -1884,8 +2056,14 @@ impl AgentSession {
                         }
                     }
                 }
+                if !had_content {
+                    self.drop_empty_assistant_tail();
+                    stop_reason = StopReason::EmptyResponse;
+                    break 'turn;
+                }
                 self.checkpoint("turn_end");
                 self.bus.publish(Event::Status("idle".to_string()));
+                result.stop_reason = StopReason::Completed;
                 return Ok(result);
             }
 
@@ -1918,9 +2096,15 @@ impl AgentSession {
                         call,
                         output,
                         duration_ms,
+                        repeated,
                     } => {
-                        let observation =
-                            self.finish_observation(call, output, duration_ms, &mut *emit);
+                        let observation = self.finish_observation(
+                            call,
+                            output,
+                            duration_ms,
+                            repeated,
+                            &mut *emit,
+                        );
                         self.record_observation(observation);
                         index += 1;
                     }
@@ -1934,9 +2118,8 @@ impl AgentSession {
                             self.record_observation(observation);
                             index += 1;
                             if self.loop_detections >= 3 {
-                                bail!(
-                                    "repeated failing tool calls; stopping to avoid a loop. Change the approach or provide more context."
-                                );
+                                stop_reason = StopReason::NoProgress;
+                                break 'turn;
                             }
                             continue;
                         }
@@ -2000,6 +2183,17 @@ impl AgentSession {
                         index = end;
                     }
                 }
+            }
+
+            if self.max_tool_calls > 0 && self.progress.tool_calls >= self.max_tool_calls {
+                stop_reason = StopReason::ToolCap;
+                break 'turn;
+            }
+            if self.no_progress_stop > 0
+                && self.progress.consecutive_unproductive >= self.no_progress_stop
+            {
+                stop_reason = StopReason::NoProgress;
+                break 'turn;
             }
 
             // Small models get a deterministic verification pass after edits
@@ -2070,21 +2264,133 @@ impl AgentSession {
             }
         }
 
-        self.step_limit_reached = true;
-        let message = format!(
-            "step limit reached ({} steps); the task may need a narrower prompt",
-            self.max_steps
-        );
-        self.checkpoint("step_limit");
-        self.bus.publish(Event::Error(message.clone()));
+        let reason = stop_reason;
+        if matches!(
+            reason,
+            StopReason::StepCap | StopReason::TimeCap | StopReason::TokenCap | StopReason::ToolCap
+        ) {
+            self.step_limit_reached = true;
+        }
+        self.final_answer(&mut result, reason, &mut *emit).await?;
+        Ok(result)
+    }
+
+    /// One final, tool-free request so every turn ends with a visible answer.
+    async fn final_answer(
+        &mut self,
+        result: &mut TurnResult,
+        reason: StopReason,
+        emit: EventSink<'_>,
+    ) -> Result<()> {
+        if !reason.is_partial() {
+            return Ok(());
+        }
+        self.bus
+            .publish(Event::Status("writing final answer".to_string()));
         dispatch(
             &self.bus,
             &mut *emit,
-            AgentEvent::StepLimit {
-                steps: self.max_steps,
-            },
+            AgentEvent::Status("writing final answer…".to_string()),
         );
-        bail!(message)
+        let mut messages = self.messages.clone();
+        messages.push(Message::user(format!(
+            "<system-reminder>\nFinal answer required. Do not call tools.\n{}\nAnswer the user's last message, summarize what was done, and state anything that remains unfinished.\n</system-reminder>",
+            reason.directive()
+        )));
+        let request = ChatRequest {
+            model: self.model.clone(),
+            messages,
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: self.output_token_limit(),
+            effort: self.effort.clone(),
+            prompt_cache: self.config.general.prompt_cache,
+        };
+        let (response, text_streamed) = self.stream_response(request, &mut *emit).await?;
+        if let Some(usage) = response.usage {
+            self.record_usage(usage);
+            dispatch(&self.bus, &mut *emit, AgentEvent::Usage(usage));
+        }
+        let mut content = response.content;
+        if content.trim().is_empty() {
+            content = self
+                .last_assistant_text()
+                .unwrap_or_else(|| self.fallback_answer());
+        }
+        if content.trim().is_empty() {
+            content = self.fallback_answer();
+        }
+        if !text_streamed && !content.trim().is_empty() {
+            dispatch(
+                &self.bus,
+                &mut *emit,
+                AgentEvent::TextDelta(content.clone()),
+            );
+        }
+        self.messages
+            .push(Message::assistant(Some(content.clone()), Vec::new()));
+        dispatch(&self.bus, &mut *emit, AgentEvent::AssistantMessage);
+        result.text = content;
+        result.stop_reason = reason;
+        self.checkpoint("turn_end");
+        self.bus.publish(Event::Status("idle".to_string()));
+        dispatch(&self.bus, &mut *emit, AgentEvent::TurnStopped { reason });
+        Ok(())
+    }
+
+    fn output_token_limit(&self) -> Option<u32> {
+        if self.max_output_tokens > 0 {
+            return Some(self.max_output_tokens);
+        }
+        let cap = crate::model_catalog::max_output_for(Some(self.provider.name()), &self.model)
+            .unwrap_or(16_384)
+            .clamp(256, 16_384);
+        Some(cap as u32)
+    }
+
+    fn drop_empty_assistant_tail(&mut self) {
+        let empty = self.messages.last().is_some_and(|message| {
+            message.role == Role::Assistant
+                && message.tool_calls.is_empty()
+                && message.content.as_deref().unwrap_or("").trim().is_empty()
+        });
+        if empty {
+            self.messages.pop();
+        }
+    }
+
+    fn last_assistant_text(&self) -> Option<String> {
+        self.messages.iter().rev().find_map(|message| {
+            if message.role != Role::Assistant {
+                return None;
+            }
+            message
+                .content
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        })
+    }
+
+    fn fallback_answer(&self) -> String {
+        let mut actions: Vec<String> = self
+            .tool_results
+            .iter()
+            .rev()
+            .take(5)
+            .map(|result| result.name.clone())
+            .collect();
+        actions.reverse();
+        if actions.is_empty() {
+            "I stopped before producing a final answer. Please retry or rephrase the request."
+                .to_string()
+        } else {
+            format!(
+                "I stopped before producing a final answer. Recent actions: {}. Please retry or continue.",
+                actions.join(", ")
+            )
+        }
     }
 
     /// Append pending system reminders to the next user turn. Reminders never
@@ -2390,6 +2696,7 @@ impl AgentSession {
             call,
             output: Err(error),
             duration_ms: started.elapsed().as_millis(),
+            repeated: false,
         };
 
         // Repair the name and arguments before anything observes the call.
@@ -2435,6 +2742,37 @@ impl AgentSession {
             debug!(tool = %call.name, note = %note, "repaired tool call");
         }
 
+        let read_only = self
+            .registry
+            .get(&call.name)
+            .map(|tool| tool.read_only())
+            .unwrap_or(false);
+        let signature = canonical_tool_signature(&call);
+        let epoch = self.progress.mutations;
+        let (seen, seen_epoch) = self
+            .progress
+            .signatures
+            .get(&signature)
+            .copied()
+            .unwrap_or((0, epoch));
+        self.progress
+            .signatures
+            .insert(signature, (seen.saturating_add(1), epoch));
+        self.progress.tool_calls = self.progress.tool_calls.saturating_add(1);
+        if read_only && seen > 0 && seen_epoch == epoch {
+            let note = format!(
+                "This exact `{}` call was already executed in this turn. \
+                 Reuse the previous result instead of repeating it.",
+                call.name
+            );
+            return Prepared::Finished {
+                call,
+                output: Ok(crate::tools::ToolOutput::text(note)),
+                duration_ms: started.elapsed().as_millis(),
+                repeated: true,
+            };
+        }
+
         let pre = self
             .run_hook(
                 HookEvent::PreToolUse,
@@ -2476,6 +2814,7 @@ impl AgentSession {
             started,
             pre_error,
             repair_note,
+            repeated: false,
         })
     }
 
@@ -2500,6 +2839,7 @@ impl AgentSession {
             args,
             pre_error,
             repair_note,
+            repeated,
             ..
         } = ready;
         for path in mutation_paths(&call.name, &args) {
@@ -2590,10 +2930,11 @@ impl AgentSession {
                 self.active_skill = Some(activation.clone());
             }
         }
-        self.finish_observation(call, output, duration_ms, &mut *emit)
+        self.finish_observation(call, output, duration_ms, repeated, &mut *emit)
     }
 
     fn record_observation(&mut self, observation: Observation) {
+        self.track_progress(&observation);
         self.messages
             .push(Message::tool_result(&observation.id, observation.output));
         if !observation.images.is_empty() {
@@ -2605,11 +2946,68 @@ impl AgentSession {
         self.checkpoint("tool_result");
     }
 
+    /// Update the per-turn anti-loop counters after one tool result.
+    fn track_progress(&mut self, observation: &Observation) {
+        let read_only = self
+            .registry
+            .get(&observation.name)
+            .map(|tool| tool.read_only())
+            .unwrap_or(false);
+        if is_mutation_tool(&observation.name) && !observation.is_error {
+            self.progress.mutations = self.progress.mutations.saturating_add(1);
+            self.progress.consecutive_unproductive = 0;
+            self.progress.warned = false;
+            return;
+        }
+        if observation.is_error || observation.repeated {
+            self.progress.consecutive_unproductive =
+                self.progress.consecutive_unproductive.saturating_add(1);
+        } else if read_only {
+            self.progress.read_only_calls = self.progress.read_only_calls.saturating_add(1);
+            let hash = hash_text(&observation.output);
+            match self.progress.result_hashes.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(1);
+                    self.progress.consecutive_unproductive = 0;
+                    self.progress.warned = false;
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    self.progress.consecutive_unproductive =
+                        self.progress.consecutive_unproductive.saturating_add(1);
+                }
+            }
+            if self.research_reminder_calls > 0
+                && self.progress.read_only_calls == self.research_reminder_calls
+                && !self.progress.research_nudged
+            {
+                self.progress.research_nudged = true;
+                self.pending_reminders.push(
+                    "You have made many read-only calls without changing anything. Stop exploring and answer, or make the change now."
+                        .to_string(),
+                );
+            }
+        } else {
+            self.progress.consecutive_unproductive = 0;
+            self.progress.warned = false;
+        }
+        if self.no_progress_warn > 0
+            && self.progress.consecutive_unproductive >= self.no_progress_warn
+            && !self.progress.warned
+        {
+            self.progress.warned = true;
+            self.pending_reminders.push(
+                "You are repeating work or getting no new information. Change approach or answer now."
+                    .to_string(),
+            );
+        }
+    }
+
     fn finish_observation(
         &mut self,
         call: ToolCall,
         output: std::result::Result<ToolOutput, String>,
         duration_ms: u128,
+        repeated: bool,
         emit: EventSink<'_>,
     ) -> Observation {
         let (content, images, is_error, metadata) = match output {
@@ -2641,17 +3039,19 @@ impl AgentSession {
                 crate::tools::OutputMetadata::default(),
             ),
         };
-        let signature = tool_signature(&call);
+        let signature = canonical_tool_signature(&call);
         if is_error {
             *self.failure_counts.entry(signature).or_insert(0) += 1;
         } else {
             self.failure_counts.remove(&signature);
         }
-        let content = truncate_middle(&content, self.ctx.max_output_bytes);
+        let limit = self.max_tool_result_chars.min(self.ctx.max_output_bytes);
+        let content = truncate_middle(&content, limit);
         debug!(
             tool = %call.name,
             ms = duration_ms,
             is_error,
+            repeated,
             "tool observation"
         );
         dispatch(
@@ -2678,8 +3078,11 @@ impl AgentSession {
 
         Observation {
             id: call.id,
+            name: call.name,
             output: content,
             images,
+            is_error,
+            repeated,
         }
     }
 }
@@ -2690,7 +3093,60 @@ fn dispatch(bus: &EventBus, emit: &mut (dyn FnMut(AgentEvent) + Send), event: Ag
 }
 
 fn tool_signature(call: &ToolCall) -> String {
-    format!("{}:{}", call.name, call.arguments)
+    canonical_tool_signature(call)
+}
+
+/// Canonical tool+args signature so JSON key order does not create false
+/// "new" calls.
+fn canonical_tool_signature(call: &ToolCall) -> String {
+    let args = serde_json::from_str::<Value>(&call.arguments)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| call.arguments.trim().to_string());
+    format!("{}:{}", call.name, args)
+}
+
+fn hash_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Cheap intent heuristic used to add an answer-first reminder. It never
+/// disables tools; it only nudges the model to answer questions directly.
+fn looks_like_question(input: &str) -> bool {
+    let text = input.trim().to_ascii_lowercase();
+    if text.is_empty() || text.starts_with('/') || text.starts_with('!') {
+        return false;
+    }
+    const STARTS: &[&str] = &[
+        "what",
+        "why",
+        "how",
+        "when",
+        "where",
+        "who",
+        "which",
+        "explain",
+        "compare",
+        "describe",
+        "tell me",
+        "is ",
+        "are ",
+        "can ",
+        "could ",
+        "should ",
+        "would ",
+        "do ",
+        "does ",
+        "did ",
+        "recommend",
+        "suggest",
+        "summarize",
+        "summarise",
+        "thoughts on",
+    ];
+    STARTS.iter().any(|start| text.starts_with(start))
 }
 
 fn mutation_paths(name: &str, args: &Value) -> Vec<String> {
@@ -2782,6 +3238,9 @@ struct Observation {
     id: String,
     output: String,
     images: Vec<ImageContent>,
+    name: String,
+    is_error: bool,
+    repeated: bool,
 }
 
 const COMPACTOR_PROMPT: &str = "You are compacting a coding-agent conversation for long-horizon continuation. \n\
@@ -2922,6 +3381,12 @@ pub fn default_system_prompt(cwd: &Path) -> String {
         "You are palicode, a terminal coding agent working in {cwd}.\n\
          You complete tasks by calling tools, observing results, and iterating.\n\n\
          Rules:\n\
+         - If the user asks a question, requests an explanation, or asks for a recommendation, \
+         answer directly and concisely. Call tools only when the answer depends on this \
+         repository or on fresh external information.\n\
+         - Before your first tool call, state in one line what you are looking for.\n\
+         - Stop exploring once you can answer. Prefer a few focused calls over a survey.\n\
+         - Never read whole large files: use grep/glob and small offset/limit ranges.\n\
          - Read a file before editing it. Use grep/glob to locate code instead of guessing paths.\n\
          - Use edit_file for one localized change; use apply_patch for multi-file or multi-hunk changes.\n\
          - Use the task tool for read-only research that would otherwise flood the conversation.\n\
@@ -2929,7 +3394,8 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          - All paths are relative to the working directory and confined to the sandbox.\n\
          - Verify your work with run_shell (tests, build, git diff) before claiming success.\n\
          - Never invent file contents or command output. If something fails, report it and fix it.\n\
-         - Keep answers concise and lead with the outcome.",
+         - Keep answers concise and lead with the outcome. If you are cut off or blocked, say \
+         what remains instead of stopping silently.",
         cwd = cwd.display()
     )
 }
@@ -4027,9 +4493,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocks_repeated_failing_calls() {
+    async fn short_circuits_repeated_calls_and_stops_on_no_progress() {
         let mut responses = Vec::new();
-        for index in 0..5 {
+        for index in 0..3 {
             responses.push(ChatResponse {
                 content: String::new(),
                 tool_calls: vec![ToolCall {
@@ -4046,7 +4512,8 @@ mod tests {
         });
         let dir = tempdir().unwrap();
         let ctx = context(dir.path());
-        let config = test_config(ApprovalMode::FullAuto);
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.no_progress_stop = 3;
         let mut session = AgentSession::new(
             ScriptedProvider::new(responses),
             "scripted".to_string(),
@@ -4054,11 +4521,11 @@ mod tests {
             ctx,
             &config,
         );
-        let error = session.run_turn("read it", &mut |_| {}).await.unwrap_err();
-        assert!(format!("{error:#}").contains("repeated failing tool calls"));
+        let result = session.run_turn("read it", &mut |_| {}).await.unwrap();
+        assert_eq!(result.stop_reason, StopReason::NoProgress);
+        assert_eq!(result.text, "done");
         let all = transcript(&session);
-        assert!(all.contains("loop detected"), "{all}");
-        assert_eq!(all.matches("loop detected").count(), 3);
+        assert!(all.contains("already executed"), "{all}");
     }
 
     #[tokio::test]
@@ -4324,7 +4791,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_agent_can_write_only_the_plan_file() {
+    async fn plan_agent_cannot_write_the_plan_file() {
         let provider = ScriptedProvider::new(vec![
             ChatResponse {
                 content: String::new(),
@@ -4356,8 +4823,8 @@ mod tests {
         );
         session.set_primary_agent_by_name("plan").unwrap();
         session.run_turn("plan it", &mut |_| {}).await.unwrap();
-        let plan = std::fs::read_to_string(dir.path().join(".palicode/PLAN.md")).unwrap();
-        assert!(plan.contains("# Plan"));
+        assert!(!dir.path().join(".palicode/PLAN.md").exists());
+        assert!(transcript(&session).contains("permission denied"));
     }
 
     #[tokio::test]
@@ -4525,8 +4992,129 @@ mod tests {
             ctx,
             &config,
         );
-        let error = session.run_turn("write it", &mut |_| {}).await.unwrap_err();
-        assert!(format!("{error:#}").contains("token budget"));
+        let result = session.run_turn("write it", &mut |_| {}).await.unwrap();
+        assert_eq!(result.stop_reason, StopReason::TokenCap);
+        assert_eq!(result.text, "done");
+    }
+
+    #[tokio::test]
+    async fn unlimited_steps_reach_the_final_answer() {
+        let mut responses = Vec::new();
+        for index in 0..40 {
+            responses.push(ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: format!("call_{index}"),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": format!("missing-{index}.txt")}).to_string(),
+                }],
+                ..ChatResponse::default()
+            });
+        }
+        responses.push(ChatResponse {
+            content: "done after forty".to_string(),
+            ..ChatResponse::default()
+        });
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.no_progress_warn = 0;
+        config.general.no_progress_stop = 0;
+        config.general.max_steps = 0;
+        let mut session = AgentSession::new(
+            ScriptedProvider::new(responses),
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("read many", &mut |_| {}).await.unwrap();
+        assert_eq!(result.steps, 41);
+        assert_eq!(result.text, "done after forty");
+        assert_eq!(result.stop_reason, StopReason::Completed);
+    }
+
+    #[tokio::test]
+    async fn empty_response_gets_a_final_answer() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "final answer".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("hello", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "final answer");
+        assert_eq!(result.stop_reason, StopReason::EmptyResponse);
+    }
+
+    #[tokio::test]
+    async fn truncated_reasoning_retries_then_answers() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("length".to_string()),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "recovered".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        let result = session.run_turn("think", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "recovered");
+    }
+
+    #[test]
+    fn canonical_signatures_ignore_json_key_order() {
+        let left = ToolCall {
+            id: "a".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"a.txt","limit":2}"#.to_string(),
+        };
+        let right = ToolCall {
+            id: "b".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"limit":2,"path":"a.txt"}"#.to_string(),
+        };
+        assert_eq!(
+            canonical_tool_signature(&left),
+            canonical_tool_signature(&right)
+        );
+    }
+
+    #[test]
+    fn question_intent_is_detected() {
+        assert!(looks_like_question("what is a good TUI feature?"));
+        assert!(looks_like_question("Explain how plan mode works"));
+        assert!(!looks_like_question("fix the failing test"));
+        assert!(!looks_like_question("/plan add tests"));
     }
 
     #[tokio::test]

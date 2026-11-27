@@ -623,11 +623,11 @@ impl StreamAssembler {
         }
 
         let mut content = std::mem::take(&mut self.content);
-        // Some thinking models occasionally finish with the answer only in the
-        // reasoning channel. Prefer that over returning nothing.
-        if content.trim().is_empty() && tool_calls.is_empty() && !self.reasoning.trim().is_empty() {
-            debug!("model returned reasoning without content; using it as the answer");
-            content = std::mem::take(&mut self.reasoning);
+        // Reasoning is not an answer. Keep it for the thinking UI only; the
+        // agent decides whether to retry or write a final answer when the
+        // content channel is empty.
+        if !self.reasoning.trim().is_empty() {
+            debug!("model produced reasoning without content; awaiting a final answer");
         }
 
         // Some OpenAI-compatible runtimes put the tool call in the text channel
@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_reasoning_when_content_is_empty() {
+    fn reasoning_is_not_returned_as_the_answer() {
         let mut assembler = StreamAssembler::default();
         let mut events = Vec::new();
         assembler
@@ -838,7 +838,12 @@ mod tests {
             )
             .unwrap();
         let response = assembler.finish().unwrap();
-        assert_eq!(response.content, "The answer is 42.");
+        assert!(response.content.is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ReasoningDelta(_)))
+        );
     }
 
     #[test]

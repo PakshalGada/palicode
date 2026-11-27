@@ -136,7 +136,11 @@ impl Printer {
                 }
             }
             AgentEvent::StepLimit { steps } => {
-                let line = format!("step limit reached ({steps} steps)");
+                let line = format!("step budget reached ({steps} steps)");
+                self.meta(&self.paint(YELLOW, &line));
+            }
+            AgentEvent::TurnStopped { reason } => {
+                let line = format!("stopped early: {}", reason.label());
                 self.meta(&self.paint(YELLOW, &line));
             }
         }

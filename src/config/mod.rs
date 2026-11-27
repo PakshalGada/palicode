@@ -76,8 +76,30 @@ pub struct GeneralConfig {
     pub default_provider: Option<String>,
     /// Model override used when `--model` / `$PALICODE_MODEL` are absent.
     pub default_model: Option<String>,
-    /// Maximum provider round-trips per user turn.
+    /// Maximum provider round-trips per user turn (0 = unlimited).
     pub max_steps: usize,
+    /// Maximum steps in a structured plan (2-12).
+    pub max_plan_steps: usize,
+    /// Maximum provider round-trips for a delegated subagent.
+    pub max_subagent_steps: usize,
+    /// Maximum output tokens per provider request (0 = auto from the catalog).
+    pub max_output_tokens: u32,
+    /// Stop a turn after this many absolute tool calls (0 = unlimited).
+    pub max_tool_calls: u32,
+    /// Per-tool result character cap inside the conversation.
+    pub max_tool_result_chars: usize,
+    /// Warn after this many consecutive unproductive tool calls (0 = off).
+    pub no_progress_warn: u32,
+    /// End the tool loop and write a final answer after this many
+    /// consecutive unproductive calls (0 = off).
+    pub no_progress_stop: u32,
+    /// One-time nudge after this many read-only calls without a mutation
+    /// (0 = off).
+    pub research_reminder_calls: u32,
+    /// Optional stronger model for the structured planner (empty = session model).
+    pub planner_model: String,
+    /// Optional stronger model for the self-critique pass (empty = session model).
+    pub critic_model: String,
     /// Replace the built-in system prompt.
     pub system_prompt: Option<String>,
     /// Force a context-window size instead of the model catalog (0 = catalog).
@@ -892,6 +914,14 @@ pub enum SpinnerMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
+pub enum IconSet {
+    #[default]
+    Unicode,
+    Ascii,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum ColorMode {
     #[default]
     Auto,
@@ -908,6 +938,7 @@ pub struct TuiConfig {
     pub motion: MotionMode,
     pub math: MathMode,
     pub spinner: SpinnerMode,
+    pub icons: IconSet,
     pub timestamps: bool,
     pub tool_tail_lines: u8,
     pub code_wrap: bool,
@@ -1026,7 +1057,17 @@ impl Default for GeneralConfig {
             log_level: "warn".to_string(),
             default_provider: None,
             default_model: None,
-            max_steps: 32,
+            max_steps: 0,
+            max_plan_steps: 8,
+            max_subagent_steps: 32,
+            max_output_tokens: 0,
+            max_tool_calls: 0,
+            max_tool_result_chars: 24_000,
+            no_progress_warn: 4,
+            no_progress_stop: 8,
+            research_reminder_calls: 24,
+            planner_model: String::new(),
+            critic_model: String::new(),
             system_prompt: None,
             context_window: 0,
             compact_after_chars: 120_000,
@@ -1087,9 +1128,10 @@ impl Default for TuiConfig {
             mouse: true,
             vim_nav: true,
             layout: LayoutMode::Focus,
-            motion: MotionMode::Full,
+            motion: MotionMode::Reduced,
             math: MathMode::Unicode,
-            spinner: SpinnerMode::Verbs,
+            spinner: SpinnerMode::Dots,
+            icons: IconSet::Unicode,
             timestamps: true,
             tool_tail_lines: 3,
             code_wrap: true,
@@ -1374,8 +1416,14 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.general.max_steps == 0 {
-            bail!("general.max_steps must be greater than zero");
+        if self.general.max_plan_steps < 2 || self.general.max_plan_steps > 12 {
+            bail!("general.max_plan_steps must be between 2 and 12");
+        }
+        if self.general.max_subagent_steps < 2 {
+            bail!("general.max_subagent_steps must be at least 2");
+        }
+        if self.general.max_tool_result_chars < 1_000 {
+            bail!("general.max_tool_result_chars must be at least 1000");
         }
         if self.general.compact_after_chars < 1_000 {
             bail!("general.compact_after_chars must be at least 1000");
@@ -1714,18 +1762,21 @@ action = "ask"
     #[test]
     fn parses_tui_layout_and_motion_knobs() {
         let config: Config = toml::from_str(
-            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\ntool_tail_lines = 5\nqueue = false\n",
+            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\nicons = \"ascii\"\ntool_tail_lines = 5\nqueue = false\n",
         )
         .unwrap();
         assert_eq!(config.tui.layout, LayoutMode::Panes);
         assert_eq!(config.tui.motion, MotionMode::Off);
         assert_eq!(config.tui.math, MathMode::Raw);
         assert_eq!(config.tui.spinner, SpinnerMode::None);
+        assert_eq!(config.tui.icons, IconSet::Ascii);
         assert_eq!(config.tui.tool_tail_lines, 5);
         assert!(!config.tui.queue);
         let default = Config::default();
         assert_eq!(default.tui.layout, LayoutMode::Focus);
         assert_eq!(default.tui.math, MathMode::Unicode);
+        assert_eq!(default.tui.icons, IconSet::Unicode);
+        assert_eq!(default.tui.motion, MotionMode::Reduced);
         assert!(default.tui.queue);
     }
 
@@ -1851,6 +1902,25 @@ action = "deny"
             crossterm::event::KeyCode::Char('x'),
             false
         ));
+    }
+
+    #[test]
+    fn unlimited_agent_loop_and_split_limits() {
+        let config = Config::default();
+        assert_eq!(config.general.max_steps, 0);
+        assert_eq!(config.general.max_plan_steps, 8);
+        assert_eq!(config.general.max_subagent_steps, 32);
+        assert_eq!(config.general.no_progress_warn, 4);
+        assert_eq!(config.general.no_progress_stop, 8);
+        config.validate().unwrap();
+
+        let mut invalid = Config::default();
+        invalid.general.max_plan_steps = 1;
+        assert!(invalid.validate().is_err());
+
+        let mut invalid = Config::default();
+        invalid.general.max_subagent_steps = 1;
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

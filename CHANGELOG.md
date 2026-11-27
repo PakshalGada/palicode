@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **Plan/Build modes:** the TUI now has two first-class modes. `PLAN` is
+  read-only and produces an editable structured plan; `BUILD` executes it.
+  `Tab`, `Shift+Tab`, or `Ctrl+P` toggles anywhere, `/mode plan|build` works in
+  the composer, and the active mode is a colored badge in the header. Executing
+  a plan auto-switches to Build so edits are never denied. `/plan save` exports
+  the current plan to `.palicode/PLAN.md`.
+- **Unlimited agent loop:** `general.max_steps = 0` (the new default) removes the
+  32-step ceiling. The loop ends when the model stops calling tools, like Claude
+  Code/OpenCode. Headless `--max-turns` still sets an explicit cap.
+- **No-progress guard:** exact repeated read-only calls are short-circuited,
+  repeated output is detected, and the loop warns after 4 unproductive calls and
+  stops after 8 (`no_progress_warn` / `no_progress_stop`).
+- **Guaranteed final answer:** every turn ends with a tool-free final-answer
+  phase when the model returns empty content, only reasoning, a truncated
+  response, or hits a no-progress/safety limit. `/continue` resumes a partial
+  turn. Truncated reasoning is no longer shown as the answer, and output tokens
+  are bounded from the model catalog.
+- **Better answers:** answer-first system prompt for questions, model-aware
+  capability profiles (`flash`/`mini`/`small`/`free` ids get the compact tool
+  set), a repo-context bundle for the planner, and optional `planner_model` /
+  `critic_model` overrides.
+- **Config:** split `max_plan_steps` and `max_subagent_steps` from the agent
+  loop; added `max_output_tokens`, `max_tool_calls`, `max_tool_result_chars`,
+  `research_reminder_calls`, and the no-progress knobs.
+
+- TUI polish: consistent geometric glyph set (no emoji) with an ASCII fallback
+  (`[tui] icons = "ascii"`), a true colorless theme for `NO_COLOR` and
+  `color = "never"`, quieter defaults (`motion = "reduced"`, dots spinner), a
+  percentage context meter instead of bar glyphs, and real stage labels in the
+  header instead of random spinner verbs.
+- Keyboard: `Ctrl+C` interrupts then quits on a second press, `q` confirms while
+  a turn is running, `Esc` in normal mode returns to insert without clearing
+  the draft, `Shift+Enter` inserts a newline on terminals with keyboard-protocol
+  support (otherwise `Ctrl+J`), and the composer gains `Ctrl+A`, `Ctrl+W`,
+  `Ctrl+U`, `Alt+Left/Right`, and multi-line Up/Down movement.
+- Mouse wheel now scrolls pickers and overlays (previously unreachable), and
+  scrolls approval/question modals.
+
 - MCP server: `palicode mcp serve` exposes read-only tools over stdio JSON-RPC;
   `--full` adds mutating tools. `initialize`, `ping`, `tools/list`, and
   `tools/call` are implemented with the standard MCP protocol version.

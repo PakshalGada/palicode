@@ -44,9 +44,9 @@ pub fn decorate(lines: &mut [Line<'static>], theme: &Theme, active: bool, elapse
         let starts_with_action = line
             .spans
             .first()
-            .is_some_and(|span| span.content.starts_with('⏺'));
+            .is_some_and(|span| span.content.starts_with(theme.glyphs.running));
         for (index, span) in line.spans.iter_mut().enumerate() {
-            if span.content.contains('▌') {
+            if span.content.contains(theme.glyphs.caret) {
                 span.style = span.style.fg(caret);
             }
             if is_running && starts_with_action {

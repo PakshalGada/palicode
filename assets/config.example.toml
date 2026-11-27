@@ -8,10 +8,30 @@ approval_mode = "suggest"
 log_level = "warn"        # error | warn | info | debug | trace
 # default_provider = "ollama"
 # default_model = "qwen3.5:9b"
-max_steps = 32
+# agent loop provider round-trips per turn (0 = unlimited)
+max_steps = 0
+# structured planner step cap (2-12)
+max_plan_steps = 8
+# delegated subagent step cap (2-64)
+max_subagent_steps = 32
+# per-request output cap (0 = auto from the model catalog, capped at 16k)
+max_output_tokens = 0
+# absolute tool calls per turn (0 = unlimited)
+max_tool_calls = 0
+# per-tool result cap inside the conversation
+max_tool_result_chars = 24000
+# warn after this many unproductive tool calls (0 = off)
+no_progress_warn = 4
+# stop the tool loop and write a final answer after this many (0 = off)
+no_progress_stop = 8
+# nudge after this many read-only calls without an edit (0 = off)
+research_reminder_calls = 24
+# optional stronger models for planning and self-review (empty = session model)
+planner_model = ""
+critic_model = ""
 # Capability profile: auto | full | core | local. `auto` gives frontier
-# providers the full tool set, local runtimes a small one, and everyone else
-# a compact core set.
+# providers the full tool set, local runtimes a small one, small/flash model
+# ids a compact core set, and everyone else a compact core set.
 model_profile = "auto"
 # Force a context window instead of the model catalog (0 = catalog).
 context_window = 0

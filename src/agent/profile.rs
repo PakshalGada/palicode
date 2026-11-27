@@ -36,12 +36,19 @@ pub const LOCAL_PROVIDERS: &[&str] = &[
     "llama_cpp",
 ];
 
+/// Model ids that usually need the compact tool surface even when served by a
+/// frontier provider. This is a heuristic; `general.model_profile` overrides it.
+pub const CORE_MODEL_MARKERS: &[&str] = &[
+    "flash", "mini", "small", "lite", "free", "nano", "haiku", "instant", "-8b", "-7b", "-4b",
+    "-3b", "-1.5b", "-0.5b",
+];
+
 /// Resolve the effective profile.
 ///
-/// An explicit setting always wins. `Auto` maps frontier providers to `Full`,
-/// known local runtimes to `Local`, and everything else (unknown cloud
-/// gateways, self-hosted OpenAI-compatible servers) to `Core`.
-pub fn resolve_profile(setting: ModelProfile, provider: &str, _model: &str) -> ModelProfile {
+/// An explicit setting always wins. `Auto` maps known local runtimes to
+/// `Local`, small/flash model ids to `Core`, frontier providers to `Full`, and
+/// everything else to `Core`.
+pub fn resolve_profile(setting: ModelProfile, provider: &str, model: &str) -> ModelProfile {
     if setting != ModelProfile::Auto {
         return setting;
     }
@@ -49,17 +56,24 @@ pub fn resolve_profile(setting: ModelProfile, provider: &str, _model: &str) -> M
     if provider.is_empty() {
         return ModelProfile::Core;
     }
-    if FRONTIER_PROVIDERS
-        .iter()
-        .any(|name| provider == *name || provider.starts_with(&format!("{name}-")))
-    {
-        return ModelProfile::Full;
-    }
     if LOCAL_PROVIDERS
         .iter()
         .any(|name| provider == *name || provider.starts_with(name))
     {
         return ModelProfile::Local;
+    }
+    let model = model.trim().to_ascii_lowercase();
+    if CORE_MODEL_MARKERS
+        .iter()
+        .any(|marker| model.contains(marker))
+    {
+        return ModelProfile::Core;
+    }
+    if FRONTIER_PROVIDERS
+        .iter()
+        .any(|name| provider == *name || provider.starts_with(&format!("{name}-")))
+    {
+        return ModelProfile::Full;
     }
     ModelProfile::Core
 }
@@ -149,6 +163,23 @@ mod tests {
                 resolve_profile(ModelProfile::Auto, provider, "model"),
                 ModelProfile::Core,
                 "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_model_ids_get_the_core_profile_on_frontier_providers() {
+        for model in [
+            "deepseek-v4.1-flash",
+            "gpt-5.2-mini",
+            "claude-haiku-5-5",
+            "qwen3.5-7b",
+            "some-free-model",
+        ] {
+            assert_eq!(
+                resolve_profile(ModelProfile::Auto, "opencode", model),
+                ModelProfile::Core,
+                "{model}"
             );
         }
     }

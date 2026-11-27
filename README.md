@@ -163,8 +163,9 @@ notes and durable instructions from successful turns into SQLite candidates;
 `/memory merge [id|all]` merges them into `PALICODE.md`, `/memory dismiss`
 discards them, and `palicode memory list|merge|dismiss` does the same headlessly.
 Provider "context too long" errors trigger reactive compaction.
-`/permissions` shows the deny → ask → allow policy; modes are `suggest`,
-`auto-edit`, `full-auto`, `plan`, `dont-ask`, and `bypass-permissions`.
+`/permissions` shows the deny → ask → allow policy; the advanced approval modes
+are `suggest`, `auto-edit`, `full-auto`, `plan`, `dont-ask`, and
+`bypass-permissions`. The TUI exposes this as the simpler Plan/Build pair.
 
 Tooling includes `web_fetch` (HTML→text, cache, domain rules), optional
 `web_search` (DuckDuckGo by default; SearXNG, Tavily, Brave, Exa, or custom
@@ -354,10 +355,30 @@ palicode is licensed under the MIT License; see [LICENSE](LICENSE).
 ### TUI 2.0
 
 The default layout is **focus**: a content-first transcript with a single
-header line (project, session, state, model, context meter, cost) and a
+header line (mode, project, session, state, model, context meter, cost) and a
 contextual footer. The project sidebar and the plan/tasks/agents rail are
 overlays (`Ctrl+B` and `Ctrl+E`), so the reading column gets the full terminal
 width. Set `[tui] layout = "panes"` for the classic three-column layout.
+
+#### Plan and Build modes
+
+`PLAN` is read-only and focused on planning. A prompt produces an editable
+structured plan in the Plan panel: `space` approves a step, `e` edits, `r`
+reorders, `d` deletes, and `Enter` switches to `BUILD` and runs the selected
+steps. `/plan save` writes the plan to `.palicode/PLAN.md`. `BUILD` is the
+writable execution mode and answers normal prompts directly. Toggle from
+anywhere with `Tab`, `Shift+Tab`, or `Ctrl+P`, or type `/mode plan|build`.
+Executing a plan always switches to Build first, so a plan created in Plan mode
+is never blocked by its read-only policy.
+
+The agent loop has no fixed step ceiling: it ends when the model stops calling
+tools. Repeated calls and repeated output are short-circuited, the loop nudges
+the model after four unproductive calls and stops after eight, and a tool-free
+final-answer pass guarantees a visible answer. `/continue` resumes a turn that
+stopped early. `general.max_steps = 0` means unlimited; `--max-turns` still sets
+an explicit headless cap. The planner and subagents have their own caps
+(`max_plan_steps`, `max_subagent_steps`), so removing the loop limit never
+shrinks a plan.
 
 Tool calls render as intent-labelled cards (`Read(path)`, `Bash(command)`,
 `Edit(path)`) with a status gutter, a one-line result, live output tails while
@@ -376,13 +397,20 @@ fences, with a cached transcript and append-only Markdown re-rendering while
 streaming. `Ctrl+K` opens a fuzzy command menu with usage hints, and typing `@`
 opens a gitignore-aware file picker for mentions.
 
-Input supports multiple lines (`Ctrl+J` or `Ctrl+Enter`), vertical expansion as
-text wraps, large paste placeholders, `Ctrl+R` prompt history, and `Ctrl+V`
+Input supports multiple lines (`Shift+Enter` on terminals with keyboard-protocol
+support, otherwise `Ctrl+J` or `Ctrl+Enter`), vertical expansion as text wraps,
+readline-style editing (`Ctrl+A`, `Ctrl+W`, `Ctrl+U`, `Alt+Left/Right`,
+`Home`/`End`), large paste placeholders, `Ctrl+R` prompt history, and `Ctrl+V`
 image paste through `wl-paste`/`xclip` (saved to `.palicode/inbox/`). Typing `/`
 opens a filtered command/skill picker; `@` opens the file picker. Prefix a line
 with `!` to run a
 local shell command without the model. `Esc` interrupts a running turn at any
 stream phase.
+
+Chrome uses a small geometric glyph set with no emoji. Set
+`[tui] icons = "ascii"` for terminals without Unicode, `color = "never"` (or
+`NO_COLOR=1`) for a colorless theme, and `motion = "reduced"` (the default) to
+keep only the spinner. Named themes remain available under `theme`.
 
 `/export [path]`, `/copy` (OSC 52), `/share [markdown|json] [path]`, `/fork`, and
 `/search <text>` cover transcript export, session sharing, forking, and search.
@@ -396,14 +424,19 @@ Theme `auto` follows `COLORFGBG`; keybindings are configurable under
 ### TUI basics
 
 The TUI starts in **insert mode** so you can type immediately. Press `Esc` for
-**normal mode**, where single-key shortcuts work: `Enter` sends a message,
-`Tab` switches between chat and diff (cycles panes in `layout = "panes"`),
-`Ctrl+K` opens the command palette from anywhere, `m` switches model, `t` shows
-the tool log, `Ctrl+O` expands or collapses tool cards, `d` shows the diff of
-model changes (`c` returns to chat), `Ctrl+B` opens the session switcher,
-`Ctrl+E` opens the plan/tasks/agents rail, and `?` or `F1` opens help. `r`
-retries the last prompt after an error and `y` copies the last error. In the
-plan pane, `space` approves a step and `Enter` executes. `Ctrl+C` quits.
+**normal mode**, where single-key shortcuts work: `i` or `Enter` returns to
+insert without clearing the draft, `Shift+Tab` toggles Plan/Build anywhere (in
+normal mode `Tab` also toggles, and `Ctrl+P` works from anywhere), `Ctrl+Tab`
+switches between chat and diff (cycles panes in `layout = "panes"`), `Ctrl+K`
+opens the command palette from anywhere, `m` switches model, `t` shows the tool
+log, `Ctrl+O` expands or collapses tool cards, `d` shows the diff of model
+changes (`c` returns to chat), `Ctrl+B` opens the session switcher, `Ctrl+E`
+opens the plan/tasks/agents rail, and `?` or `F1` opens help. `r` retries the
+last prompt after an error and `y` copies the last error. In the plan pane,
+`space` approves a step, `e` edits, `r` reorders, and `Enter` switches to Build
+and executes. `q` quits from normal mode; while a turn is running it asks for a
+second press. `Ctrl+C` interrupts first and quits on a second press. Mouse wheel
+scrolling works in pickers and overlays.
 
 ### Providers
 
@@ -469,7 +502,7 @@ The remaining gaps against Claude Code and OpenCode are tracked in
 |---|---|---|
 | Providers | OpenAI-compatible, Ollama, Anthropic, model catalog + pricing, key auth | OAuth login, cache-control tuning |
 | MCP | Resources, tools, prompts over stdio, streamable HTTP, and legacy SSE; OAuth refresh | Resource subscriptions and subscriptions/prompts pagination |
-| Planning | Plan mode + `todo_write` task list | TUI todo editing and reordering |
+| Planning | Plan/Build modes, structured plan panel, `/plan save`, `todo_write` list | Richer plan editing and step previews |
 | Memory | PALICODE/AGENTS/CLAUDE, rules, reviewable auto-memory | Semantic extraction and consolidation |
 | Cost | `/cost`, cache tokens, catalog pricing, budget cap | Per-turn breakdown and export |
 | Git | Inspect, commit, branch, PR via `gh` | Merge/rebase helpers |
