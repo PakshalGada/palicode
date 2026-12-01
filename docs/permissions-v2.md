@@ -81,6 +81,13 @@ In the approval dialog:
 Saved grants are allow-only and are stored in `permission_grants`. A configured
 deny still wins.
 
+## Managed policy
+
+`/etc/palicode/managed.toml` (or `%ProgramData%\palicode\managed.toml`, or
+`PALICODE_MANAGED_CONFIG`) is loaded last. Only `deny`/`ask` policy and deny
+rules are honored; managed configuration can never grant access. Set
+`deny_instead_of_prompting = true` to make headless runs fail closed.
+
 ## Auto mode
 
 `--mode auto` allows routine file edits and read-only shell commands, and asks

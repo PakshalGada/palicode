@@ -7,8 +7,9 @@
   persist in SQLite and survive compaction/resume.
 - **Permissions v2:** ordered `[[permissions.policy]]` rules
   (`action`/`resource`/`effect`), per-agent capability and policy, external
-  directories, saved project grants, and a heuristic `auto` mode. Legacy rules
-  keep working; built-in denies and `.git`/`.palicode` protection still win.
+  directories, saved project grants, a heuristic `auto` mode, and deny/ask-only
+  managed policy. Legacy rules keep working; built-in denies and
+  `.git`/`.palicode` protection still win.
 - **Subagents v2:** addressable handles, `list_subagents`,
   `send_subagent_message` (`steer`/`queue`/`interject`), `wait_subagent`,
   `kill_subagent`, live status, and per-agent capabilities.

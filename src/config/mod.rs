@@ -1432,6 +1432,7 @@ impl Config {
         }
 
         let mut config: Config = value.try_into().context("invalid merged configuration")?;
+        apply_managed_policy(&mut config.permissions);
         config.project_trusted = trusted || !has_project;
         config.apply_env();
         config.validate()?;
@@ -1695,6 +1696,60 @@ fn parse_bool(value: &str) -> Option<bool> {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
+    }
+}
+
+/// Managed policy is deny/ask-only. It is loaded last and can never grant
+/// access or override a built-in safety denial.
+fn apply_managed_policy(permissions: &mut PermissionsConfig) {
+    let Some(path) = managed_config_path() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    #[derive(Deserialize)]
+    struct Managed {
+        #[serde(default)]
+        permissions: PermissionsConfig,
+    }
+    let Ok(managed) = toml::from_str::<Managed>(&text) else {
+        tracing::warn!(path = %path.display(), "ignoring invalid managed policy");
+        return;
+    };
+    permissions.policy.extend(
+        managed
+            .permissions
+            .policy
+            .into_iter()
+            .filter(|rule| rule.effect != PermissionAction::Allow),
+    );
+    permissions.rules.extend(
+        managed
+            .permissions
+            .rules
+            .into_iter()
+            .filter(|rule| rule.action != PermissionAction::Allow),
+    );
+    permissions.deny.extend(managed.permissions.deny);
+    permissions.deny_instead_of_prompting |= managed.permissions.deny_instead_of_prompting;
+}
+
+fn managed_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PALICODE_MANAGED_CONFIG") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    #[cfg(unix)]
+    {
+        let path = PathBuf::from("/etc/palicode/managed.toml");
+        path.is_file().then_some(path)
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData")?;
+        let path = PathBuf::from(base).join("palicode").join("managed.toml");
+        path.is_file().then_some(path)
     }
 }
 

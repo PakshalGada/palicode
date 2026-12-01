@@ -1764,6 +1764,18 @@ fn print_permissions(config: &Config, cwd: &Path, json: bool) {
                 "mode": config.general.approval_mode.to_string(),
                 "trusted": config.project_trusted,
                 "rules": rules,
+                "policy": config.permissions.policy.iter().map(|rule| {
+                    serde_json::json!({
+                        "action": rule.action,
+                        "resource": rule.resource,
+                        "effect": match rule.effect {
+                            crate::config::PermissionAction::Allow => "allow",
+                            crate::config::PermissionAction::Ask => "ask",
+                            crate::config::PermissionAction::Deny => "deny",
+                        },
+                    })
+                }).collect::<Vec<_>>(),
+                "additional_directories": config.permissions.additional_directories,
                 "claude_compat": {
                     "allow": config.permissions.allow,
                     "ask": config.permissions.ask,

@@ -292,7 +292,35 @@ impl PermissionEngine {
                 rule.description
             ));
         }
-        if self.rules.is_empty() {
+        if !self.policy.is_empty() {
+            lines.push("  policy:".to_string());
+            for rule in &self.policy {
+                lines.push(format!(
+                    "    {:<5} {}({})",
+                    match rule.effect {
+                        PermissionAction::Allow => "allow",
+                        PermissionAction::Ask => "ask",
+                        PermissionAction::Deny => "deny",
+                    },
+                    rule.action,
+                    rule.resource
+                ));
+            }
+        }
+        if !self.grants.is_empty() {
+            lines.push(format!("  saved grants: {}", self.grants.len()));
+        }
+        if !self.additional_roots.is_empty() {
+            lines.push(format!(
+                "  external directories: {}",
+                self.additional_roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if self.rules.is_empty() && self.policy.is_empty() && self.grants.is_empty() {
             lines.push("  (no custom rules; built-in safety rules still apply)".to_string());
         }
         lines
