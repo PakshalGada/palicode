@@ -294,13 +294,16 @@ impl SessionSubagentRunner {
         }
 
         let mut ctx = self.ctx.clone();
-        let _worktree = if request.worktree {
+        let mut _worktree = if request.worktree {
             Some(Worktree::create(&ctx.cwd, &description)?)
         } else {
             None
         };
-        if let Some(worktree) = &_worktree {
+        if let Some(worktree) = &mut _worktree {
             ctx = ctx.relocate(worktree.path())?;
+            // Keep the tree after the child finishes so `palicode worktree
+            // apply` can review and apply its diff.
+            worktree.keep();
         }
         let handle = self.register_handle(
             &id,

@@ -21,6 +21,7 @@ mod semantic;
 mod session;
 mod skill;
 mod stats;
+mod worktree;
 
 use crate::config::{ApprovalMode, Config};
 use crate::provider;
@@ -536,6 +537,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect or apply subagent worktrees
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
     /// Show local usage, cost, and tool reliability
     Stats {
         /// Window in days (default 7)
@@ -692,6 +698,22 @@ enum PluginAction {
         /// Print JSON
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum WorktreeAction {
+    /// List kept subagent worktrees
+    List,
+    /// Apply a worktree diff to the main tree
+    Apply {
+        /// Worktree path from `palicode worktree list`
+        path: PathBuf,
+    },
+    /// Remove a kept worktree without applying it
+    Remove {
+        /// Worktree path from `palicode worktree list`
+        path: PathBuf,
     },
 }
 
@@ -1275,6 +1297,10 @@ pub async fn run() -> Result<i32> {
             agents::run(&config, &cwd, json)?;
             0
         }
+        Command::Worktree { action } => {
+            worktree::run(action)?;
+            0
+        }
         Command::Stats {
             days,
             all,
@@ -1309,7 +1335,7 @@ pub async fn run() -> Result<i32> {
 }
 
 fn print_completions(shell: &str) -> Result<()> {
-    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions trust auth plugin memory tools stats completions man doctor purge cleanup update config help";
+    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions trust auth plugin memory tools stats worktree completions man doctor purge cleanup update config help";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => println!(
             r#"_palicode() {{

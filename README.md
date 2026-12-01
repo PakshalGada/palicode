@@ -100,6 +100,8 @@ palicode stats                 # local cost, tokens, and tool reliability
 palicode stats --all --full    # every project, models and tools
 palicode memory remember "Use cargo test before committing"
 palicode memory dream          # consolidate notes into topics
+palicode worktree list         # kept subagent worktrees
+palicode worktree apply <path> # apply a child diff to the main tree
 palicode --agent plan          # start with the plan agent (edits limited to .palicode/PLAN.md)
 palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
 palicode index query <text>    # query files/symbols from the repo map

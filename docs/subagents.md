@@ -37,9 +37,17 @@ Capabilities map to tool subsets; `tools`, `deny`, and `deny_edits` still apply.
 
 ## Worktrees
 
-`task` with `worktree = true` runs the child in a disposable git worktree. The
-worktree path is recorded on the handle so its diff can be inspected or applied
-before cleanup.
+`task` with `worktree = true` runs the child in a kept git worktree. Inspect,
+apply, or remove it with:
+
+```bash
+palicode worktree list
+palicode worktree apply <path>
+palicode worktree remove <path>
+```
+
+Applying first checks that the main tree has no tracked changes, then runs
+`git apply --3way`.
 
 ## TUI
 
