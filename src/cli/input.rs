@@ -1,7 +1,7 @@
 //! Shared stdin and the interactive approval prompt.
 //!
 //! The REPL and the approver lock the same buffered stdin handle, so piped
-//! input works in order (commands, approvals, and plan edits never race).
+//! input works in order (commands and approvals never race).
 
 use crate::approval::{
     ApprovalRequest, ApprovalResponse, Approver, Asker, QuestionAnswer, QuestionRequest,

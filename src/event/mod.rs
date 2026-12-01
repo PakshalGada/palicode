@@ -5,7 +5,6 @@
 //! subscribe once and drive all panes from this single stream.
 
 use crate::agent::AgentEvent;
-use crate::agent::plan::{Plan, StepStatus};
 use tokio::sync::broadcast;
 use tracing::trace;
 
@@ -22,23 +21,16 @@ pub enum SubagentState {
 #[derive(Debug, Clone)]
 pub enum Event {
     Agent(AgentEvent),
-    Plan(Plan),
-    PlanStep {
-        index: usize,
-        status: StepStatus,
-        description: String,
-    },
-    PlanComplete {
-        done: usize,
-        failed: usize,
-        skipped: usize,
-    },
     Subagent {
+        /// Unique agent id when known, so the rail can key entries stably.
+        id: Option<String>,
         description: String,
         state: SubagentState,
         message: Option<String>,
     },
     SubagentTranscript {
+        /// Unique agent id when known, so the rail can key entries stably.
+        id: Option<String>,
         description: String,
         lines: Vec<String>,
         path: Option<String>,

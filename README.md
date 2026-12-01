@@ -53,8 +53,7 @@ palicode tui --provider ollama --model qwen3.5:9b --mode suggest
 # Headless / scriptable
 palicode run "Find where the config is loaded and explain it"
 echo "Run the tests and fix failures" | palicode run
-palicode plan "Add a permissions smoke test"
-palicode run --plan --yes "Add a permissions smoke test"
+palicode run --agent plan "Add a permissions smoke test"
 
 # Durable sessions
 palicode sessions              # list persisted sessions
@@ -75,7 +74,7 @@ palicode resume <session-id>   # resume a specific durable session
 palicode models                # all provider models
 palicode models --refresh      # sync context/pricing from models.dev (cached)
 palicode agents                # primary and subagent definitions
-palicode --agent plan          # start with the read-only plan agent
+palicode --agent plan          # start with the plan agent (edits limited to .palicode/PLAN.md)
 palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
 palicode index query <text>    # query files/symbols from the repo map
 palicode codemod rename-symbol old_name new_name  # identifier-only rename
@@ -356,29 +355,29 @@ palicode is licensed under the MIT License; see [LICENSE](LICENSE).
 
 The default layout is **focus**: a content-first transcript with a single
 header line (mode, project, session, state, model, context meter, cost) and a
-contextual footer. The project sidebar and the plan/tasks/agents rail are
-overlays (`Ctrl+B` and `Ctrl+E`), so the reading column gets the full terminal
-width. Set `[tui] layout = "panes"` for the classic three-column layout.
+contextual footer. The project sidebar and the agents/todos rail are overlays
+(`Ctrl+B` and `Ctrl+E`), so the reading column gets the full terminal width.
+Set `[tui] layout = "panes"` for the classic three-column layout.
 
-#### Plan and Build modes
+#### Plan and Build agents
 
-`PLAN` is read-only and focused on planning. A prompt produces an editable
-structured plan in the Plan panel: `space` approves a step, `e` edits, `r`
-reorders, `d` deletes, and `Enter` switches to `BUILD` and runs the selected
-steps. `/plan save` writes the plan to `.palicode/PLAN.md`. `BUILD` is the
-writable execution mode and answers normal prompts directly. Toggle from
-anywhere with `Tab`, `Shift+Tab`, or `Ctrl+P`, or type `/mode plan|build`.
-Executing a plan always switches to Build first, so a plan created in Plan mode
-is never blocked by its read-only policy.
+`PLAN` and `BUILD` are two primary agents, matching OpenCode's model. `BUILD`
+is the default and can edit the workspace freely. `PLAN` keeps the same
+toolset — including shell — but its edit actions are denied except for
+`.palicode/PLAN.md`, where it can save a plan when asked. Other permissions
+follow the session approval mode. Toggle between them from anywhere with `Tab`,
+`Shift+Tab`, or `Ctrl+P`, or type `/mode plan|build`; `/agent plan|build` also
+switches. OpenCode does not have a structured plan panel, so palicode doesn't
+either: the plan agent answers in the transcript and writes the plan file only
+when you ask it to.
 
 The agent loop has no fixed step ceiling: it ends when the model stops calling
 tools. Repeated calls and repeated output are short-circuited, the loop nudges
 the model after four unproductive calls and stops after eight, and a tool-free
 final-answer pass guarantees a visible answer. `/continue` resumes a turn that
 stopped early. `general.max_steps = 0` means unlimited; `--max-turns` still sets
-an explicit headless cap. The planner and subagents have their own caps
-(`max_plan_steps`, `max_subagent_steps`), so removing the loop limit never
-shrinks a plan.
+an explicit headless cap. Subagents have their own cap
+(`max_subagent_steps`).
 
 Tool calls render as intent-labelled cards (`Read(path)`, `Bash(command)`,
 `Edit(path)`) with a status gutter, a one-line result, live output tails while
@@ -394,7 +393,7 @@ numbers, palette-matched syntax colors, and display-width-safe wrapping.
 
 The transcript renders headings, lists, tables, and syntect-highlighted code
 fences, with a cached transcript and append-only Markdown re-rendering while
-streaming. `Ctrl+K` opens a fuzzy command menu with usage hints, and typing `@`
+streaming. `Ctrl+K` opens a fuzzy command menu with usage hints (type `/` to list slash commands), and typing `@`
 opens a gitignore-aware file picker for mentions.
 
 Input supports multiple lines (`Shift+Enter` on terminals with keyboard-protocol
@@ -431,10 +430,8 @@ switches between chat and diff (cycles panes in `layout = "panes"`), `Ctrl+K`
 opens the command palette from anywhere, `m` switches model, `t` shows the tool
 log, `Ctrl+O` expands or collapses tool cards, `d` shows the diff of model
 changes (`c` returns to chat), `Ctrl+B` opens the session switcher, `Ctrl+E`
-opens the plan/tasks/agents rail, and `?` or `F1` opens help. `r` retries the
-last prompt after an error and `y` copies the last error. In the plan pane,
-`space` approves a step, `e` edits, `r` reorders, and `Enter` switches to Build
-and executes. `q` quits from normal mode; while a turn is running it asks for a
+opens the agents/todos rail, and `?` or `F1` opens help. `r` retries the last
+prompt after an error and `y` copies the last error. `q` quits from normal mode; while a turn is running it asks for a
 second press. `Ctrl+C` interrupts first and quits on a second press. Mouse wheel
 scrolling works in pickers and overlays.
 
@@ -502,7 +499,7 @@ The remaining gaps against Claude Code and OpenCode are tracked in
 |---|---|---|
 | Providers | OpenAI-compatible, Ollama, Anthropic, model catalog + pricing, key auth | OAuth login, cache-control tuning |
 | MCP | Resources, tools, prompts over stdio, streamable HTTP, and legacy SSE; OAuth refresh | Resource subscriptions and subscriptions/prompts pagination |
-| Planning | Plan/Build modes, structured plan panel, `/plan save`, `todo_write` list | Richer plan editing and step previews |
+| Planning | Plan/Build agents with OpenCode-style edit permissions, `.palicode/PLAN.md`, `todo_write` list | Planner subagent presets |
 | Memory | PALICODE/AGENTS/CLAUDE, rules, reviewable auto-memory | Semantic extraction and consolidation |
 | Cost | `/cost`, cache tokens, catalog pricing, budget cap | Per-turn breakdown and export |
 | Git | Inspect, commit, branch, PR via `gh` | Merge/rebase helpers |

@@ -125,13 +125,15 @@ struct MarkdownCache {
     text: String,
     width: u16,
     mode: ThemeMode,
-    lines: Vec<Line<'static>>,
+    theme_name: &'static str,
+    lines: Arc<Vec<Line<'static>>>,
 }
 
 #[derive(Debug)]
 struct TranscriptCache {
     width: u16,
     mode: ThemeMode,
+    theme_name: &'static str,
     items: usize,
     lines: Arc<Vec<Line<'static>>>,
 }
@@ -446,6 +448,7 @@ impl ChatState {
             && let Some(cache) = &self.transcript_cache
             && cache.width == width
             && cache.mode == theme.mode
+            && cache.theme_name == theme.name
             && cache.items == self.items.len()
         {
             let lines = Arc::clone(&cache.lines);
@@ -458,6 +461,7 @@ impl ChatState {
         let prompt_prefix = format!("{} ", theme.glyphs.prompt);
         let result_prefix = format!("  {} ", theme.glyphs.result);
         let result_continuation = "     ";
+        let newest_reasoning = self.reasoning.keys().copied().max();
 
         for (index, item) in self.items.iter().enumerate() {
             if !lines.is_empty() {
@@ -477,8 +481,13 @@ impl ChatState {
                     if let Some(reasoning) = reasoning {
                         let label = if thinking_expanded {
                             format!("{} Thinking", theme.glyphs.fold_open)
+                        } else if newest_reasoning == Some(index) {
+                            format!(
+                                "{} Thinking (normal mode: z expand)",
+                                theme.glyphs.fold_closed
+                            )
                         } else {
-                            format!("{} Thinking (z to expand)", theme.glyphs.fold_closed)
+                            format!("{} Thinking", theme.glyphs.fold_closed)
                         };
                         lines.push(Line::from(Span::styled(
                             label,
@@ -510,23 +519,47 @@ impl ChatState {
                         }
                         lines.push(Line::from(""));
                     }
-                    let cached = self
-                        .markdown_cache
-                        .get(&index)
-                        .filter(|cached| cached.width == width && cached.mode == theme.mode)
-                        .cloned();
-                    let mut item_lines = if let Some(cached) = cached {
+                    let cached = self.markdown_cache.remove(&index).filter(|cached| {
+                        cached.width == width
+                            && cached.mode == theme.mode
+                            && cached.theme_name == theme.name
+                    });
+                    let mut item_lines: Arc<Vec<Line<'static>>> = if let Some(cached) = cached {
                         if cached.text == *text {
-                            cached.lines
+                            // Cache hit: keep the entry and share its Arc, no deep clone.
+                            let lines = Arc::clone(&cached.lines);
+                            self.markdown_cache.insert(index, cached);
+                            lines
                         } else if text.starts_with(&cached.text)
                             && cached.text.ends_with('\n')
                             && !text[cached.text.len()..].contains("```")
                         {
                             // Append-only streaming: render only the new block.
                             let suffix = &text[cached.text.len()..];
-                            let mut lines = cached.lines;
+                            let mut lines = (*cached.lines).clone();
                             lines.extend(render_markdown(
                                 suffix,
+                                width,
+                                theme,
+                                syntax,
+                                math,
+                                self.code_wrap,
+                            ));
+                            let lines = Arc::new(lines);
+                            self.markdown_cache.insert(
+                                index,
+                                MarkdownCache {
+                                    text: text.clone(),
+                                    width,
+                                    mode: theme.mode,
+                                    theme_name: theme.name,
+                                    lines: Arc::clone(&lines),
+                                },
+                            );
+                            lines
+                        } else {
+                            let lines = Arc::new(render_markdown(
+                                text,
                                 width,
                                 theme,
                                 syntax,
@@ -539,50 +572,45 @@ impl ChatState {
                                     text: text.clone(),
                                     width,
                                     mode: theme.mode,
-                                    lines: lines.clone(),
-                                },
-                            );
-                            lines
-                        } else {
-                            let lines =
-                                render_markdown(text, width, theme, syntax, math, self.code_wrap);
-                            self.markdown_cache.insert(
-                                index,
-                                MarkdownCache {
-                                    text: text.clone(),
-                                    width,
-                                    mode: theme.mode,
-                                    lines: lines.clone(),
+                                    theme_name: theme.name,
+                                    lines: Arc::clone(&lines),
                                 },
                             );
                             lines
                         }
                     } else {
-                        let lines =
-                            render_markdown(text, width, theme, syntax, math, self.code_wrap);
+                        let lines = Arc::new(render_markdown(
+                            text,
+                            width,
+                            theme,
+                            syntax,
+                            math,
+                            self.code_wrap,
+                        ));
                         self.markdown_cache.insert(
                             index,
                             MarkdownCache {
                                 text: text.clone(),
                                 width,
                                 mode: theme.mode,
-                                lines: lines.clone(),
+                                theme_name: theme.name,
+                                lines: Arc::clone(&lines),
                             },
                         );
                         lines
                     };
                     if item_lines.is_empty() {
-                        item_lines.push(Line::from(""));
+                        item_lines = Arc::new(vec![Line::from("")]);
                     }
                     if self.streaming == Some(index)
-                        && let Some(last) = item_lines.last_mut()
+                        && let Some(last) = Arc::make_mut(&mut item_lines).last_mut()
                     {
                         last.spans.push(Span::styled(
                             theme.glyphs.caret,
                             Style::default().fg(palette.accent),
                         ));
                     }
-                    lines.extend(item_lines);
+                    lines.extend(item_lines.iter().cloned());
                     if self.streaming != Some(index)
                         && let Some(stats) = self.assistant_stats.get(&index)
                     {
@@ -708,7 +736,7 @@ impl ChatState {
                         if !tool.expanded && output_lines.len() > limit {
                             lines.extend(wrapped(
                                 &format!(
-                                    "… {} more lines (t to inspect)",
+                                    "… {} more lines (normal mode: t inspect)",
                                     output_lines.len() - limit
                                 ),
                                 width,
@@ -733,7 +761,7 @@ impl ChatState {
                     ));
                     if let Some(hint) = self.error_hints.get(&index) {
                         lines.extend(wrapped(
-                            &format!("{hint}  ·  r retry · y copy"),
+                            &format!("{hint}  ·  (normal mode: r retry · y copy)"),
                             width,
                             "  ",
                             "  ",
@@ -751,6 +779,7 @@ impl ChatState {
             self.transcript_cache = Some(TranscriptCache {
                 width,
                 mode: theme.mode,
+                theme_name: theme.name,
                 items: self.items.len(),
                 lines: Arc::clone(&lines),
             });
@@ -843,7 +872,7 @@ fn error_hint(text: &str) -> Option<&'static str> {
         || lower.contains("unauthorized")
         || lower.contains("authentication")
     {
-        Some("check credentials with F2 settings")
+        Some("check credentials with F2 API key")
     } else if lower.contains("context")
         || lower.contains("token limit")
         || lower.contains("too long")
@@ -897,6 +926,47 @@ mod tests {
         let expanded = rendered_text(&chat.build_lines(80, &[], &theme, &syntax, &math_engine()));
         assert!(expanded.contains("fourth thought"));
         assert!(!expanded.contains("more lines"));
+    }
+
+    #[test]
+    fn markdown_cache_keeps_sharing_its_arc_on_repeated_builds() {
+        let theme = Theme::from_name("mono-dark");
+        let syntax = SyntaxEngine::new();
+        let mut chat = ChatState::new();
+        chat.append_delta("hello **world**");
+        let first = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
+        assert!(!first.is_empty());
+        let cached = Arc::clone(&chat.markdown_cache.get(&0).unwrap().lines);
+        let _ = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
+        let again = &chat.markdown_cache.get(&0).unwrap().lines;
+        assert!(Arc::ptr_eq(&cached, again));
+    }
+
+    #[test]
+    fn caches_are_keyed_by_theme_identity() {
+        let syntax = SyntaxEngine::new();
+        let mut chat = ChatState::new();
+        chat.append_delta("hello **world**");
+        chat.end_streaming();
+
+        let first_theme = Theme::from_name("mono-dark");
+        let second_theme = Theme::from_name("tokyo-night");
+        assert_eq!(first_theme.mode, second_theme.mode);
+
+        let _ = chat.build_lines(80, &[], &first_theme, &syntax, &math_engine());
+        let first_lines = Arc::clone(&chat.markdown_cache.get(&0).unwrap().lines);
+        assert_eq!(
+            chat.transcript_cache.as_ref().unwrap().theme_name,
+            "mono-dark"
+        );
+
+        let _ = chat.build_lines(80, &[], &second_theme, &syntax, &math_engine());
+        let second_lines = Arc::clone(&chat.markdown_cache.get(&0).unwrap().lines);
+        assert!(!Arc::ptr_eq(&first_lines, &second_lines));
+        assert_eq!(
+            chat.transcript_cache.as_ref().unwrap().theme_name,
+            "tokyo-night"
+        );
     }
 
     #[test]

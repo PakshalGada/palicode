@@ -10,9 +10,7 @@ log_level = "warn"        # error | warn | info | debug | trace
 # default_model = "qwen3.5:9b"
 # agent loop provider round-trips per turn (0 = unlimited)
 max_steps = 0
-# structured planner step cap (2-12)
-max_plan_steps = 8
-# delegated subagent step cap (2-64)
+# delegated subagent step cap (2-32)
 max_subagent_steps = 32
 # per-request output cap (0 = auto from the model catalog, capped at 16k)
 max_output_tokens = 0
@@ -26,8 +24,7 @@ no_progress_warn = 4
 no_progress_stop = 8
 # nudge after this many read-only calls without an edit (0 = off)
 research_reminder_calls = 24
-# optional stronger models for planning and self-review (empty = session model)
-planner_model = ""
+# optional stronger model for self-review (empty = session model)
 critic_model = ""
 # Capability profile: auto | full | core | local. `auto` gives frontier
 # providers the full tool set, local runtimes a small one, small/flash model
@@ -38,8 +35,8 @@ context_window = 0
 # Compact older context once the transcript grows beyond this many characters.
 compact_after_chars = 120000
 compact_keep_messages = 12
-# Optional verification command run after plan execution; failures trigger
-# self-heal turns (up to verify_retries).
+# Optional verification command run after a turn that changed files; failures
+# trigger self-heal turns (up to verify_retries).
 # verify_command = "cargo test"
 verify_retries = 1
 # Verify automatically after edits (true).
@@ -279,16 +276,21 @@ new_session = "n"
 toggle_diff = "d"
 focus_chat = "c"
 focus_sessions = "s"
-focus_plan = "p"
 focus_agents = "a"
+# Cycle to the next primary agent. Custom primaries are also reachable via
+# `/agent next` and `/agent prev`.
+cycle_agent = "ctrl+g"
 
 [tui]
 mouse = true
+# j/k move the selection in modal lists (sessions, models, palette, tools,
+# permissions) and scroll help/permissions while a filter is empty. Once you
+# type a filter query, j/k are literal.
 vim_nav = true
 layout = "focus"        # focus | panes
-motion = "full"         # full | reduced | off
+motion = "reduced"      # full | reduced | off
 math = "unicode"        # unicode | raw
-spinner = "verbs"       # verbs | dots | none
+spinner = "dots"        # verbs | dots | none
 timestamps = true
 tool_tail_lines = 3
 code_wrap = true

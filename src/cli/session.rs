@@ -4,8 +4,8 @@ use crate::agent::{AgentEvent, AgentSession};
 use crate::approval::NonInteractiveApprover;
 use crate::cli::input::{PromptApprover, PromptAsker, SharedInput};
 use crate::cli::print::{Mode, Printer};
+use crate::cli::schema;
 use crate::cli::{InputFormat, OutputFormat};
-use crate::cli::{plan, schema};
 use crate::config::{ApprovalMode, Config};
 use crate::provider;
 use crate::tools::{ToolContext, ToolRegistry};
@@ -17,7 +17,6 @@ use tokio::io::AsyncBufReadExt;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    pub plan: bool,
     pub output_format: OutputFormat,
     pub input_format: InputFormat,
     pub include_partial_messages: bool,
@@ -35,7 +34,6 @@ pub struct RunOptions {
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
-            plan: false,
             output_format: OutputFormat::Text,
             input_format: InputFormat::Text,
             include_partial_messages: false,
@@ -283,7 +281,7 @@ pub async fn repl(
 
         if command_line.starts_with('/') {
             let keep_going =
-                handle_command(&mut session, &config, &input, command_line, &mut printer).await;
+                handle_command(&mut session, &config, command_line, &mut printer).await;
             if !keep_going {
                 break;
             }
@@ -324,9 +322,6 @@ pub async fn run_once(
 ) -> Result<i32> {
     if matches!(options.input_format, InputFormat::Text) && prompt.trim().is_empty() {
         bail!("prompt must not be empty");
-    }
-    if options.plan && matches!(options.input_format, InputFormat::StreamJson) {
-        bail!("--plan cannot be combined with --input-format stream-json");
     }
     if let Some(system) = &options.system_prompt {
         config.general.system_prompt = Some(system.clone());
@@ -384,7 +379,6 @@ pub async fn run_once(
     if candidates > 1
         && matches!(options.output_format, OutputFormat::Text)
         && matches!(options.input_format, InputFormat::Text)
-        && !options.plan
         && options.tools.is_empty()
         && options.json_schema.is_none()
         && prompts.len() == 1
@@ -500,38 +494,6 @@ pub async fn run_once(
                     break;
                 }
             }
-        }
-
-        if options.plan && index == 0 {
-            let mut printer = Printer::new(Mode::Run);
-            let mut generated = plan::generate_plan(&session, &prompt, &mut printer).await?;
-            printer.info(&generated.render(None));
-            if session.approval_mode() != ApprovalMode::FullAuto {
-                bail!(
-                    "plan approval is required to execute; re-run with --yes or --mode full-auto"
-                );
-            }
-            let selected: Vec<usize> = (0..generated.steps.len()).collect();
-            let outcome = crate::agent::executor::execute_plan(
-                &mut session,
-                &mut generated,
-                &selected,
-                &mut |event| emitter.event(event),
-            )
-            .await;
-            emitter.finish();
-            let code = match outcome {
-                Ok(outcome) if outcome.failed == 0 && outcome.verified != Some(false) => 0,
-                Ok(_) => 1,
-                Err(err) => {
-                    emit_error(&mut emitter, &session_id, &err);
-                    1
-                }
-            };
-            if code != 0 {
-                exit_code = code;
-            }
-            continue;
         }
 
         let result = session
@@ -710,39 +672,6 @@ async fn read_stream_prompts() -> Result<Vec<String>> {
     Ok(prompts)
 }
 
-/// Generate and print a plan without executing it.
-pub async fn plan_only(
-    config: Config,
-    ctx: ToolContext,
-    provider_name: Option<String>,
-    model: Option<String>,
-    task: String,
-    json: bool,
-    agent: Option<String>,
-) -> Result<()> {
-    if task.trim().is_empty() {
-        bail!("task must not be empty");
-    }
-    let session = build_session(
-        &config,
-        &ctx,
-        provider_name.as_deref(),
-        model.as_deref(),
-        agent.as_deref(),
-    )
-    .await?;
-    let plan = session
-        .planner()
-        .create(&task, &session.context().cwd, &session.registry().names())
-        .await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-    } else {
-        print!("{}", plan.render(None));
-    }
-    Ok(())
-}
-
 fn print_banner(session: &AgentSession, ctx: &ToolContext) {
     let version = env!("CARGO_PKG_VERSION");
     println!(
@@ -763,7 +692,7 @@ fn print_banner(session: &AgentSession, ctx: &ToolContext) {
         sandbox,
         session.registry().names().len()
     );
-    println!("/help for commands  ·  /plan <task> to plan  ·  /quit to exit");
+    println!("/help for commands  ·  /agent plan to plan  ·  /quit to exit");
     println!();
 }
 
@@ -771,7 +700,6 @@ fn print_banner(session: &AgentSession, ctx: &ToolContext) {
 async fn handle_command(
     session: &mut AgentSession,
     config: &Config,
-    input: &SharedInput,
     command_line: &str,
     printer: &mut Printer,
 ) -> bool {
@@ -967,13 +895,6 @@ async fn handle_command(
             )),
             Err(err) => printer.error(&format!("{err:#}")),
         },
-        "plan" => {
-            if argument.is_empty() {
-                printer.info("usage: /plan <task>");
-            } else if let Err(err) = plan::interactive(session, input, argument, printer).await {
-                printer.error(&format!("{err:#}"));
-            }
-        }
         "mode" => {
             if argument.is_empty() {
                 printer.info(&format!(
@@ -1107,7 +1028,7 @@ fn print_help() {
     println!(
         "\
 Commands:
-  /plan <task>       Generate a plan, review/edit/approve it, then execute
+  /agent <name>      Switch primary agent (build, plan, or a custom agent)
   /init [--force]    Analyze the repo and write PALICODE.md
   /memory [reload|list|merge|dismiss] [id|all]
                      Review, merge, or dismiss auto-memory candidates
@@ -1137,7 +1058,6 @@ Commands:
   /history           Show message count
   /quit              Exit (also Ctrl-D)
 
-Plan review: a=all, n=none, 1 2 3=toggle, e N text, r N M, d N, y=execute, q=cancel.
 Everything else is sent to the model. Mutating tools follow the approval mode."
     );
 }

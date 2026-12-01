@@ -7,7 +7,6 @@ pub mod diff;
 pub mod markdown;
 pub mod math;
 pub mod motion;
-pub mod plan;
 pub mod theme;
 pub mod tool_line;
 pub mod util;
@@ -179,19 +178,16 @@ fn spawn_hydration(
     let Some(store) = store else {
         let _ = ui.send(worker::UiMessage::Hydrated {
             messages: Vec::new(),
-            plan: None,
             recovered,
         });
         return;
     };
     tokio::task::spawn_blocking(move || {
         let messages = store.load_messages(&session_id).unwrap_or_default();
-        let plan = store.load_plan(&session_id).ok().flatten();
         crate::trace::mark("startup:hydrated");
         let _ = commands.send(worker::AgentCommand::Hydrate(messages.clone()));
         let _ = ui.send(worker::UiMessage::Hydrated {
             messages,
-            plan,
             recovered,
         });
     });
@@ -265,7 +261,6 @@ fn spawn_mention_index(cwd: std::path::PathBuf, ui: mpsc::UnboundedSender<worker
     });
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_bootstrap(
     store: Option<&StateStore>,
     resume_id: Option<&str>,
@@ -275,7 +270,11 @@ pub(crate) fn build_bootstrap(
 ) -> Result<Bootstrap> {
     let mut bootstrap = build_bootstrap_quick(store, resume_id, ctx, provider, model)?;
     if let Some(store) = store {
-        hydrate_bootstrap(&mut bootstrap, store)?;
+        let messages = store.load_messages(&bootstrap.session_id)?;
+        let (chat, tools) = ChatState::restore(&messages);
+        bootstrap.messages = messages;
+        bootstrap.chat = chat;
+        bootstrap.tools = tools;
     }
     Ok(bootstrap)
 }
@@ -345,21 +344,8 @@ fn build_bootstrap_quick(
         messages: Vec::new(),
         chat: ChatState::new(),
         tools: Vec::new(),
-        plan: None,
         recovered,
     })
-}
-
-#[allow(dead_code)]
-fn hydrate_bootstrap(bootstrap: &mut Bootstrap, store: &StateStore) -> Result<()> {
-    let messages = store.load_messages(&bootstrap.session_id)?;
-    let plan = store.load_plan(&bootstrap.session_id)?;
-    let (chat, tools) = ChatState::restore(&messages);
-    bootstrap.messages = messages;
-    bootstrap.chat = chat;
-    bootstrap.tools = tools;
-    bootstrap.plan = plan;
-    Ok(())
 }
 
 pub(crate) struct TerminalGuard {

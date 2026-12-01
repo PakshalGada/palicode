@@ -1,7 +1,9 @@
-//! Read-only research subagent tool (`task`).
+//! Subagent delegation tools (`task` and `task_dag`).
 //!
-//! The actual runner lives in the agent layer because it needs a provider.
-//! Phase 2 keeps subagents read-only; parallel dispatch arrives in Phase 5.
+//! The runner lives in the agent layer because it needs a provider. By default
+//! a delegated subagent is read-only research; named agent definitions can
+//! grant their own tools, and `worktree` runs a mutating agent in a throwaway
+//! git worktree.
 
 use super::{Tool, ToolContext, ToolOutput, required_str, schema_object};
 use anyhow::{Context, Result, bail};
@@ -69,9 +71,12 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Delegate a focused research question to a read-only subagent. The subagent can read files, \
-         search, list directories and inspect git, but cannot modify the workspace. Use it for broad \
-         exploration so the main conversation stays small. Provide a complete, self-contained prompt."
+        "Delegate a self-contained task to a subagent. By default the subagent is a read-only \
+         research agent that can read, search and inspect git but cannot modify the workspace. \
+         Pass `agent` to select a named definition from .palicode/agents with its own tools and \
+         policy, or set `worktree` to run a mutating agent in a throwaway git worktree. The \
+         subagent cannot see this conversation, so include every path, constraint and expected \
+         report format in `prompt`."
     }
 
     fn schema(&self) -> Value {
@@ -83,15 +88,24 @@ impl Tool for TaskTool {
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Complete task for the subagent, including paths and what to report."
+                    "description": "Complete, self-contained task for the subagent, including paths and what to report."
                 },
                 "agent": {
                     "type": "string",
-                    "description": "Optional named agent definition from .palicode/agents."
+                    "description": "Optional named agent definition from .palicode/agents; it supplies its own tools and policy."
                 },
                 "model": {
                     "type": "string",
                     "description": "Optional model override for this subagent."
+                },
+                "allowed_tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tool allowlist overriding the agent definition for this run."
+                },
+                "system_prompt": {
+                    "type": "string",
+                    "description": "Optional full system-prompt override for this subagent."
                 },
                 "background": {
                     "type": "boolean",
@@ -155,13 +169,16 @@ impl Tool for TaskTool {
                         .collect()
                 })
                 .unwrap_or_default(),
+            system_prompt: args
+                .get("system_prompt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             background,
             continue_from: args
                 .get("continue_from")
                 .and_then(Value::as_str)
                 .map(str::to_string),
             worktree,
-            ..SubagentRequest::default()
         };
         let result = if let Some(id) = &request.continue_from {
             runner.continue_agent(id, &request.prompt).await?
@@ -254,6 +271,8 @@ mod tests {
                 summary: format!("finished {}", request.description),
                 steps: 1,
                 tool_calls: 0,
+                id: format!("agent-{}", request.description),
+                transcript_path: Some(format!("/tmp/{}.json", request.description)),
                 ..SubagentOutput::default()
             })
         }
@@ -286,6 +305,8 @@ mod tests {
         assert!(output.content.contains("3 succeeded"));
         assert!(output.content.contains("[a] ✓"));
         assert!(output.content.contains("[c] ✓"));
+        assert!(output.content.contains("agent agent-task a"));
+        assert!(output.content.contains("transcript=/tmp/task a.json"));
         assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
@@ -331,6 +352,59 @@ mod tests {
             .unwrap();
         assert!(output.content.contains("Found it in src/a.rs"));
         assert!(output.content.contains("2 steps"));
+    }
+
+    struct CapturingRunner(Arc<std::sync::Mutex<Option<SubagentRequest>>>);
+
+    #[async_trait]
+    impl SubagentRunner for CapturingRunner {
+        async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput> {
+            *self.0.lock().unwrap() = Some(request);
+            Ok(SubagentOutput::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_system_prompt_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(dir.path());
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        ctx.subagent = Some(Arc::new(CapturingRunner(Arc::clone(&captured))));
+        TaskTool
+            .execute(
+                json!({
+                    "description": "research",
+                    "prompt": "find it",
+                    "system_prompt": "CUSTOM PROMPT",
+                    "allowed_tools": ["read_file"]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let request = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(request.system_prompt.as_deref(), Some("CUSTOM PROMPT"));
+        assert_eq!(request.allowed_tools, vec!["read_file".to_string()]);
+    }
+
+    #[test]
+    fn task_schema_declares_advanced_options() {
+        let schema = serde_json::to_value(TaskTool.schema()).unwrap();
+        let properties = &schema["properties"];
+        assert_eq!(properties["allowed_tools"]["type"], "array");
+        assert_eq!(properties["allowed_tools"]["items"]["type"], "string");
+        assert_eq!(properties["system_prompt"]["type"], "string");
+        // Round-trip keeps the declared advanced options.
+        let text = serde_json::to_string(&schema).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed["properties"].get("allowed_tools").is_some());
+        assert!(parsed["properties"].get("system_prompt").is_some());
+
+        let description = TaskTool.description();
+        assert!(description.contains("read-only"));
+        assert!(description.contains("agent"));
+        assert!(description.contains("worktree"));
+        assert!(description.contains("self-contained"));
     }
 }
 
@@ -473,15 +547,19 @@ impl Tool for TaskDagTool {
             match results.get(&id) {
                 Some(Ok(output)) => {
                     succeeded += 1;
-                    rendered.push_str(&format!(
-                        "[{id}] ✓ ({} steps, {} tool calls) {}\n",
-                        output.steps,
-                        output.tool_calls,
-                        crate::util::text::truncate_middle(
-                            &output.summary.trim().replace('\n', " "),
-                            800
-                        )
+                    let mut line = format!(
+                        "[{id}] ✓ ({} steps, {} tool calls, agent {}) ",
+                        output.steps, output.tool_calls, output.id
+                    );
+                    if let Some(path) = &output.transcript_path {
+                        line.push_str(&format!("transcript={path} "));
+                    }
+                    line.push_str(&crate::util::text::truncate_middle(
+                        &output.summary.trim().replace('\n', " "),
+                        800,
                     ));
+                    rendered.push_str(&line);
+                    rendered.push('\n');
                 }
                 Some(Err(error)) => {
                     failed += 1;

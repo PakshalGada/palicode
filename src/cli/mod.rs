@@ -12,7 +12,6 @@ mod init;
 mod input;
 mod maintenance;
 mod perf;
-mod plan;
 mod print;
 mod record;
 pub(crate) mod release;
@@ -81,7 +80,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "LEVEL", value_parser = parse_effort_arg)]
     effort: Option<String>,
 
-    /// Auto-approve plans and mutating tools (equivalent to --mode full-auto)
+    /// Auto-approve mutating tools (equivalent to --mode full-auto)
     #[arg(long, global = true)]
     yes: bool,
 
@@ -233,9 +232,6 @@ enum Command {
     Repl,
     /// Run one prompt headlessly and exit
     Run {
-        /// Generate a plan first (requires --yes or --mode full-auto to execute)
-        #[arg(long)]
-        plan: bool,
         /// text | json | stream-json (NDJSON events)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         output_format: OutputFormat,
@@ -288,19 +284,6 @@ enum Command {
         /// Validate the workflow and exit without calling a model
         #[arg(long)]
         check: bool,
-    },
-    /// Generate and print a plan without executing it
-    Plan {
-        /// Print the plan as JSON
-        #[arg(long)]
-        json: bool,
-        /// Task text. If omitted, stdin is read (when piped).
-        #[arg(
-            value_name = "TASK",
-            trailing_var_arg = true,
-            allow_hyphen_values = true
-        )]
-        task: Vec<String>,
     },
     /// List configured providers and their models
     Models {
@@ -927,7 +910,6 @@ pub async fn run() -> Result<i32> {
             0
         }
         Command::Run {
-            plan,
             output_format,
             input_format,
             include_partial_messages,
@@ -947,7 +929,6 @@ pub async fn run() -> Result<i32> {
                 collect_prompt(prompt).await?
             };
             let options = session::RunOptions {
-                plan,
                 output_format,
                 input_format,
                 include_partial_messages,
@@ -989,11 +970,6 @@ pub async fn run() -> Result<i32> {
             } else {
                 print!("{}", report.render());
             }
-            0
-        }
-        Command::Plan { json, task } => {
-            let task = collect_prompt(task).await?;
-            session::plan_only(config, ctx, cli.provider, cli.model, task, json, cli.agent).await?;
             0
         }
         Command::Models { refresh } => {
@@ -1250,7 +1226,7 @@ pub async fn run() -> Result<i32> {
 }
 
 fn print_completions(shell: &str) -> Result<()> {
-    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow plan models permissions trust auth plugin memory tools completions man doctor purge cleanup update config help";
+    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions trust auth plugin memory tools completions man doctor purge cleanup update config help";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => println!(
             r#"_palicode() {{

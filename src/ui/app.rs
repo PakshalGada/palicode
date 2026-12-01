@@ -1,22 +1,18 @@
 //! TUI application state, keybindings, layout, and rendering.
 
 use crate::agent::AgentEvent;
-use crate::agent::plan::Plan;
 use crate::approval::{ApprovalRequest, ApprovalResponse, QuestionAnswer, QuestionRequest};
 use crate::config::{ApprovalMode, Config};
 use crate::credentials;
 use crate::event::{Event, SubagentState};
 use crate::provider::Message;
 use crate::share::ShareFormat;
-use crate::state::{
-    SESSION_ACTIVE, SESSION_IDLE, SessionRecord, StateStore, TaskRecord, now_epoch,
-};
+use crate::state::{SESSION_ACTIVE, SESSION_IDLE, SessionRecord, StateStore, now_epoch};
 use crate::tools::ToolContext;
 use crate::ui::agents::AgentPane;
 use crate::ui::chat::{ChatItem, ChatState, ReplyStats, ToolLogEntry};
 use crate::ui::diff::DiffPane;
 use crate::ui::math::MathEngine;
-use crate::ui::plan::PlanPane;
 use crate::ui::theme::{SyntaxEngine, Theme};
 use crate::ui::util::{TextInput, display_width, popup_rect, slice_chars, truncate_chars};
 use crate::ui::worker::{AgentCommand, ModelGroup, UiMessage};
@@ -45,7 +41,6 @@ pub enum Focus {
     Sessions,
     #[default]
     Chat,
-    Plan,
     Diff,
     Agents,
 }
@@ -55,8 +50,7 @@ impl Focus {
         match self {
             Focus::Sessions => Focus::Chat,
             Focus::Chat => Focus::Diff,
-            Focus::Diff => Focus::Plan,
-            Focus::Plan => Focus::Agents,
+            Focus::Diff => Focus::Agents,
             Focus::Agents => Focus::Sessions,
         }
     }
@@ -66,8 +60,7 @@ impl Focus {
             Focus::Sessions => Focus::Agents,
             Focus::Chat => Focus::Sessions,
             Focus::Diff => Focus::Chat,
-            Focus::Plan => Focus::Diff,
-            Focus::Agents => Focus::Plan,
+            Focus::Agents => Focus::Diff,
         }
     }
 }
@@ -79,8 +72,9 @@ enum MainView {
     Diff,
 }
 
-/// The two user-facing modes. Plan maps to the read-only plan agent; Build
-/// maps to the writable build agent.
+/// The two user-facing modes. Plan maps to the plan agent (edit actions are
+/// denied except for `.palicode/PLAN.md`); Build maps to the writable build
+/// agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiMode {
     Plan,
@@ -128,12 +122,10 @@ impl UiMode {
 
 #[derive(Debug, Clone)]
 enum Action {
-    PlanTask,
     PickModel,
     Settings,
     Sessions,
     NewSession,
-    Tasks,
     Focus(Focus),
     ToolLog,
     ToggleDiffMode,
@@ -143,6 +135,11 @@ enum Action {
     Provider(String),
     CustomCommand(String),
     Skill(String),
+    BuiltinCommand {
+        name: &'static str,
+        description: &'static str,
+        takes_args: bool,
+    },
     ClearChat,
     Help,
     Quit,
@@ -151,16 +148,13 @@ enum Action {
 impl Action {
     fn label(&self) -> String {
         match self {
-            Action::PlanTask => "Plan a task…".to_string(),
             Action::PickModel => "Switch model…".to_string(),
-            Action::Settings => "Settings: OpenCode API key…".to_string(),
+            Action::Settings => "API key: OpenCode…".to_string(),
             Action::Sessions => "Sessions: switch / new / delete…".to_string(),
             Action::NewSession => "New session".to_string(),
-            Action::Tasks => "Tasks: list / switch…".to_string(),
             Action::Focus(focus) => match focus {
                 Focus::Sessions => "Focus: sessions".to_string(),
                 Focus::Chat => "Focus: chat".to_string(),
-                Focus::Plan => "Focus: plan".to_string(),
                 Focus::Diff => "Focus: diff".to_string(),
                 Focus::Agents => "Focus: agents".to_string(),
             },
@@ -172,6 +166,7 @@ impl Action {
             Action::Provider(name) => format!("Switch provider: {name}"),
             Action::CustomCommand(name) => format!("Command: /{name}"),
             Action::Skill(name) => format!("Skill: /{name}"),
+            Action::BuiltinCommand { name, .. } => format!("/{name}"),
             Action::ClearChat => "Clear conversation".to_string(),
             Action::Help => "Help".to_string(),
             Action::Quit => "Quit".to_string(),
@@ -180,16 +175,13 @@ impl Action {
 
     fn hint(&self) -> &'static str {
         match self {
-            Action::PlanTask => "create an editable plan",
             Action::PickModel => "switch provider/model",
             Action::Settings => "save an API key",
             Action::Sessions => "switch, create, or delete sessions",
             Action::NewSession => "start a fresh conversation",
-            Action::Tasks => "persisted plan tasks",
             Action::Focus(Focus::Chat) => "j/k scroll",
-            Action::Focus(Focus::Plan) => "space approve",
             Action::Focus(Focus::Diff) => "a/r hunks",
-            Action::Focus(Focus::Agents) => "enter transcript",
+            Action::Focus(Focus::Agents) => "enter expand",
             Action::Focus(Focus::Sessions) => "enter switch",
             Action::ToolLog => "inspect tool calls",
             Action::ToggleDiffMode => "unified/split",
@@ -199,6 +191,7 @@ impl Action {
             Action::Provider(_) => "switch provider",
             Action::CustomCommand(_) => "project/user command",
             Action::Skill(_) => "reusable workflow",
+            Action::BuiltinCommand { description, .. } => description,
             Action::ClearChat => "clear transcript",
             Action::Help => "keys and paths",
             Action::Quit => "Ctrl+C",
@@ -253,19 +246,9 @@ struct ToolsOverlay {
     selected: usize,
 }
 
-struct PlanEditState {
-    index: usize,
-    input: TextInput,
-}
-
 struct SettingsState {
     input: TextInput,
     status: Option<(String, Color)>,
-}
-
-struct TaskListState {
-    tasks: Vec<TaskRecord>,
-    selected: usize,
 }
 
 #[derive(Clone)]
@@ -295,7 +278,6 @@ struct RailState {
 struct SessionUiState {
     chat: ChatState,
     tools: Vec<ToolLogEntry>,
-    plan: PlanPane,
     diff: DiffPane,
     agents: AgentPane,
     tokens_in: u64,
@@ -311,7 +293,6 @@ impl Default for SessionUiState {
         Self {
             chat: ChatState::new(),
             tools: Vec::new(),
-            plan: PlanPane::new(),
             diff: DiffPane::new(),
             agents: AgentPane::new(),
             tokens_in: 0,
@@ -328,7 +309,6 @@ impl Default for SessionUiState {
 struct LayoutAreas {
     sessions: Rect,
     chat: Rect,
-    plan: Rect,
     todos: Rect,
     agents: Rect,
     input: Rect,
@@ -343,7 +323,6 @@ pub struct Bootstrap {
     pub messages: Vec<Message>,
     pub chat: ChatState,
     pub tools: Vec<ToolLogEntry>,
-    pub plan: Option<Plan>,
     pub recovered: Option<String>,
 }
 
@@ -355,7 +334,6 @@ impl Default for Bootstrap {
             messages: Vec::new(),
             chat: ChatState::new(),
             tools: Vec::new(),
-            plan: None,
             recovered: None,
         }
     }
@@ -375,13 +353,11 @@ struct QuestionModal {
 }
 
 enum Overlay {
-    Help,
+    Help { scroll: u16 },
     Palette(PaletteState),
     Models(ModelPicker),
     Tools(ToolsOverlay),
-    PlanEdit(PlanEditState),
     Settings(SettingsState),
-    Tasks(TaskListState),
     Permissions { text: String, scroll: u16 },
     Mentions(MentionState),
     Commands(CommandState),
@@ -407,7 +383,6 @@ pub struct App {
     chat_insert: bool,
     chat: ChatState,
     tools: Vec<ToolLogEntry>,
-    plan: PlanPane,
     diff: DiffPane,
     agents: AgentPane,
     input: TextInput,
@@ -465,6 +440,8 @@ pub struct App {
     pending_hydration: bool,
     connecting: bool,
     cached_groups: Option<Vec<ModelGroup>>,
+    todos_cache: Vec<crate::tools::todo::TodoItem>,
+    todos_cached: bool,
     hud: bool,
 }
 
@@ -540,13 +517,6 @@ impl App {
             .and_then(|store| store.session_agent(&current_session).ok().flatten())
             .unwrap_or_else(|| "build".to_string());
         let ui_mode = UiMode::from_agent(&active_agent);
-        let mut plan = PlanPane::new();
-        if let Some(saved_plan) = bootstrap.plan.clone() {
-            plan.set_plan(saved_plan);
-            plan.review = false;
-            plan.running = false;
-            plan.pending = false;
-        }
         let custom_commands =
             crate::commands::CommandRegistry::load(&ctx.cwd, config.project_trusted);
         let skills = crate::skills::SkillRegistry::load(&ctx.cwd, config.project_trusted);
@@ -566,7 +536,6 @@ impl App {
             chat_insert: true,
             chat: bootstrap.chat,
             tools: bootstrap.tools,
-            plan,
             diff: DiffPane::new(),
             agents: AgentPane::new(),
             input: TextInput::new(),
@@ -624,18 +593,10 @@ impl App {
             pending_hydration: false,
             connecting: false,
             cached_groups: None,
+            todos_cache: Vec::new(),
+            todos_cached: false,
             hud: false,
         };
-        let classic_layout = app.config.tui.layout == crate::config::LayoutMode::Panes;
-        if classic_layout {
-            app.chat.push_info(format!(
-                "palicode {} · {} / {} · mode {}",
-                env!("CARGO_PKG_VERSION"),
-                app.provider,
-                app.model,
-                app.ui_mode.label()
-            ));
-        }
         let stored_todos = app
             .store
             .as_ref()
@@ -645,11 +606,6 @@ impl App {
             && let Ok(mut todos) = app.ctx.todos.lock()
         {
             *todos = stored_todos;
-        }
-        if classic_layout {
-            app.chat.push_info(
-                "Esc: normal · i/Enter: type · Ctrl+K: palette · Ctrl+Tab: panes · Shift+Tab: plan/build · /plan <task>",
-            );
         }
         if !app.config_path.is_file() {
             app.chat.push_info(format!(
@@ -852,11 +808,6 @@ impl App {
             Some(Overlay::Mentions(state)) => state.matches.len(),
             _ => 0,
         };
-        let tasks_len = match &self.overlay {
-            Some(Overlay::Tasks(state)) => state.tasks.len(),
-            _ => 0,
-        };
-
         let Some(overlay) = &mut self.overlay else {
             return;
         };
@@ -867,7 +818,6 @@ impl App {
             Overlay::Palette(state) => step(&mut state.selected, palette_len, delta),
             Overlay::Commands(state) => step(&mut state.selected, commands_len, delta),
             Overlay::Mentions(state) => step(&mut state.selected, mentions_len, delta),
-            Overlay::Tasks(state) => step(&mut state.selected, tasks_len, delta),
             Overlay::Permissions { scroll, .. } => {
                 *scroll = if delta < 0 {
                     scroll.saturating_sub(1)
@@ -875,7 +825,14 @@ impl App {
                     scroll.saturating_add(1)
                 };
             }
-            Overlay::Help | Overlay::PlanEdit(_) | Overlay::Settings(_) | Overlay::Rail(_) => {}
+            Overlay::Help { scroll } => {
+                *scroll = if delta < 0 {
+                    scroll.saturating_sub(1)
+                } else {
+                    scroll.saturating_add(1)
+                };
+            }
+            Overlay::Settings(_) | Overlay::Rail(_) => {}
         }
     }
 
@@ -920,8 +877,6 @@ impl App {
             } else {
                 self.chat.scroll_by(delta * 3);
             }
-        } else if rect_contains(self.layout.plan, x, y) {
-            self.plan.move_cursor(delta);
         } else if rect_contains(self.layout.agents, x, y) {
             self.agents.move_cursor(delta);
         }
@@ -949,15 +904,8 @@ impl App {
             } else {
                 self.focus_pane(Focus::Chat, false);
             }
-        } else if rect_contains(self.layout.plan, x, y) {
-            self.focus_pane(Focus::Plan, false);
-            if y > self.layout.plan.y {
-                self.plan.select_row(y - self.layout.plan.y - 1);
-            }
         } else if rect_contains(self.layout.agents, x, y) {
             self.focus_pane(Focus::Agents, false);
-        } else if rect_contains(self.layout.status, x, y) {
-            // Status bar is informational.
         }
     }
 
@@ -994,20 +942,14 @@ impl App {
                 }
                 picker.selected = 0;
             }
-            Some(Overlay::PlanEdit(state)) => {
-                for ch in chat_paste.chars() {
-                    state.input.insert(ch);
-                }
-            }
             Some(Overlay::Sessions(state)) => {
                 for ch in chat_paste.chars() {
                     state.filter.insert(ch);
                 }
                 state.selected = 0;
             }
-            Some(Overlay::Help)
+            Some(Overlay::Help { .. })
             | Some(Overlay::Tools(_))
-            | Some(Overlay::Tasks(_))
             | Some(Overlay::Permissions { .. })
             | Some(Overlay::Mentions(_))
             | Some(Overlay::Commands(_))
@@ -1051,7 +993,7 @@ impl App {
 
         if key.code == KeyCode::F(1) {
             self.close_overlay();
-            self.overlay = Some(Overlay::Help);
+            self.overlay = Some(Overlay::Help { scroll: 0 });
             return;
         }
 
@@ -1068,6 +1010,26 @@ impl App {
         if key.code == KeyCode::F(12) {
             self.hud = !self.hud;
             self.dirty = true;
+            return;
+        }
+
+        // Ctrl+K is the one global chord that may replace an open overlay: the
+        // palette is the escape hatch from any picker (README: "from
+        // anywhere"). It still toggles itself closed when already open.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+            if matches!(self.overlay, Some(Overlay::Palette(_))) {
+                self.close_overlay();
+            } else {
+                self.close_overlay();
+                self.open_palette();
+            }
+            return;
+        }
+
+        // Other global chords must not mutate state underneath an overlay.
+        // Esc (and the overlay's own close keys) still work.
+        if self.overlay.is_some() {
+            self.handle_overlay_key(key);
             return;
         }
 
@@ -1131,22 +1093,12 @@ impl App {
             self.show_rail = !self.show_rail;
             self.notify(
                 if self.show_rail {
-                    "Plan/agents rail shown"
+                    "Agents/todos rail shown"
                 } else {
-                    "Plan/agents rail hidden"
+                    "Agents/todos rail hidden"
                 },
                 self.theme.palette.accent,
             );
-            return;
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
-            if matches!(self.overlay, Some(Overlay::Palette(_))) {
-                self.overlay = None;
-            } else {
-                self.close_overlay();
-                self.open_palette();
-            }
             return;
         }
 
@@ -1157,11 +1109,6 @@ impl App {
                 self.close_overlay();
                 self.open_settings();
             }
-            return;
-        }
-
-        if self.overlay.is_some() {
-            self.handle_overlay_key(key);
             return;
         }
 
@@ -1176,9 +1123,28 @@ impl App {
         if self.config.tui.layout == crate::config::LayoutMode::Focus
             && self.main_view == MainView::Diff
         {
+            // Plan/Build stays reachable from the diff view, matching the
+            // "from anywhere" promise in the README.
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            if (matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !control)
+                || (control && key.code == KeyCode::Char('p'))
+            {
+                self.toggle_ui_mode();
+                return;
+            }
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('c')) {
-                self.main_view = MainView::Chat;
+                // Leave the diff *and* restore chat focus so typing works.
+                self.focus_pane(Focus::Chat, false);
                 self.dirty = true;
+                return;
+            }
+            if key.code == KeyCode::Char('?') {
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+                self.dirty = true;
+                return;
+            }
+            if key.code == KeyCode::Char('q') {
+                self.request_quit();
                 return;
             }
             self.handle_diff_key(key);
@@ -1196,18 +1162,11 @@ impl App {
                     MainView::Diff => MainView::Chat,
                 };
             } else {
-                let mut next = if forward {
+                let next = if forward {
                     self.focus.next()
                 } else {
                     self.focus.previous()
                 };
-                if next == Focus::Plan && !self.plan_visible() {
-                    next = if forward {
-                        next.next()
-                    } else {
-                        next.previous()
-                    };
-                }
                 self.focus_pane(next, false);
             }
             self.dirty = true;
@@ -1402,17 +1361,17 @@ impl App {
             return;
         }
         if crate::config::KeybindingsConfig::matches(&bindings.help, key.code, control) {
-            self.overlay = Some(Overlay::Help);
+            self.overlay = Some(Overlay::Help { scroll: 0 });
             return;
         }
         if crate::config::KeybindingsConfig::matches(&bindings.new_session, key.code, control)
-            && self.focus != Focus::Plan
+            && self.focus != Focus::Diff
         {
+            // The diff view owns n/N for pending-hunk navigation.
             self.new_session();
             return;
         }
         if crate::config::KeybindingsConfig::matches(&bindings.toggle_diff, key.code, control)
-            && self.focus != Focus::Plan
             && self.focus != Focus::Sessions
             && self.focus != Focus::Diff
         {
@@ -1427,66 +1386,30 @@ impl App {
             self.focus_sessions();
             return;
         }
-        if crate::config::KeybindingsConfig::matches(&bindings.focus_plan, key.code, control)
-            && self.plan_visible()
-        {
-            self.focus_pane(Focus::Plan, false);
-            return;
-        }
         if crate::config::KeybindingsConfig::matches(&bindings.focus_agents, key.code, control)
             && self.focus == Focus::Chat
         {
             self.focus_pane(Focus::Agents, false);
             return;
         }
+        if crate::config::KeybindingsConfig::matches(&bindings.cycle_agent, key.code, control)
+            && !self.busy
+        {
+            self.cycle_agent(true);
+            return;
+        }
         if control {
             return;
         }
         match key.code {
-            KeyCode::Char('?') => {
-                self.overlay = Some(Overlay::Help);
-                return;
-            }
+            // These two have no `[keybindings]` field, so they cannot be
+            // config-driven; everything else above is.
             KeyCode::Char('m') => {
                 self.open_models();
                 return;
             }
-            KeyCode::Char('p') => {
-                if self.config.tui.layout == crate::config::LayoutMode::Focus {
-                    self.open_rail(0);
-                } else if self.plan_visible() {
-                    self.focus_pane(Focus::Plan, false);
-                } else {
-                    self.notify("No plan yet — use /plan <task>", self.theme.palette.warning);
-                }
-                return;
-            }
-            KeyCode::Char('d') if self.focus != Focus::Plan && self.focus != Focus::Sessions => {
-                self.focus_pane(Focus::Diff, false);
-                return;
-            }
             KeyCode::Char('t') => {
                 self.open_tools();
-                return;
-            }
-            KeyCode::Char('c') => {
-                self.focus_pane(Focus::Chat, false);
-                return;
-            }
-            KeyCode::Char('s') => {
-                if self.config.tui.layout == crate::config::LayoutMode::Focus {
-                    self.open_session_list();
-                } else {
-                    self.focus_sessions();
-                }
-                return;
-            }
-            KeyCode::Char('T') => {
-                self.open_tasks();
-                return;
-            }
-            KeyCode::Char('n') if self.focus != Focus::Plan => {
-                self.new_session();
                 return;
             }
             KeyCode::Esc => {
@@ -1499,21 +1422,12 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Char('q') => {
-                if self.focus == Focus::Chat {
-                    self.request_quit();
-                } else {
-                    self.focus_pane(Focus::Chat, false);
-                }
-                return;
-            }
             _ => {}
         }
 
         match self.focus {
             Focus::Sessions => self.handle_sessions_key(key),
             Focus::Chat => self.handle_chat_normal(key),
-            Focus::Plan => self.handle_plan_key(key),
             Focus::Diff => self.handle_diff_key(key),
             Focus::Agents => self.handle_agents_key(key),
         }
@@ -1566,48 +1480,6 @@ impl App {
                     self.notify("Nothing to copy", self.theme.palette.warning);
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn handle_plan_key(&mut self, key: KeyEvent) {
-        if self.plan.reorder {
-            match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    if self.plan.move_step(1) {
-                        self.persist_plan();
-                    }
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    if self.plan.move_step(-1) {
-                        self.persist_plan();
-                    }
-                }
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('r') => {
-                    self.plan.toggle_reorder();
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.plan.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.plan.move_cursor(-1),
-            KeyCode::Char(' ') => self.plan.toggle_selected(),
-            KeyCode::Char('a') => self.plan.select_all(),
-            KeyCode::Char('n') => self.plan.select_none(),
-            KeyCode::Char('r') => self.plan.toggle_reorder(),
-            KeyCode::Char('d') => {
-                if self.plan.delete_selected() {
-                    self.persist_plan();
-                    self.notify("Removed plan step", self.theme.palette.dim);
-                } else {
-                    self.notify("Cannot delete the last step", self.theme.palette.warning);
-                }
-            }
-            KeyCode::Char('e') => self.edit_plan_step(),
-            KeyCode::Enter => self.execute_plan(),
             _ => {}
         }
     }
@@ -1825,9 +1697,33 @@ impl App {
         }
     }
 
+    /// True when this key should move a list selection (or scroll) in vim
+    /// style. Modified chords such as Ctrl+K stay reserved for globals.
+    fn vim_nav_motion(&self, key: KeyEvent) -> bool {
+        self.config.tui.vim_nav
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
             self.close_overlay();
+            return;
+        }
+        // Settings toggles close their own overlay when it is already open
+        // (the open path lives in handle_key).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char(',')
+            && matches!(self.overlay, Some(Overlay::Settings(_)))
+        {
+            self.close_overlay();
+            return;
+        }
+        // These global chords must not reach overlay inputs either: no typing
+        // a stray letter into a filter while the user meant a command.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('o' | 'x' | 'b' | 'e' | 'k'))
+        {
             return;
         }
 
@@ -1844,13 +1740,21 @@ impl App {
         let mut delete_target: Option<String> = None;
 
         match &mut overlay {
-            Overlay::Help => {
-                if matches!(key.code, KeyCode::Char('?') | KeyCode::Char('q')) {
-                    close = true;
+            Overlay::Help { scroll } => match key.code {
+                KeyCode::Char('?') | KeyCode::Char('q') => close = true,
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Char('k') if self.vim_nav_motion(key) => {
+                    *scroll = scroll.saturating_sub(1);
                 }
-            }
+                KeyCode::Char('j') if self.vim_nav_motion(key) => {
+                    *scroll = scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                _ => {}
+            },
             Overlay::Mentions(state) => match key.code {
-                KeyCode::Esc => close = true,
                 KeyCode::Enter | KeyCode::Tab => {
                     action = None;
                     mention_accept = Some(MentionState {
@@ -1885,7 +1789,6 @@ impl App {
                 _ => {}
             },
             Overlay::Commands(state) => match key.code {
-                KeyCode::Esc => close = true,
                 KeyCode::Enter | KeyCode::Tab => {
                     command_accept = Some(CommandState {
                         query: state.query.clone(),
@@ -1939,6 +1842,15 @@ impl App {
                             state.selected = (state.selected + 1).min(entries.len() - 1);
                         }
                     }
+                    // While a filter query is being typed, j/k stay literal.
+                    KeyCode::Char('k') if self.vim_nav_motion(key) && state.filter.is_empty() => {
+                        state.selected = state.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('j') if self.vim_nav_motion(key) && state.filter.is_empty() => {
+                        if !entries.is_empty() {
+                            state.selected = (state.selected + 1).min(entries.len() - 1);
+                        }
+                    }
                     KeyCode::Enter => {
                         switch_to = entries.get(state.selected).map(|meta| meta.id.clone());
                         close = true;
@@ -1972,18 +1884,49 @@ impl App {
                 }
             }
             Overlay::Rail(state) => match key.code {
-                KeyCode::Tab | KeyCode::Char(']') => state.tab = (state.tab + 1) % 4,
+                KeyCode::Tab | KeyCode::Char(']') => state.tab = (state.tab + 1) % 2,
                 KeyCode::BackTab | KeyCode::Char('[') => {
-                    state.tab = (state.tab + 3) % 4;
+                    state.tab = (state.tab + 1) % 2;
+                }
+                KeyCode::Down if state.tab == 0 => {
+                    self.agents.move_cursor(1);
+                    self.agents
+                        .ensure_cursor_visible(self.agents.viewport_height);
+                }
+                KeyCode::Char('j') if state.tab == 0 && self.vim_nav_motion(key) => {
+                    self.agents.move_cursor(1);
+                    self.agents
+                        .ensure_cursor_visible(self.agents.viewport_height);
+                }
+                KeyCode::Up if state.tab == 0 => {
+                    self.agents.move_cursor(-1);
+                    self.agents
+                        .ensure_cursor_visible(self.agents.viewport_height);
+                }
+                KeyCode::Char('k') if state.tab == 0 && self.vim_nav_motion(key) => {
+                    self.agents.move_cursor(-1);
+                    self.agents
+                        .ensure_cursor_visible(self.agents.viewport_height);
+                }
+                KeyCode::Enter if state.tab == 0 => {
+                    self.agents.toggle_expanded();
+                    self.agents
+                        .ensure_cursor_visible(self.agents.viewport_height);
                 }
                 _ => {}
             },
             Overlay::Permissions { scroll, .. } => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => close = true,
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Char('q') => close = true,
+                KeyCode::Up => {
                     *scroll = scroll.saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if self.vim_nav_motion(key) => {
+                    *scroll = scroll.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1);
+                }
+                KeyCode::Char('j') if self.vim_nav_motion(key) => {
                     *scroll = scroll.saturating_add(1);
                 }
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
@@ -2002,6 +1945,14 @@ impl App {
                         state.selected = state.selected.saturating_sub(1);
                     }
                     KeyCode::Down => {
+                        if !actions.is_empty() {
+                            state.selected = (state.selected + 1).min(actions.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('k') if self.vim_nav_motion(key) && state.input.is_empty() => {
+                        state.selected = state.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('j') if self.vim_nav_motion(key) && state.input.is_empty() => {
                         if !actions.is_empty() {
                             state.selected = (state.selected + 1).min(actions.len() - 1);
                         }
@@ -2038,6 +1989,14 @@ impl App {
                             picker.selected = (picker.selected + 1).min(models.len() - 1);
                         }
                     }
+                    KeyCode::Char('k') if self.vim_nav_motion(key) && picker.input.is_empty() => {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('j') if self.vim_nav_motion(key) && picker.input.is_empty() => {
+                        if !models.is_empty() {
+                            picker.selected = (picker.selected + 1).min(models.len() - 1);
+                        }
+                    }
                     KeyCode::Char(ch)
                         if !key.modifiers.contains(KeyModifiers::CONTROL)
                             && !key.modifiers.contains(KeyModifiers::ALT) =>
@@ -2060,12 +2019,20 @@ impl App {
             Overlay::Tools(state) => {
                 let len = self.tools.len();
                 match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
+                    KeyCode::Down => {
                         if len > 0 {
                             state.selected = (state.selected + 1).min(len - 1);
                         }
                     }
-                    KeyCode::Char('k') | KeyCode::Up => {
+                    KeyCode::Char('j') if self.vim_nav_motion(key) => {
+                        if len > 0 {
+                            state.selected = (state.selected + 1).min(len - 1);
+                        }
+                    }
+                    KeyCode::Up => {
+                        state.selected = state.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') if self.vim_nav_motion(key) => {
                         state.selected = state.selected.saturating_sub(1);
                     }
                     KeyCode::Char('g') => state.selected = 0,
@@ -2075,54 +2042,6 @@ impl App {
                         if let Some(tool) = self.tools.get_mut(selected) {
                             tool.expanded = !tool.expanded;
                             self.chat.invalidate_transcript();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Overlay::PlanEdit(state) => match key.code {
-                KeyCode::Enter => {
-                    let index = state.index;
-                    let value = state.input.value();
-                    if self.plan.edit_description(index, value) {
-                        self.persist_plan();
-                        self.notify("Step updated", self.theme.palette.success);
-                    } else {
-                        self.notify("Description cannot be empty", self.theme.palette.warning);
-                    }
-                    close = true;
-                }
-                KeyCode::Char(ch)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    state.input.insert(ch);
-                }
-                KeyCode::Backspace => state.input.backspace(),
-                KeyCode::Delete => state.input.delete(),
-                KeyCode::Left => state.input.left(),
-                KeyCode::Right => state.input.right(),
-                KeyCode::Home => state.input.home(),
-                KeyCode::End => state.input.end(),
-                _ => {}
-            },
-            Overlay::Tasks(state) => {
-                let len = state.tasks.len();
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if len > 0 {
-                            state.selected = (state.selected + 1).min(len - 1);
-                        }
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        state.selected = state.selected.saturating_sub(1);
-                    }
-                    KeyCode::Enter => {
-                        if let Some(task) = state.tasks.get(state.selected) {
-                            self.plan.cursor = task.index;
-                            self.focus_pane(Focus::Plan, false);
-                            close = true;
-                            self.status_text = format!("task: {}", task.title);
                         }
                     }
                     _ => {}
@@ -2462,7 +2381,7 @@ impl App {
             return;
         }
         if value == "/help" || value == "/?" {
-            self.overlay = Some(Overlay::Help);
+            self.overlay = Some(Overlay::Help { scroll: 0 });
             return;
         }
         if value == "/clear" {
@@ -2920,34 +2839,15 @@ impl App {
         if value == "/continue" {
             let prompt =
                 "Continue from where you left off. Do not repeat completed work.".to_string();
-            if self.ui_mode == UiMode::Plan {
-                self.start_plan(&prompt);
-            } else {
-                self.record_prompt(&prompt);
-                self.chat.push_user(&prompt);
-                self.chat_insert = false;
-                self.busy = true;
-                self.turn_started = Some(Instant::now());
-                self.turn_tools = 0;
-                self.turn_files = 0;
-                self.status_text = "continuing".to_string();
-                self.send(AgentCommand::Submit(prompt));
-            }
-            return;
-        }
-        if value == "/plan" {
-            self.notify(
-                "Usage: /plan <task> | /plan save",
-                self.theme.palette.warning,
-            );
-            return;
-        }
-        if value == "/plan save" {
-            self.save_plan_markdown();
-            return;
-        }
-        if let Some(task) = value.strip_prefix("/plan ") {
-            self.start_plan(task.trim());
+            self.record_prompt(&prompt);
+            self.chat.push_user(&prompt);
+            self.chat_insert = false;
+            self.busy = true;
+            self.turn_started = Some(Instant::now());
+            self.turn_tools = 0;
+            self.turn_files = 0;
+            self.status_text = "continuing".to_string();
+            self.send(AgentCommand::Submit(prompt));
             return;
         }
         if let Some((skill, arguments)) = self.skills.lookup(&value) {
@@ -2984,11 +2884,6 @@ impl App {
             return;
         }
 
-        if self.ui_mode == UiMode::Plan {
-            self.start_plan(&value);
-            return;
-        }
-
         self.record_prompt(&value);
         self.chat.push_user(&value);
         self.chat_insert = false;
@@ -2998,79 +2893,6 @@ impl App {
         self.turn_files = 0;
         self.status_text = "thinking".to_string();
         self.send(AgentCommand::Submit(value));
-    }
-
-    fn start_plan(&mut self, task: &str) {
-        if task.is_empty() {
-            self.notify("Usage: /plan <task>", self.theme.palette.warning);
-            return;
-        }
-        if self.busy {
-            self.notify(
-                "Wait for the current turn to finish",
-                self.theme.palette.warning,
-            );
-            return;
-        }
-        self.record_prompt(task);
-        if self.ui_mode != UiMode::Plan || self.active_agent != "plan" {
-            self.ui_mode = UiMode::Plan;
-            self.send(AgentCommand::SetAgent("plan".to_string()));
-        }
-        self.plan.clear_for_new();
-        self.focus_pane(Focus::Plan, false);
-        self.busy = true;
-        self.turn_started = Some(Instant::now());
-        self.turn_tools = 0;
-        self.turn_files = 0;
-        self.chat.push_user(format!("/plan {task}"));
-        self.chat.push_info("Planning…");
-        self.status_text = "planning".to_string();
-        self.send(AgentCommand::GeneratePlan(task.to_string()));
-    }
-
-    fn execute_plan(&mut self) {
-        if self.busy {
-            self.notify(
-                "Wait for the current turn to finish",
-                self.theme.palette.warning,
-            );
-            return;
-        }
-        let Some(plan) = self.plan.plan.clone() else {
-            self.notify("No plan to execute", self.theme.palette.warning);
-            return;
-        };
-        let selected = self.plan.selected_indices();
-        if selected.is_empty() {
-            self.notify("Select at least one step", self.theme.palette.warning);
-            return;
-        }
-        self.plan.running = true;
-        self.plan.review = false;
-        self.ui_mode = UiMode::Build;
-        self.busy = true;
-        self.turn_started = Some(Instant::now());
-        self.turn_tools = 0;
-        self.turn_files = 0;
-        self.focus_pane(Focus::Chat, false);
-        self.chat
-            .push_info(format!("Executing {} plan step(s)…", selected.len()));
-        self.status_text = "executing plan".to_string();
-        self.send(AgentCommand::ExecutePlan { plan, selected });
-    }
-
-    fn edit_plan_step(&mut self) {
-        let Some(plan) = &self.plan.plan else {
-            return;
-        };
-        let Some(step) = plan.steps.get(self.plan.cursor) else {
-            return;
-        };
-        self.overlay = Some(Overlay::PlanEdit(PlanEditState {
-            index: self.plan.cursor,
-            input: TextInput::with_value(step.description.clone()),
-        }));
     }
 
     fn set_ui_mode(&mut self, mode: UiMode) {
@@ -3106,22 +2928,6 @@ impl App {
             UiMode::Build => UiMode::Plan,
         };
         self.set_ui_mode(next);
-    }
-
-    fn save_plan_markdown(&mut self) {
-        let Some(plan) = self.plan.plan.clone() else {
-            self.notify("No plan to save", self.theme.palette.warning);
-            return;
-        };
-        let path = self.ctx.cwd.join(".palicode").join("PLAN.md");
-        match plan.save_markdown(&path) {
-            Ok(()) => {
-                self.chat
-                    .push_info(format!("Plan saved to {}", path.display()));
-                self.notify("Plan saved", self.theme.palette.success);
-            }
-            Err(err) => self.error(format!("cannot save plan: {err:#}")),
-        }
     }
 
     fn cycle_agent(&mut self, forward: bool) {
@@ -3237,7 +3043,7 @@ impl App {
     }
 
     fn open_rail(&mut self, tab: usize) {
-        self.overlay = Some(Overlay::Rail(RailState { tab: tab.min(3) }));
+        self.overlay = Some(Overlay::Rail(RailState { tab: tab.min(1) }));
     }
 
     fn open_tools(&mut self) {
@@ -3291,7 +3097,6 @@ impl App {
         self.chat.clear();
         self.tools.clear();
         self.chat.invalidate_transcript();
-        self.plan = PlanPane::new();
         self.diff = DiffPane::new();
         self.agents = AgentPane::new();
         self.tokens_in = 0;
@@ -3309,7 +3114,6 @@ impl App {
         }
         if let Some(store) = &self.store {
             let _ = store.update_session_meta(&self.current_session, "New session", 0);
-            let _ = store.clear_plan(&self.current_session);
         }
         self.send(AgentCommand::ClearHistory);
         self.main_view = MainView::Chat;
@@ -3328,18 +3132,14 @@ impl App {
             .unwrap_or(0);
         if let Some(store) = &self.store {
             let _ = store.update_session_meta(&self.current_session, &title, turns);
-            if let Some(plan) = &self.plan.plan {
-                let _ = store.save_plan(&self.current_session, plan);
-            }
             let _ = store.set_status(&self.current_session, SESSION_IDLE);
         }
         if self.config.general.handoff_on_exit
-            && (self.plan.plan.is_some()
-                || self
-                    .chat
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, ChatItem::User(_))))
+            && self
+                .chat
+                .items
+                .iter()
+                .any(|item| matches!(item, ChatItem::User(_)))
             && let Err(err) = self.write_handoff()
         {
             eprintln!("warning: cannot write HANDOFF.md: {err:#}");
@@ -3348,15 +3148,12 @@ impl App {
 
     fn write_handoff(&self) -> Result<()> {
         let goal = self
-            .plan
-            .plan
-            .as_ref()
-            .map(|plan| plan.goal.clone())
-            .or_else(|| {
-                self.chat.items.iter().find_map(|item| match item {
-                    ChatItem::User(text) => Some(text.clone()),
-                    _ => None,
-                })
+            .chat
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ChatItem::User(text) => Some(text.clone()),
+                _ => None,
             })
             .unwrap_or_else(|| "(not recorded)".to_string());
 
@@ -3373,19 +3170,6 @@ impl App {
         content.push_str("## Goal\n\n");
         content.push_str(&goal);
         content.push_str("\n\n");
-
-        if let Some(plan) = &self.plan.plan {
-            content.push_str("## Plan\n\n");
-            for (index, step) in plan.steps.iter().enumerate() {
-                content.push_str(&format!(
-                    "{:>2}. {} {}\n",
-                    index + 1,
-                    step.status.icon(),
-                    step.description
-                ));
-            }
-            content.push('\n');
-        }
 
         content.push_str("## Recent conversation\n\n");
         let recent: Vec<&ChatItem> = self
@@ -3478,42 +3262,10 @@ impl App {
         }
     }
 
-    fn open_tasks(&mut self) {
-        let Some(store) = &self.store else {
-            self.notify(
-                "Tasks require durable state (database unavailable)",
-                self.theme.palette.warning,
-            );
-            return;
-        };
-        match store.list_tasks(&self.current_session) {
-            Ok(tasks) if tasks.is_empty() => self.notify(
-                "No tasks yet — generate a plan first",
-                self.theme.palette.warning,
-            ),
-            Ok(tasks) => {
-                self.overlay = Some(Overlay::Tasks(TaskListState { tasks, selected: 0 }));
-            }
-            Err(err) => self.error(format!("cannot load tasks: {err:#}")),
-        }
-    }
-
-    fn persist_plan(&self) {
-        if let (Some(store), Some(plan)) = (&self.store, &self.plan.plan) {
-            let _ = store.save_plan(&self.current_session, plan);
-        }
-    }
-
     fn stash_current_state(&mut self) {
-        if let Some(store) = &self.store
-            && let Some(plan) = &self.plan.plan
-        {
-            let _ = store.save_plan(&self.current_session, plan);
-        }
         let state = SessionUiState {
             chat: std::mem::replace(&mut self.chat, ChatState::new()),
             tools: std::mem::take(&mut self.tools),
-            plan: std::mem::replace(&mut self.plan, PlanPane::new()),
             diff: std::mem::replace(&mut self.diff, DiffPane::new()),
             agents: std::mem::replace(&mut self.agents, AgentPane::new()),
             tokens_in: self.tokens_in,
@@ -3530,7 +3282,6 @@ impl App {
     fn install_ui_state(&mut self, state: SessionUiState) {
         self.chat = state.chat;
         self.tools = state.tools;
-        self.plan = state.plan;
         self.diff = state.diff;
         self.agents = state.agents;
         self.tokens_in = state.tokens_in;
@@ -3625,19 +3376,11 @@ impl App {
             && let Ok(messages) = store.load_messages(&id)
         {
             let (chat, tools) = ChatState::restore(&messages);
-            let mut plan = PlanPane::new();
-            if let Ok(Some(saved_plan)) = store.load_plan(&id) {
-                plan.set_plan(saved_plan);
-                plan.review = false;
-                plan.running = false;
-                plan.pending = false;
-            }
             self.session_states.insert(
                 id.clone(),
                 SessionUiState {
                     chat,
                     tools,
-                    plan,
                     diff: DiffPane::new(),
                     agents: AgentPane::new(),
                     tokens_in: 0,
@@ -3714,7 +3457,7 @@ impl App {
         if focus == Focus::Sessions {
             self.show_sidebar = true;
         }
-        if matches!(focus, Focus::Plan | Focus::Agents) {
+        if focus == Focus::Agents {
             self.show_rail = true;
         }
         self.focus = focus;
@@ -3733,10 +3476,6 @@ impl App {
         }
     }
 
-    fn plan_visible(&self) -> bool {
-        self.plan.pending || self.plan.plan.is_some()
-    }
-
     fn focus_sessions(&mut self) {
         self.session_cursor = self
             .session_meta
@@ -3751,21 +3490,15 @@ impl App {
 
     fn perform_action(&mut self, action: Action) {
         match action {
-            Action::PlanTask => {
-                self.focus_pane(Focus::Chat, true);
-                self.input.set("/plan ");
-            }
             Action::PickModel => self.open_models(),
             Action::Settings => self.open_settings(),
             Action::Sessions => self.focus_sessions(),
             Action::NewSession => self.new_session(),
-            Action::Tasks => self.open_tasks(),
             Action::Focus(focus) => {
                 if self.config.tui.layout == crate::config::LayoutMode::Focus {
                     match focus {
                         Focus::Sessions => self.open_session_list(),
-                        Focus::Plan => self.open_rail(0),
-                        Focus::Agents => self.open_rail(2),
+                        Focus::Agents => self.open_rail(0),
                         Focus::Diff => self.main_view = MainView::Diff,
                         Focus::Chat => {
                             self.main_view = MainView::Chat;
@@ -3797,13 +3530,30 @@ impl App {
             }
             Action::Mode(mode) => self.set_ui_mode(mode),
             Action::CustomCommand(name) | Action::Skill(name) => {
+                // Focus in insert mode first: `focus_pane` overwrites
+                // `chat_insert`, so setting it before this call dropped the
+                // user into normal mode when the palette closed.
+                self.focus_pane(Focus::Chat, true);
                 self.input.set(format!("/{name} "));
-                self.chat_insert = true;
-                self.focus_pane(Focus::Chat, false);
                 self.notify(
                     format!("Type arguments for /{name} and press Enter"),
                     self.theme.palette.dim,
                 );
+            }
+            Action::BuiltinCommand {
+                name, takes_args, ..
+            } => {
+                self.focus_pane(Focus::Chat, true);
+                if takes_args {
+                    self.input.set(format!("/{name} "));
+                    self.notify(
+                        format!("Type arguments for /{name} and press Enter"),
+                        self.theme.palette.dim,
+                    );
+                } else {
+                    self.input.set(format!("/{name}"));
+                    self.submit_input();
+                }
             }
             Action::Agent(name) => {
                 if self.busy {
@@ -3834,21 +3584,18 @@ impl App {
                 }
             }
             Action::ClearChat => self.clear_chat(),
-            Action::Help => self.overlay = Some(Overlay::Help),
+            Action::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
             Action::Quit => self.should_quit = true,
         }
     }
 
     fn actions(&self) -> Vec<Action> {
         let mut actions = vec![
-            Action::PlanTask,
             Action::PickModel,
             Action::Settings,
             Action::Sessions,
             Action::NewSession,
-            Action::Tasks,
             Action::Focus(Focus::Chat),
-            Action::Focus(Focus::Plan),
             Action::Focus(Focus::Diff),
             Action::Focus(Focus::Agents),
             Action::ToolLog,
@@ -3883,14 +3630,24 @@ impl App {
 
     fn filtered_actions(&self, query: &str) -> Vec<Action> {
         let query = query.trim().to_ascii_lowercase();
-        let mut actions: Vec<(i32, Action)> = self
-            .actions()
-            .into_iter()
-            .filter_map(|action| {
-                let label = action.label().to_ascii_lowercase();
-                fuzzy_score(&label, &query).map(|score| (score, action))
-            })
-            .collect();
+        let mut actions = rank_actions(self.actions(), &query);
+        // The palette is also the command menu: a leading slash searches the
+        // builtin slash commands (`/help`, not just "help"), and a query that
+        // matches no app action falls back to them (`rename`, `export`, …).
+        let slash_query = query.strip_prefix('/');
+        if slash_query.is_some() || actions.is_empty() {
+            let needle = slash_query.unwrap_or(query.as_str());
+            let commands = builtin_slash_commands()
+                .into_iter()
+                .filter(|(name, _, _)| needle.is_empty() || fuzzy_score(name, needle).is_some())
+                .map(|(name, description, takes_args)| Action::BuiltinCommand {
+                    name,
+                    description,
+                    takes_args,
+                })
+                .collect();
+            actions.extend(rank_actions(commands, &query));
+        }
         actions.sort_by_key(|left| std::cmp::Reverse(left.0));
         actions.into_iter().map(|(_, action)| action).collect()
     }
@@ -4068,20 +3825,12 @@ impl App {
             }
             UiMessage::Hydrated {
                 messages,
-                plan,
                 recovered,
             } => {
                 self.pending_hydration = false;
                 let (chat, tools) = ChatState::restore(&messages);
                 self.chat = chat;
                 self.tools = tools;
-                self.plan = PlanPane::new();
-                if let Some(plan) = plan {
-                    self.plan.set_plan(plan);
-                    self.plan.review = false;
-                    self.plan.running = false;
-                    self.plan.pending = false;
-                }
                 if let Some(recovered) = recovered {
                     self.chat.push_info(format!(
                         "Recovered interrupted session: {recovered} (press s to switch)"
@@ -4173,12 +3922,6 @@ impl App {
                 {
                     let _ = store.save_todos(&self.current_session, &todos);
                 }
-                if self.plan.pending {
-                    self.plan.pending = false;
-                }
-                if self.focus == Focus::Plan && !self.plan_visible() {
-                    self.focus_pane(Focus::Chat, false);
-                }
                 if self.status_text != "ready" {
                     self.status_text = "ready".to_string();
                 }
@@ -4186,30 +3929,6 @@ impl App {
                 if let Some(next) = self.queue.pop_front() {
                     self.input.set(next.text);
                     self.submit_input();
-                }
-            }
-            UiMessage::PlanFinished(outcome) => {
-                self.plan.finish();
-                let verification = match outcome.verified {
-                    Some(true) => " · verified",
-                    Some(false) => " · verification failed",
-                    None => "",
-                };
-                let summary = format!(
-                    "Plan: {} done, {} failed, {} skipped{verification}",
-                    outcome.done, outcome.failed, outcome.skipped
-                );
-                let failed = outcome.failed > 0 || outcome.verified == Some(false);
-                self.notify(
-                    summary,
-                    if failed {
-                        self.theme.palette.error
-                    } else {
-                        self.theme.palette.success
-                    },
-                );
-                if failed {
-                    self.focus_pane(Focus::Plan, false);
                 }
             }
         }
@@ -4356,72 +4075,21 @@ impl App {
 
     fn on_bus_event(&mut self, event: Event) {
         match event {
-            Event::Plan(plan) => {
-                let is_new = self
-                    .plan
-                    .plan
-                    .as_ref()
-                    .map(|current| current.title != plan.title || current.goal != plan.goal)
-                    .unwrap_or(true);
-                let title = plan.title.clone();
-                self.plan.set_plan(plan);
-                if is_new {
-                    self.focus_pane(Focus::Plan, false);
-                    self.status_text = "plan ready".to_string();
-                    self.chat.push_info(format!("Plan ready: {title}"));
-                    self.notify(
-                        "Plan ready — review, then Enter to execute",
-                        self.theme.palette.warning,
-                    );
-                }
-            }
-            Event::PlanStep {
-                index,
-                status,
-                description,
-            } => {
-                self.plan.update_step(index, status);
-                if let Some(store) = &self.store {
-                    let _ = store.update_task_status(&self.current_session, index, status);
-                }
-                if status == crate::agent::plan::StepStatus::Running {
-                    self.status_text = format!("plan step: {description}");
-                }
-            }
-            Event::PlanComplete {
-                done,
-                failed,
-                skipped,
-            } => {
-                self.plan.finish();
-                let summary =
-                    format!("Plan finished: {done} done, {failed} failed, {skipped} skipped");
-                self.chat.push_info(summary.clone());
-                self.notify(
-                    summary,
-                    if failed > 0 {
-                        self.theme.palette.error
-                    } else {
-                        self.theme.palette.success
-                    },
-                );
-                if failed > 0 {
-                    self.focus_pane(Focus::Plan, false);
-                }
-            }
             Event::Subagent {
+                id,
                 description,
                 state,
                 message,
             } => {
-                self.agents.update(description, state, message);
+                self.agents.update(description, state, message, id);
             }
             Event::SubagentTranscript {
+                id,
                 description,
                 lines,
                 path,
             } => {
-                self.agents.set_transcript(description, lines, path);
+                self.agents.set_transcript(id, description, lines, path);
             }
             Event::Status(text) => {
                 self.status_text = text;
@@ -4530,13 +4198,11 @@ impl App {
         let overlay = self.overlay.take();
         if let Some(overlay) = &overlay {
             match overlay {
-                Overlay::Help => self.render_help(frame),
+                Overlay::Help { scroll } => self.render_help(frame, *scroll),
                 Overlay::Palette(state) => self.render_palette(frame, state),
                 Overlay::Models(picker) => self.render_models(frame, picker),
                 Overlay::Tools(state) => self.render_tools(frame, state),
-                Overlay::PlanEdit(state) => self.render_plan_edit(frame, state),
                 Overlay::Settings(state) => self.render_settings(frame, state),
-                Overlay::Tasks(state) => self.render_tasks(frame, state),
                 Overlay::Permissions { text, scroll } => {
                     self.render_info(frame, "Permissions", text, *scroll)
                 }
@@ -4633,7 +4299,6 @@ impl App {
         self.layout = LayoutAreas {
             sessions,
             chat: chat_area,
-            plan: Rect::default(),
             todos: Rect::default(),
             agents: rail,
             input: Rect::default(),
@@ -4654,28 +4319,7 @@ impl App {
                 .lock()
                 .map(|todos| !todos.is_empty())
                 .unwrap_or(false);
-            if self.plan_visible() && has_todos {
-                let right = Layout::vertical([
-                    Constraint::Percentage(50),
-                    Constraint::Percentage(25),
-                    Constraint::Percentage(25),
-                ])
-                .split(rail);
-                self.layout.plan = right[0];
-                self.layout.todos = right[1];
-                self.layout.agents = right[2];
-                self.render_plan(frame, right[0]);
-                self.render_todos(frame, right[1]);
-                self.render_agents(frame, right[2]);
-            } else if self.plan_visible() {
-                let right =
-                    Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)])
-                        .split(rail);
-                self.layout.plan = right[0];
-                self.layout.agents = right[1];
-                self.render_plan(frame, right[0]);
-                self.render_agents(frame, right[1]);
-            } else if has_todos {
+            if has_todos {
                 let right =
                     Layout::vertical([Constraint::Percentage(62), Constraint::Percentage(38)])
                         .split(rail);
@@ -4688,6 +4332,14 @@ impl App {
             }
         }
         self.render_status(frame, outer[1]);
+    }
+
+    fn agent_label(&self) -> String {
+        if self.active_agent.is_empty() {
+            self.ui_mode.label().to_string()
+        } else {
+            self.active_agent.to_ascii_uppercase()
+        }
     }
 
     fn render_header(&mut self, frame: &mut Frame, area: Rect) {
@@ -4724,7 +4376,7 @@ impl App {
             format!("{} idle", glyphs.pending)
         };
         let mode = self.ui_mode;
-        let badge = format!("{} {} ", glyphs.running, mode.label());
+        let badge = format!("{} ", self.agent_label());
         let mut details = format!("{state}  {}", self.context_meter());
         let cost = self.estimated_cost();
         if cost > 0.0001 && area.width >= 70 {
@@ -4784,7 +4436,7 @@ impl App {
             (
                 "DIFF".to_string(),
                 self.theme.palette.accent,
-                "c chat · j/k hunk · a accept · x reject · ? help",
+                "c chat · j/k hunk · n/N next · a/A accept · r/R reject · ? help",
             )
         } else {
             let editor = if self.chat_insert { "insert" } else { "normal" };
@@ -4799,12 +4451,13 @@ impl App {
             } else {
                 "i insert · Tab plan/build · d diff · s sessions · ? help"
             };
-            (
-                format!("{} · {editor}", self.ui_mode.label()),
-                self.ui_mode.color(&self.theme),
-                hints,
-            )
+            (editor.to_string(), self.ui_mode.color(&self.theme), hints)
         };
+        let status_line = self
+            .status_line
+            .as_deref()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
         let (message, message_style) = if let Some(toast) = &self.toast {
             (
                 truncate_chars(&toast.text, area.width.saturating_sub(14) as usize),
@@ -4821,6 +4474,11 @@ impl App {
                 ),
                 Style::default().fg(palette.accent),
             )
+        } else if let Some(status_line) = status_line {
+            (
+                truncate_chars(status_line, area.width.saturating_sub(14) as usize),
+                Style::default().fg(palette.dim),
+            )
         } else {
             (
                 truncate_chars(hints, area.width.saturating_sub(14) as usize),
@@ -4835,18 +4493,6 @@ impl App {
             Span::styled(" ", Style::default()),
             Span::styled(message, message_style),
         ];
-        if self.busy {
-            spans.push(Span::styled(
-                format!(
-                    "  {} {}s ",
-                    self.spinner_glyph(),
-                    self.turn_started
-                        .map(|t| t.elapsed().as_secs())
-                        .unwrap_or(0)
-                ),
-                Style::default().fg(palette.accent),
-            ));
-        }
         if self.pending_hydration {
             spans.push(Span::styled(
                 "  restoring session… ",
@@ -4929,17 +4575,16 @@ impl App {
         let content = content_area(area, 100);
         self.layout.chat = content;
         self.layout.sessions = Rect::default();
-        self.layout.plan = Rect::default();
         self.layout.todos = Rect::default();
         self.layout.agents = Rect::default();
         self.layout.new_session = Rect::default();
         self.layout.status = Rect::default();
         if !self.chat.has_conversation() {
-            self.render_focus_welcome(frame, content);
+            self.render_welcome(frame, content, false);
             return;
         }
         let queue_height = if self.queue.is_empty() { 0 } else { 1 };
-        let input_height = self.composer_height(content.width.saturating_sub(2) as usize);
+        let input_height = self.composer_height(content.width.saturating_sub(2) as usize, false);
         let sections = Layout::vertical([
             Constraint::Length(queue_height),
             Constraint::Min(3),
@@ -4980,93 +4625,9 @@ impl App {
             if self.ui_mode == UiMode::Plan {
                 "Describe the task to plan…"
             } else {
-                "Ask anything, or /plan <task>…"
+                "Ask anything, or /agent plan…"
             },
-        );
-    }
-
-    fn render_focus_welcome(&mut self, frame: &mut Frame, area: Rect) {
-        let content = content_area(area, 100);
-        let queue_height = if self.queue.is_empty() { 0 } else { 1 };
-        let input_height = self.composer_height(content.width.saturating_sub(2) as usize);
-        let rows = Layout::vertical([
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(queue_height),
-            Constraint::Length(input_height),
-            Constraint::Fill(1),
-        ])
-        .split(content);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "palicode",
-                Style::default()
-                    .fg(self.theme.palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            )))
-            .alignment(ratatui::layout::Alignment::Center),
-            rows[1],
-        );
-        let caption = format!(
-            "{} · {} · {}",
-            self.provider,
-            self.model,
-            truncate_chars(&self.ctx.cwd.display().to_string(), 60)
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate_chars(&caption, content.width as usize),
-                self.theme.dim(),
-            )))
-            .alignment(ratatui::layout::Alignment::Center),
-            rows[2],
-        );
-        let verify = detected_verify(&self.ctx.cwd)
-            .map(|command| format!(" · verify: {command}"))
-            .unwrap_or_default();
-        let onboarding = if self.config_path.is_file() {
-            format!(
-                "Shift+Tab or Ctrl+P: {} · /plan <task> · @ files · ? help{verify}",
-                if self.ui_mode == UiMode::Plan {
-                    "switch to BUILD"
-                } else {
-                    "switch to PLAN"
-                }
-            )
-        } else {
-            format!("No config yet · F2 settings to connect a provider · /plan <task>{verify}")
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate_chars(&onboarding, content.width as usize),
-                self.theme.faint(),
-            )))
-            .alignment(ratatui::layout::Alignment::Center),
-            rows[3],
-        );
-        if queue_height > 0 {
-            self.render_queue_chip(frame, rows[4]);
-        }
-        self.layout.input = rows[5];
-        self.render_composer(
-            frame,
-            rows[5],
-            self.focus == Focus::Chat && self.chat_insert,
-            if self.ui_mode == UiMode::Plan {
-                "Describe the task to plan…"
-            } else {
-                "Ask palicode…  (/plan <task>)"
-            },
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "! shell · @ files · Ctrl+K commands · ? help",
-                self.theme.faint(),
-            )))
-            .alignment(ratatui::layout::Alignment::Center),
-            rows[6],
+            false,
         );
     }
 
@@ -5103,10 +4664,78 @@ impl App {
         );
     }
 
-    fn render_composer(&mut self, frame: &mut Frame, area: Rect, focused: bool, placeholder: &str) {
+    fn render_composer(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        focused: bool,
+        placeholder: &str,
+        boxed: bool,
+    ) {
         if area.width < 4 || area.height == 0 {
             return;
         }
+        if boxed {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if focused {
+                    self.theme.palette.border_focus
+                } else {
+                    self.theme.palette.border
+                }))
+                .style(Style::default().bg(self.theme.palette.input_bg))
+                .title(Span::styled(
+                    " Message ",
+                    Style::default().fg(if focused {
+                        self.theme.palette.accent
+                    } else {
+                        self.theme.palette.dim
+                    }),
+                ));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+
+            let width = inner.width.saturating_sub(1).max(1) as usize;
+            let (lines, cursor_line, cursor_col) = self.input_layout(width);
+            if self.input.is_empty() {
+                let placeholder = if self.chat_insert {
+                    placeholder
+                } else {
+                    "i or Enter to type · Ctrl+K for commands"
+                };
+                frame.render_widget(
+                    Paragraph::new(truncate_chars(placeholder, inner.width as usize))
+                        .style(self.theme.dim()),
+                    inner,
+                );
+                if focused && self.chat_insert {
+                    frame.set_cursor_position(Position::new(inner.x, inner.y));
+                }
+            } else {
+                let height = inner.height as usize;
+                let start = cursor_line.saturating_sub(height.saturating_sub(1));
+                let visible: Vec<Line> = lines
+                    .iter()
+                    .skip(start)
+                    .take(height)
+                    .map(|line| Line::from(Span::styled(line.clone(), self.theme.text())))
+                    .collect();
+                frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+                if focused && self.chat_insert {
+                    let x = inner.x + cursor_col.min(width.saturating_sub(1)) as u16;
+                    let y = inner.y + cursor_line.saturating_sub(start) as u16;
+                    frame.set_cursor_position(Position::new(
+                        x.min(inner.right().saturating_sub(1)),
+                        y.min(inner.bottom().saturating_sub(1)),
+                    ));
+                }
+            }
+            return;
+        }
+
         let width = area.width.saturating_sub(2) as usize;
         let (lines, cursor_line, cursor_col) = self.input_layout(width.max(1));
         let empty = self.input.is_empty();
@@ -5290,7 +4919,7 @@ impl App {
         let popup = popup_rect(frame.area(), 72, 78);
         let inner = popup_block(frame, popup, "Rail", &self.theme);
         let sections = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
-        let tabs = ["Plan", "Tasks", "Agents", "Diff"];
+        let tabs = ["Agents", "Todos"];
         let mut spans = Vec::new();
         for (index, tab) in tabs.iter().enumerate() {
             let style = if index == state.tab {
@@ -5305,15 +4934,8 @@ impl App {
         spans.push(Span::styled("  [ ] switch", self.theme.faint()));
         frame.render_widget(Paragraph::new(Line::from(spans)), sections[0]);
         match state.tab {
-            0 => self.render_plan(frame, sections[1]),
-            1 => self.render_todos(frame, sections[1]),
-            2 => self.render_agents(frame, sections[1]),
-            _ => self.render_info(
-                frame,
-                "Diff",
-                "Press d to open the full diff pane, or c to return to chat.",
-                0,
-            ),
+            0 => self.render_agents(frame, sections[1]),
+            _ => self.render_todos(frame, sections[1]),
         }
     }
 
@@ -5445,11 +5067,11 @@ impl App {
 
     fn render_main_chat(&mut self, frame: &mut Frame, area: Rect) {
         if !self.chat.has_conversation() && self.main_view == MainView::Chat {
-            self.render_welcome(frame, area);
+            self.render_welcome(frame, area, true);
             return;
         }
 
-        let input_height = self.input_height(area.width.saturating_sub(2) as usize);
+        let input_height = self.composer_height(area.width.saturating_sub(2) as usize, true);
         let queue_height = if self.queue.is_empty() { 0 } else { 1 };
         let sections = Layout::vertical([
             Constraint::Length(queue_height),
@@ -5463,14 +5085,15 @@ impl App {
         }
         self.layout.input = sections[3];
         let focused = self.focus == Focus::Chat;
+        let agent = self.agent_label();
         let title = if focused && self.chat_insert {
-            format!("Chat · {} · INSERT", self.ui_mode.label())
+            format!("Chat · {agent} · INSERT")
         } else if focused {
-            format!("Chat · {} · NORMAL", self.ui_mode.label())
+            format!("Chat · {agent} · NORMAL")
         } else if self.diff.files.is_empty() {
-            format!("Chat · {}", self.ui_mode.label())
+            format!("Chat · {agent}")
         } else {
-            "Chat · d: diff".to_string()
+            format!("Chat · {agent} · d: diff")
         };
         let inner = pane(frame, sections[1], &title, focused, &self.theme);
         self.chat.viewport_height = inner.height;
@@ -5493,23 +5116,31 @@ impl App {
             Paragraph::new(Text::from(visible)).style(self.theme.text()),
             inner,
         );
-        self.render_input(
+        self.render_composer(
             frame,
             sections[3],
             focused && self.chat_insert,
-            "Ask anything, or /plan <task>…",
+            "Ask anything, or /agent plan…",
+            true,
         );
         self.render_input_meta(frame, sections[2]);
     }
 
-    fn render_welcome(&mut self, frame: &mut Frame, area: Rect) {
-        let input_height = self.input_height((area.width as usize * 64 / 100).saturating_sub(2));
+    fn render_welcome(&mut self, frame: &mut Frame, area: Rect, boxed: bool) {
+        let centered_width = if boxed {
+            (area.width as usize * 64 / 100).max(1)
+        } else {
+            area.width as usize
+        };
+        let input_height = self.composer_height(centered_width.saturating_sub(2), boxed);
         let queue_height = if self.queue.is_empty() { 0 } else { 1 };
+        let meta_height = if boxed { 2 } else { 0 };
         let rows = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Length(queue_height),
-            Constraint::Length(2),
+            Constraint::Length(meta_height),
             Constraint::Length(input_height),
             Constraint::Fill(1),
         ])
@@ -5525,29 +5156,61 @@ impl App {
             .alignment(ratatui::layout::Alignment::Center),
             rows[1],
         );
-        if queue_height > 0 {
-            self.render_queue_chip(frame, rows[2]);
-        }
-        let centered = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Percentage(64),
-            Constraint::Fill(1),
-        ])
-        .split(rows[4]);
-        let meta = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Percentage(64),
-            Constraint::Fill(1),
-        ])
-        .split(rows[3]);
-        self.layout.input = centered[1];
-        self.render_input(
-            frame,
-            centered[1],
-            self.focus == Focus::Chat && self.chat_insert,
-            "Ask palicode…  (/plan <task>)",
+
+        let verify = detected_verify(&self.ctx.cwd)
+            .map(|command| format!(" · verify: {command}"))
+            .unwrap_or_default();
+        let caption = format!(
+            "{} · {} · {}{verify}",
+            self.provider,
+            self.model,
+            truncate_chars(&self.ctx.cwd.display().to_string(), 60)
         );
-        self.render_input_meta(frame, meta[1]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&caption, area.width as usize),
+                self.theme.dim(),
+            )))
+            .alignment(ratatui::layout::Alignment::Center),
+            rows[2],
+        );
+
+        if queue_height > 0 {
+            self.render_queue_chip(frame, rows[3]);
+        }
+
+        let (composer_area, meta_area) = if boxed {
+            let centered = Layout::horizontal([
+                Constraint::Fill(1),
+                Constraint::Percentage(64),
+                Constraint::Fill(1),
+            ])
+            .split(rows[5]);
+            let meta = Layout::horizontal([
+                Constraint::Fill(1),
+                Constraint::Percentage(64),
+                Constraint::Fill(1),
+            ])
+            .split(rows[4]);
+            (centered[1], Some(meta[1]))
+        } else {
+            (rows[5], None)
+        };
+        self.layout.input = composer_area;
+        self.render_composer(
+            frame,
+            composer_area,
+            self.focus == Focus::Chat && self.chat_insert,
+            if self.ui_mode == UiMode::Plan {
+                "Describe the task to plan…"
+            } else {
+                "Ask palicode…  (/agent plan)"
+            },
+            boxed,
+        );
+        if let Some(meta) = meta_area {
+            self.render_input_meta(frame, meta);
+        }
     }
 
     /// Added/removed line counts across the diff pane.
@@ -5656,14 +5319,14 @@ impl App {
         );
     }
 
-    fn input_height(&self, width: usize) -> u16 {
+    fn composer_height(&self, width: usize, boxed: bool) -> u16 {
         let (lines, _, _) = self.input_layout(width.max(1));
-        (lines.len() as u16 + 2).clamp(3, 14)
-    }
-
-    fn composer_height(&self, width: usize) -> u16 {
-        let (lines, _, _) = self.input_layout(width.max(1));
-        (lines.len() as u16 + 1).clamp(1, 12)
+        let height = lines.len() as u16 + if boxed { 2 } else { 1 };
+        if boxed {
+            height.clamp(3, 14)
+        } else {
+            height.clamp(1, 12)
+        }
     }
 
     fn input_layout(&self, width: usize) -> (Vec<String>, usize, usize) {
@@ -5698,93 +5361,21 @@ impl App {
         (visual, cursor.0, cursor.1)
     }
 
-    fn render_input(&mut self, frame: &mut Frame, area: Rect, focused: bool, placeholder: &str) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(if focused {
-                self.theme.palette.border_focus
-            } else {
-                self.theme.palette.border
-            }))
-            .style(Style::default().bg(self.theme.palette.input_bg))
-            .title(Span::styled(
-                " Message ",
-                Style::default().fg(if focused {
-                    self.theme.palette.accent
-                } else {
-                    self.theme.palette.dim
-                }),
-            ));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-
-        let width = inner.width.saturating_sub(1).max(1) as usize;
-        let (lines, cursor_line, cursor_col) = self.input_layout(width);
-        if self.input.is_empty() {
-            let placeholder = if self.chat_insert {
-                placeholder
-            } else {
-                "i or Enter to type · Ctrl+K for commands"
-            };
-            frame.render_widget(
-                Paragraph::new(truncate_chars(placeholder, inner.width as usize))
-                    .style(self.theme.dim()),
-                inner,
-            );
-            if focused && self.chat_insert {
-                frame.set_cursor_position(Position::new(inner.x, inner.y));
-            }
-        } else {
-            let height = inner.height as usize;
-            let start = cursor_line.saturating_sub(height.saturating_sub(1));
-            let visible: Vec<Line> = lines
-                .iter()
-                .skip(start)
-                .take(height)
-                .map(|line| Line::from(Span::styled(line.clone(), self.theme.text())))
-                .collect();
-            frame.render_widget(Paragraph::new(Text::from(visible)), inner);
-            if focused && self.chat_insert {
-                let x = inner.x + cursor_col.min(width.saturating_sub(1)) as u16;
-                let y = inner.y + cursor_line.saturating_sub(start) as u16;
-                frame.set_cursor_position(Position::new(
-                    x.min(inner.right().saturating_sub(1)),
-                    y.min(inner.bottom().saturating_sub(1)),
-                ));
-            }
-        }
-    }
-
-    fn render_plan(&mut self, frame: &mut Frame, area: Rect) {
-        let focused = self.focus == Focus::Plan;
-        let inner = pane(frame, area, "Plan", focused, &self.theme);
-        let sections = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-        let lines = self.plan.build_lines(sections[0].width.max(1), &self.theme);
-        self.plan.viewport_height = sections[0].height;
-        self.plan.ensure_cursor_visible(sections[0].height);
-        frame.render_widget(
-            Paragraph::new(Text::from(lines))
-                .style(self.theme.text())
-                .scroll((self.plan.scroll, 0)),
-            sections[0],
-        );
-        frame.render_widget(
-            Paragraph::new(self.plan.hint(&self.theme)).style(self.theme.dim()),
-            sections[1],
-        );
-    }
-
     fn render_todos(&mut self, frame: &mut Frame, area: Rect) {
         let inner = pane(frame, area, "Todos", false, &self.theme);
-        let todos = self
-            .ctx
-            .todos
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+        // The todo list rarely changes; only clone it when the contents differ
+        // from the last snapshot instead of cloning under the mutex every frame.
+        let changed = match self.ctx.todos.lock() {
+            Ok(guard) => !self.todos_cached || *guard != self.todos_cache,
+            Err(_) => false,
+        };
+        if changed {
+            if let Ok(guard) = self.ctx.todos.lock() {
+                self.todos_cache = guard.clone();
+            }
+            self.todos_cached = true;
+        }
+        let todos = &self.todos_cache;
         let lines = if todos.is_empty() {
             vec![Line::from(Span::styled(
                 "No todos yet. Ask the agent to plan multi-step work.",
@@ -5799,7 +5390,7 @@ impl App {
                 format!("{done}/{} done", todos.len()),
                 self.theme.dim(),
             ))];
-            for todo in &todos {
+            for todo in todos {
                 let color = match todo.status.as_str() {
                     "completed" => self.theme.palette.success,
                     "in_progress" => self.theme.palette.accent,
@@ -5869,68 +5460,19 @@ impl App {
     }
 
     fn render_status(&mut self, frame: &mut Frame, area: Rect) {
+        if area.height == 0 {
+            return;
+        }
         let palette = self.theme.palette;
         frame.render_widget(
             Block::default().style(Style::default().bg(palette.status_bg)),
             area,
         );
 
-        let focus = if self.focus == Focus::Chat {
-            if self.chat_insert {
-                format!("{}·INSERT", self.ui_mode.label())
-            } else {
-                self.ui_mode.label().to_string()
-            }
-        } else {
-            match self.focus {
-                Focus::Sessions => "SESSIONS".to_string(),
-                Focus::Plan => "PLAN".to_string(),
-                Focus::Diff => "DIFF".to_string(),
-                Focus::Agents => "AGENTS".to_string(),
-                Focus::Chat => "CHAT".to_string(),
-            }
-        };
-
-        let mut spans = vec![Span::styled(
-            format!(" {focus} "),
-            Style::default()
-                .bg(palette.accent)
-                .fg(palette.bg)
-                .add_modifier(Modifier::BOLD),
-        )];
-        spans.push(Span::styled(
-            format!(
-                "· {} · {} ",
-                self.active_agent,
-                truncate_chars(&self.current_session_title(), 24)
-            ),
-            Style::default().fg(palette.dim),
-        ));
-
-        if let Some(plan) = &self.plan.plan {
-            let done = plan
-                .steps
-                .iter()
-                .filter(|step| step.status == crate::agent::plan::StepStatus::Done)
-                .count();
-            spans.push(Span::styled(
-                format!("· plan {done}/{} ", plan.steps.len()),
-                Style::default().fg(palette.dim),
-            ));
-        }
-        if let Ok(todos) = self.ctx.todos.lock()
-            && !todos.is_empty()
-        {
-            let done = todos
-                .iter()
-                .filter(|todo| todo.status == "completed")
-                .count();
-            spans.push(Span::styled(
-                format!("· todos {done}/{} ", todos.len()),
-                Style::default().fg(palette.dim),
-            ));
-        }
-
+        // Panes already show the mode in the chat title, the cwd in the
+        // sidebar, and token/cost under the composer: keep this bar to the
+        // live busy/status message only.
+        let mut spans = Vec::new();
         if self.approval.is_some() {
             spans.push(Span::styled(
                 " APPROVAL REQUIRED ",
@@ -5938,34 +5480,35 @@ impl App {
             ));
         } else if self.busy {
             spans.push(Span::styled(
-                format!("{} ", self.spinner_glyph()),
+                format!(
+                    " {} {} ",
+                    self.spinner_glyph(),
+                    self.turn_started
+                        .map(|started| started.elapsed().as_secs())
+                        .unwrap_or(0)
+                ),
                 Style::default().fg(palette.accent),
             ));
-            if let Some(started) = self.turn_started {
-                spans.push(Span::styled(
-                    format!("{}s ", started.elapsed().as_secs()),
-                    Style::default().fg(palette.dim),
-                ));
-            }
         }
 
         let (message, message_color) = if let Some(toast) = &self.toast {
-            (toast.text.clone(), toast.color)
+            (toast.text.as_str(), toast.color)
         } else {
-            (self.status_text.clone(), palette.dim)
+            (self.status_text.as_str(), palette.dim)
         };
-        spans.push(Span::styled(message, Style::default().fg(message_color)));
-        spans.push(Span::styled(
-            "  · Ctrl+K palette · F2 settings · ? help ",
-            Style::default().fg(palette.dim),
-        ));
-        spans.push(Span::styled(
-            format!(
-                "· {} ",
-                truncate_chars(&self.ctx.cwd.display().to_string(), 28)
-            ),
-            Style::default().fg(palette.dim),
-        ));
+        let message = message.trim();
+        if !message.is_empty() && !(message == "ready" && spans.is_empty()) {
+            if !spans.is_empty() {
+                spans.push(Span::styled("· ", Style::default().fg(palette.dim)));
+            }
+            spans.push(Span::styled(
+                truncate_chars(message, area.width.saturating_sub(3) as usize),
+                Style::default().fg(message_color),
+            ));
+        }
+        if spans.is_empty() {
+            spans.push(Span::styled(" idle ", Style::default().fg(palette.dim)));
+        }
 
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(palette.status_bg)),
@@ -5983,7 +5526,7 @@ impl App {
         frame.render_widget(paragraph, inner);
     }
 
-    fn render_help(&self, frame: &mut Frame) {
+    fn render_help(&self, frame: &mut Frame, scroll: u16) {
         let popup = popup_rect(frame.area(), 75, 80);
         let inner = popup_block(frame, popup, "Help", &self.theme);
         let credentials_path = credentials::path()
@@ -6012,7 +5555,7 @@ impl App {
         let text = vec![
             help_line(
                 "Global",
-                "Ctrl+K palette · Ctrl+B sessions · Ctrl+E rail · Ctrl+O tools · Shift+Tab/Ctrl+P plan/build · Ctrl+C interrupt/quit · F1 help · F2 settings · F12 perf",
+                "Ctrl+K palette · Ctrl+B sessions · Ctrl+E rail · Ctrl+O tools · Shift+Tab/Ctrl+P plan/build · Ctrl+C interrupt/quit · F1 help · F2 API key · F12 perf",
                 &self.theme,
             ),
             help_line(
@@ -6026,39 +5569,29 @@ impl App {
                 &self.theme,
             ),
             help_line(
-                "Tasks",
-                "T list persisted plan tasks · Enter jump to step",
-                &self.theme,
-            ),
-            help_line(
-                "Plan",
-                "j/k select · space approve · a/n all/none · e edit · r reorder · d delete · Enter execute",
-                &self.theme,
-            ),
-            help_line(
                 "Diff",
                 "j/k hunk · h/l file · a/A accept · r/R reject · n/N pending · C commit when reviewed · u unified/split",
                 &self.theme,
             ),
             help_line(
                 "Agents",
-                "j/k select · live read-only subagent status",
+                "j/k select · live subagent status · worktree agents may mutate their copy",
                 &self.theme,
             ),
             help_line(
                 "Chat commands",
-                "/plan · /agent [name|next|prev] · /rename <title> · /mode · /effort · /cost · /todos · /fork · /share · /undo · /redo · /rewind · /init · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
+                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /cost · /todos · /fork · /share · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
                 &self.theme,
             ),
             help_line(
-                "Settings",
+                "API key",
                 "F2 OpenCode API key · stored in credentials.toml with mode 0600",
                 &self.theme,
             ),
             help_line("Config", &config_hint, &self.theme),
             Line::from(""),
             Line::from(Span::styled(
-                "Mouse: click to focus panes; wheel scrolls chat / plan / diff / agents / pickers. Shift+drag for native selection.",
+                "Mouse: click to focus panes; wheel scrolls chat / diff / agents / pickers. Shift+drag for native selection.",
                 self.theme.dim(),
             )),
             Line::from(Span::styled("Esc or ? closes this help.", self.theme.dim())),
@@ -6066,6 +5599,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(Text::from(text))
                 .style(self.theme.text())
+                .scroll((scroll, 0))
                 .wrap(Wrap { trim: false }),
             inner,
         );
@@ -6183,7 +5717,7 @@ impl App {
                 Span::styled("> ", Style::default().fg(self.theme.palette.accent)),
                 Span::styled(
                     if visible.is_empty() {
-                        "type to filter…".to_string()
+                        "type to filter, or / for commands…".to_string()
                     } else {
                         visible
                     },
@@ -6419,39 +5953,9 @@ impl App {
         );
     }
 
-    fn render_plan_edit(&self, frame: &mut Frame, state: &PlanEditState) {
-        let popup = popup_rect(frame.area(), 70, 26);
-        let title = format!("Edit step {}", state.index + 1);
-        let inner = popup_block(frame, popup, &title, &self.theme);
-        let sections = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(inner);
-        let (visible, cursor_col) = state
-            .input
-            .window(sections[0].width.saturating_sub(1) as usize);
-        frame.render_widget(
-            Paragraph::new(visible).style(self.theme.text()),
-            sections[0],
-        );
-        frame.set_cursor_position(Position::new(
-            (sections[0].x + cursor_col as u16).min(sections[0].right().saturating_sub(1)),
-            sections[0].y,
-        ));
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Enter save · Esc cancel",
-                self.theme.dim(),
-            ))),
-            sections[2],
-        );
-    }
-
     fn render_settings(&self, frame: &mut Frame, state: &SettingsState) {
         let popup = popup_rect(frame.area(), 76, 44);
-        let inner = popup_block(frame, popup, "Settings", &self.theme);
+        let inner = popup_block(frame, popup, "API key", &self.theme);
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -6542,56 +6046,6 @@ impl App {
         );
     }
 
-    fn render_tasks(&self, frame: &mut Frame, state: &TaskListState) {
-        let popup = popup_rect(frame.area(), 72, 64);
-        let inner = popup_block(frame, popup, "Tasks", &self.theme);
-        let sections = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-        let height = sections[0].height as usize;
-        let offset = state.selected.saturating_sub(height.saturating_sub(1));
-        let mut lines = Vec::new();
-        for (index, task) in state.tasks.iter().enumerate().skip(offset).take(height) {
-            let selected = index == state.selected;
-            let style = if selected {
-                Style::default()
-                    .bg(self.theme.palette.selection_bg)
-                    .fg(self.theme.palette.fg)
-            } else {
-                self.theme.text()
-            };
-            let icon = match task.status.as_str() {
-                "done" => self.theme.glyphs.ok,
-                "failed" => self.theme.glyphs.fail,
-                "running" => self.theme.glyphs.fold_closed,
-                "skipped" => "-",
-                _ => "·",
-            };
-            let deps = if task.depends_on.is_empty() {
-                String::new()
-            } else {
-                format!("  ({} deps)", task.depends_on.len())
-            };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    " {icon} {:>2}. {}{deps}",
-                    task.index + 1,
-                    truncate_chars(&task.title, sections[0].width.saturating_sub(12) as usize)
-                ),
-                style,
-            )));
-        }
-        if lines.is_empty() {
-            lines.push(Line::from(Span::styled("No tasks", self.theme.dim())));
-        }
-        frame.render_widget(Paragraph::new(Text::from(lines)), sections[0]);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Enter jump to task · j/k select · Esc close",
-                self.theme.dim(),
-            ))),
-            sections[1],
-        );
-    }
-
     fn render_approval(&self, frame: &mut Frame) {
         let Some(approval) = &self.approval else {
             return;
@@ -6625,12 +6079,6 @@ impl App {
                 ),
             ]),
         ];
-        if let Some(step) = request.plan_step {
-            lines.push(Line::from(vec![
-                Span::styled("plan step: ", self.theme.dim()),
-                Span::styled(step.to_string(), self.theme.text()),
-            ]));
-        }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("arguments:", self.theme.dim())));
         let pretty = serde_json::to_string_pretty(&request.arguments)
@@ -6899,6 +6347,16 @@ fn filter_mentions(files: &[String], query: &str) -> Vec<String> {
         .collect()
 }
 
+fn rank_actions(actions: Vec<Action>, query: &str) -> Vec<(i32, Action)> {
+    actions
+        .into_iter()
+        .filter_map(|action| {
+            let label = action.label().to_ascii_lowercase();
+            fuzzy_score(&label, query).map(|score| (score, action))
+        })
+        .collect()
+}
+
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
@@ -7017,7 +6475,11 @@ fn wrap_input_line(line: &str, width: usize) -> Vec<String> {
 
 fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
     vec![
-        ("plan", "Create an editable plan, then execute it", true),
+        (
+            "agent",
+            "Switch primary agent (build, plan, or custom)",
+            true,
+        ),
         ("init", "Analyze the repo and write PALICODE.md", false),
         ("memory", "Show, merge, or dismiss project memory", false),
         ("context", "Show the context-window meter", false),
@@ -7031,17 +6493,27 @@ fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
         ("mode", "Show or set the approval mode", true),
         ("effort", "Show or set reasoning effort (or default)", true),
         ("model", "Switch model", false),
-        ("provider", "List or switch provider", true),
+        ("settings", "Save an OpenCode API key", false),
         ("permissions", "Show effective permission rules", false),
+        (
+            "trust",
+            "Trust this project so its config and rules load",
+            false,
+        ),
         ("theme", "List or set a theme", true),
-        ("tools", "List available tools", false),
-        ("system", "Show or replace the system prompt", true),
         ("clear", "Clear conversation history", false),
-        ("history", "Show message count", false),
-        ("cwd", "Show the workspace directory", false),
         ("copy", "Copy the transcript with OSC 52", false),
         ("export", "Write the transcript to a file", true),
         ("search", "Search the transcript", true),
+        ("rename", "Rename the current session", true),
+        ("compact", "Compact older context", true),
+        ("continue", "Ask the model to continue the last turn", false),
+        ("hooks", "Show configured hooks", false),
+        ("commands", "List custom commands", false),
+        ("skills", "List available skills", false),
+        ("agents", "List primary agents and subagents", false),
+        ("processes", "Show running background processes", false),
+        ("reload", "Reload commands, skills, and config", false),
         ("help", "Show keybindings and commands", false),
         ("quit", "Exit palicode", false),
     ]
@@ -7073,7 +6545,6 @@ fn format_tokens(tokens: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::plan::{Plan, PlanStep, Risk, StepStatus};
     use crate::ui::chat::ChatItem;
     use ratatui::backend::TestBackend;
     use tempfile::tempdir;
@@ -7188,7 +6659,8 @@ mod tests {
         assert!(text.contains("hello focus"), "{text}");
         assert!(text.contains("›"), "{text}");
         assert!(text.contains("BUILD"), "{text}");
-        assert!(text.contains("BUILD · insert"), "{text}");
+        assert!(text.contains("insert"), "{text}");
+        assert!(!text.contains("BUILD · insert"), "{text}");
         assert_eq!(app.layout.sessions, Rect::default());
         assert!(app.layout.input.width > 0);
     }
@@ -7230,6 +6702,38 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
         assert!(matches!(app.overlay, Some(Overlay::Rail(_))));
         terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    #[test]
+    fn escaping_focus_diff_restores_chat_focus() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.main_view = MainView::Diff;
+        app.focus = Focus::Diff;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.main_view, MainView::Chat);
+        assert_eq!(app.focus, Focus::Chat);
+
+        // The composer accepts typing again.
+        app.chat_insert = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.input.value(), "x");
+    }
+
+    #[test]
+    fn focus_diff_help_and_quit_stay_reachable() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.main_view = MainView::Diff;
+        app.focus = Focus::Diff;
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
+
+        app.overlay = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
     }
 
     #[test]
@@ -7309,95 +6813,7 @@ mod tests {
         let (mut app, _rx) = test_app(dir.path());
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
-
-        let mut plan = Plan {
-            title: "Test plan".to_string(),
-            goal: "Do the task".to_string(),
-            steps: vec![PlanStep {
-                description: "First step".to_string(),
-                files: vec!["src/main.rs".to_string()],
-                risk: Risk::Low,
-                status: StepStatus::Pending,
-            }],
-            notes: None,
-        };
-        app.on_bus_event(Event::Plan(plan.clone()));
-        plan.steps[0].status = StepStatus::Done;
-        app.on_bus_event(Event::Plan(plan));
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert!(app.plan.review || !app.plan.running);
-    }
-
-    #[test]
-    fn tasks_overlay_lists_persisted_plan_tasks() {
-        let dir = tempdir().unwrap();
-        let store = StateStore::open_at(&dir.path().join("state.db")).unwrap();
-        let now = now_epoch();
-        store
-            .insert_session(&SessionRecord {
-                id: "default".to_string(),
-                title: "Task session".to_string(),
-                provider: "ollama".to_string(),
-                model: "qwen3.5:9b".to_string(),
-                cwd: dir.path().display().to_string(),
-                status: SESSION_ACTIVE.to_string(),
-                turns: 0,
-                created_at: now,
-                updated_at: now,
-            })
-            .unwrap();
-        let plan = Plan {
-            title: "Task plan".to_string(),
-            goal: "Do tasks".to_string(),
-            steps: vec![
-                PlanStep {
-                    description: "First task".to_string(),
-                    files: Vec::new(),
-                    risk: Risk::Low,
-                    status: StepStatus::Pending,
-                },
-                PlanStep {
-                    description: "Second task".to_string(),
-                    files: Vec::new(),
-                    risk: Risk::Medium,
-                    status: StepStatus::Pending,
-                },
-            ],
-            notes: None,
-        };
-        store.save_plan("default", &plan).unwrap();
-
-        let config = Config::default();
-        let ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
-        let bootstrap = Bootstrap {
-            session_id: "default".to_string(),
-            sessions: store
-                .list_sessions_for_cwd(&dir.path().display().to_string())
-                .unwrap(),
-            messages: Vec::new(),
-            chat: ChatState::new(),
-            tools: Vec::new(),
-            plan: Some(plan),
-            recovered: None,
-        };
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let (_ui_tx, ui_rx) = mpsc::unbounded_channel();
-        let mut app = App::new(
-            config,
-            dir.path().join("config.toml"),
-            ctx,
-            "ollama".to_string(),
-            "qwen3.5:9b".to_string(),
-            Some(store),
-            bootstrap,
-            tx,
-            ui_rx,
-        );
-        app.open_tasks();
-        match &app.overlay {
-            Some(Overlay::Tasks(state)) => assert_eq!(state.tasks.len(), 2),
-            _ => panic!("expected tasks overlay"),
-        }
+        assert!(app.layout.chat.height > 0);
     }
 
     #[test]
@@ -7648,7 +7064,6 @@ mod tests {
                 Message::user("hello"),
                 Message::assistant(Some("hi".to_string()), Vec::new()),
             ],
-            plan: None,
             recovered: None,
         });
         assert!(!app.pending_hydration);
@@ -7733,6 +7148,46 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_g_cycles_to_the_next_primary_agent() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.chat_insert = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "plan"));
+    }
+
+    #[test]
+    fn header_and_chat_title_show_the_active_agent_name() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.active_agent = "reviewer".to_string();
+        app.chat.push_user("hello reviewer");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("REVIEWER"), "{text}");
+        assert!(!text.contains("BUILD"), "{text}");
+
+        app.config.tui.layout = crate::config::LayoutMode::Panes;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Chat · REVIEWER · INSERT"), "{text}");
+    }
+
+    #[test]
+    fn agent_label_falls_back_to_ui_mode_when_active_agent_is_empty() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.active_agent = String::new();
+        app.ui_mode = UiMode::Plan;
+        assert_eq!(app.agent_label(), "PLAN");
+        app.ui_mode = UiMode::Build;
+        assert_eq!(app.agent_label(), "BUILD");
+    }
+
+    #[test]
     fn agent_command_lists_and_switches() {
         let dir = tempdir().unwrap();
         let (mut app, mut rx) = test_app(dir.path());
@@ -7777,29 +7232,12 @@ mod tests {
     }
 
     #[test]
-    fn slash_plan_opens_plan_mode() {
-        let dir = tempdir().unwrap();
-        let (mut app, mut rx) = test_app(dir.path());
-        for ch in "/plan create x".chars() {
-            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.plan.pending);
-        assert_eq!(app.ui_mode, UiMode::Plan);
-        assert!(matches!(rx.try_recv(), Ok(AgentCommand::SetAgent(name)) if name == "plan"));
-        match rx.try_recv() {
-            Ok(AgentCommand::GeneratePlan(task)) => assert_eq!(task, "create x"),
-            _ => panic!("expected GeneratePlan command"),
-        }
-    }
-
-    #[test]
     fn typing_slash_opens_filtered_command_picker() {
         let dir = tempdir().unwrap();
         let (mut app, _rx) = test_app(dir.path());
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         assert!(matches!(app.overlay, Some(Overlay::Commands(_))));
-        for ch in "pl".chars() {
+        for ch in "ag".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let Some(Overlay::Commands(state)) = &app.overlay else {
@@ -7809,25 +7247,85 @@ mod tests {
             state
                 .entries
                 .iter()
-                .any(|entry| entry.insert.starts_with("/plan"))
+                .any(|entry| entry.insert.starts_with("/agent"))
         );
         assert!(
             state
                 .entries
                 .iter()
-                .all(|entry| entry.insert.contains("pl"))
+                .all(|entry| entry.insert.contains("ag"))
         );
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-        assert!(app.input.value().starts_with("/plan "));
+        assert!(app.input.value().starts_with("/agent "));
+    }
+
+    #[test]
+    fn palette_slash_query_lists_and_runs_builtin_commands() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.open_palette();
+        for ch in "/help".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let actions = app.filtered_actions("/help");
+        assert!(
+            actions.iter().any(|action| action.label() == "/help"),
+            "slash commands should be searchable in the palette: {actions:?}"
+        );
+        assert!(
+            app.filtered_actions("rename")
+                .iter()
+                .any(|action| action.label() == "/rename"),
+            "commands with no matching app action should still appear"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
+    }
+
+    #[test]
+    fn palette_keeps_insert_mode_for_slash_command_arguments() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.open_palette();
+        for ch in "/rename".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.input.value(), "/rename ");
+        assert!(app.chat_insert);
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.input.value(), "/rename x");
+    }
+
+    #[test]
+    fn palette_custom_command_keeps_insert_mode_after_selection() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/commands")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/commands/deploy.md"),
+            "---\ndescription: Deploy\n---\nDeploy $ARGUMENTS",
+        )
+        .unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.open_palette();
+        for ch in "deploy".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input.value(), "/deploy ");
+        assert!(app.chat_insert);
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(app.input.value(), "/deploy s");
     }
 
     #[test]
     fn input_height_grows_for_wrapped_prompt_text() {
         let dir = tempdir().unwrap();
         let (mut app, _rx) = test_app(dir.path());
-        let short = app.input_height(40);
+        let short = app.composer_height(40, true);
         app.input.set("x".repeat(200));
-        let long = app.input_height(40);
+        let long = app.composer_height(40, true);
         assert!(long > short, "short={short} long={long}");
         assert!(long <= 14);
         let (lines, cursor_line, cursor_col) = app.input_layout(20);
@@ -7960,5 +7458,296 @@ mod tests {
         assert_eq!(format_tokens(12), "12");
         assert_eq!(format_tokens(1_500), "1.5k");
         assert_eq!(format_tokens(2_000_000), "2.0M");
+    }
+
+    fn push_test_diff(app: &mut App) {
+        app.on_agent_event(AgentEvent::Diff {
+            tool: "edit_file".to_string(),
+            diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n".to_string(),
+        });
+    }
+
+    #[test]
+    fn diff_focus_owns_n_and_never_starts_a_new_session() {
+        for layout in [
+            crate::config::LayoutMode::Panes,
+            crate::config::LayoutMode::Focus,
+        ] {
+            let dir = tempdir().unwrap();
+            let (mut app, _rx) = test_app(dir.path());
+            app.config.tui.layout = layout;
+            let session = app.current_session.clone();
+            let sessions = app.session_meta.len();
+            push_test_diff(&mut app);
+            assert_eq!(app.focus, Focus::Diff);
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+            assert_eq!(app.current_session, session);
+            assert_eq!(app.session_meta.len(), sessions);
+        }
+    }
+
+    #[test]
+    fn plan_build_toggle_works_from_diff_view_in_focus_layout() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        push_test_diff(&mut app);
+        assert_eq!(app.main_view, MainView::Diff);
+        let start = app.ui_mode;
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_ne!(app.ui_mode, start);
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(app.ui_mode, start);
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_ne!(app.ui_mode, start);
+    }
+
+    #[test]
+    fn help_overlay_scrolls_with_keys_and_respects_vim_nav() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help { scroll: 1 })));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help { scroll: 2 })));
+        app.config.tui.vim_nav = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help { scroll: 2 })));
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help { scroll: 12 })));
+    }
+
+    #[test]
+    fn vim_nav_moves_list_selection_until_a_filter_is_typed() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.session_meta.push(SessionMeta {
+            id: "other".to_string(),
+            title: "Other".to_string(),
+            turns: 0,
+            updated: now_epoch(),
+            status: SESSION_ACTIVE.to_string(),
+        });
+        app.open_session_list();
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Sessions(_))));
+        if let Some(Overlay::Sessions(state)) = &app.overlay {
+            assert_eq!(state.selected, 1);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        if let Some(Overlay::Sessions(state)) = &app.overlay {
+            assert_eq!(state.filter.value(), "xj");
+        } else {
+            panic!("sessions overlay closed");
+        }
+
+        app.overlay = None;
+        app.open_palette();
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        if let Some(Overlay::Palette(state)) = &app.overlay {
+            assert_eq!(state.selected, 1);
+        } else {
+            panic!("palette overlay closed");
+        }
+        app.config.tui.vim_nav = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        if let Some(Overlay::Palette(state)) = &app.overlay {
+            assert_eq!(state.input.value(), "j");
+        } else {
+            panic!("palette overlay closed");
+        }
+    }
+
+    #[test]
+    fn tool_overlay_jk_requires_vim_nav() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.tools
+            .push(crate::ui::chat::ToolLogEntry::new("t1", "run_shell", "{}"));
+        app.tools
+            .push(crate::ui::chat::ToolLogEntry::new("t2", "run_shell", "{}"));
+        app.open_tools();
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        if let Some(Overlay::Tools(state)) = &app.overlay {
+            assert_eq!(state.selected, 0);
+        }
+        app.config.tui.vim_nav = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        if let Some(Overlay::Tools(state)) = &app.overlay {
+            assert_eq!(state.selected, 0);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        if let Some(Overlay::Tools(state)) = &app.overlay {
+            assert_eq!(state.selected, 1);
+        }
+    }
+
+    #[test]
+    fn global_chords_do_not_mutate_state_under_an_overlay() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.busy = true;
+        app.input.set("queued");
+        app.submit_input();
+        assert_eq!(app.queue.len(), 1);
+        app.tools
+            .push(crate::ui::chat::ToolLogEntry::new("t1", "run_shell", "{}"));
+        assert!(!app.tools[0].expanded);
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(app.queue.len(), 1);
+        assert!(!app.tools[0].expanded);
+        assert!(app.show_sidebar);
+        assert!(app.show_rail);
+        assert!(matches!(app.overlay, Some(Overlay::Help { scroll: 0 })));
+
+        // Ctrl+K is the exception: it replaces the overlay with the palette,
+        // and still toggles itself closed.
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Palette(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.overlay.is_none());
+
+        // Chords must not leak into filter inputs, but Ctrl+K replaces the
+        // command picker instead of typing a stray 'k'.
+        app.input.set("/");
+        app.open_commands();
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Palette(state)) if state.input.is_empty()
+        ));
+    }
+
+    #[test]
+    fn palette_and_settings_chords_close_their_own_overlays() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+
+        app.open_palette();
+        assert!(matches!(app.overlay, Some(Overlay::Palette(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.overlay.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Palette(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+
+        app.open_settings();
+        assert!(matches!(app.overlay, Some(Overlay::Settings(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::CONTROL));
+        assert!(app.overlay.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Settings(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn rail_overlay_cycles_between_two_tabs() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.open_rail(9);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState { tab: 1 }))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState { tab: 0 }))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState { tab: 1 }))
+        ));
+    }
+
+    #[test]
+    fn rail_overlay_navigates_and_expands_the_agents_tab() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        for name in ["one", "two", "three"] {
+            app.agents.update(
+                name.to_string(),
+                SubagentState::Finished,
+                None,
+                Some(name.to_string()),
+            );
+        }
+        app.agents.cursor = 0;
+        app.config.tui.vim_nav = true;
+        app.open_rail(0);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.agents.cursor, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.agents.cursor, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.agents.cursor, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.agents.cursor, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.agents.entries[0].expanded);
+
+        // j/k stay literal when vim navigation is off.
+        app.config.tui.vim_nav = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.agents.cursor, 0);
+    }
+
+    #[test]
+    fn builtin_commands_cover_documented_slash_commands() {
+        let names: Vec<&str> = builtin_slash_commands()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        for name in [
+            "rename",
+            "compact",
+            "continue",
+            "hooks",
+            "commands",
+            "skills",
+            "agents",
+            "processes",
+            "reload",
+        ] {
+            assert!(names.contains(&name), "missing /{name}");
+        }
+        // These used to be advertised but fell through to "Unknown command".
+        for removed in ["system", "provider", "tools", "cwd", "history"] {
+            assert!(!names.contains(&removed), "unexpected /{removed} in picker");
+        }
+    }
+
+    #[test]
+    fn panes_startup_keeps_hints_out_of_the_transcript() {
+        let dir = tempdir().unwrap();
+        let mut config = Config::default();
+        config.tui.layout = crate::config::LayoutMode::Panes;
+        let ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (_ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let app = App::new(
+            config,
+            dir.path().join("config.toml"),
+            ctx,
+            "ollama".to_string(),
+            "qwen3.5:9b".to_string(),
+            None,
+            Bootstrap::default(),
+            command_tx,
+            ui_rx,
+        );
+        let text = app.chat.transcript_text(&app.tools);
+        assert!(!text.contains("Ctrl+K: palette"), "{text}");
+        assert!(!text.contains(env!("CARGO_PKG_VERSION")), "{text}");
     }
 }

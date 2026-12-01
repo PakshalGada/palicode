@@ -1,4 +1,4 @@
-//! Durable state: SQLite schema, sessions, checkpoints, plans/tasks, handoffs.
+//! Durable state: SQLite schema, sessions, checkpoints, todos, and handoffs.
 //!
 //! The database uses WAL with `synchronous=FULL`, and each checkpoint is a
 //! transactional snapshot of the conversation. This survives a kill -9: the
@@ -6,7 +6,6 @@
 
 pub mod checkpoint;
 
-use crate::agent::plan::{Plan, StepStatus};
 use crate::provider::types::Role;
 use crate::provider::{Message, ToolCall};
 use crate::tools::todo::TodoItem;
@@ -59,20 +58,6 @@ pub struct MemoryCandidate {
     pub source_session: Option<String>,
     pub created_at: i64,
     pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskRecord {
-    pub id: String,
-    pub session_id: String,
-    pub index: usize,
-    pub title: String,
-    pub description: String,
-    pub status: String,
-    pub depends_on: Vec<String>,
-    pub result: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 /// Thread-safe handle to the SQLite database. Cheap to clone.
@@ -365,9 +350,6 @@ impl StateStore {
             transaction.commit()?;
         }
 
-        if let Some(plan) = self.load_plan(source_id)? {
-            self.save_plan(&fork.id, &plan)?;
-        }
         let todos = self.load_todos(source_id)?;
         if !todos.is_empty() {
             self.save_todos(&fork.id, &todos)?;
@@ -549,53 +531,6 @@ impl StateStore {
             });
         }
         Ok(messages)
-    }
-
-    pub fn save_plan(&self, session_id: &str, plan: &Plan) -> Result<()> {
-        let plan_json = serde_json::to_string(plan).context("cannot encode plan")?;
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
-        let now = now_epoch();
-        transaction.execute(
-            "INSERT INTO plans (session_id, plan_json, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_id) DO UPDATE SET plan_json=excluded.plan_json,
-                                                   updated_at=excluded.updated_at",
-            params![session_id, plan_json, now],
-        )?;
-        transaction.execute("DELETE FROM tasks WHERE session_id=?1", params![session_id])?;
-        for (index, step) in plan.steps.iter().enumerate() {
-            let id = task_id(session_id, index);
-            let depends_on = if index == 0 {
-                Vec::new()
-            } else {
-                vec![task_id(session_id, index - 1)]
-            };
-            transaction.execute(
-                "INSERT INTO tasks
-                    (id, session_id, idx, title, description, status, depends_on, result, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, NULL, ?7, ?7)",
-                params![
-                    id,
-                    session_id,
-                    index as i64,
-                    step.description,
-                    step_status(step.status),
-                    serde_json::to_string(&depends_on)?,
-                    now,
-                ],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub fn clear_plan(&self, session_id: &str) -> Result<()> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
-        transaction.execute("DELETE FROM plans WHERE session_id=?1", params![session_id])?;
-        transaction.execute("DELETE FROM tasks WHERE session_id=?1", params![session_id])?;
-        transaction.commit()?;
-        Ok(())
     }
 
     /// Full-text-ish search over stored messages for one project.
@@ -812,66 +747,6 @@ impl StateStore {
             .context("cannot read todos")
     }
 
-    pub fn load_plan(&self, session_id: &str) -> Result<Option<Plan>> {
-        let connection = self.lock()?;
-        let plan_json: Option<String> = connection
-            .query_row(
-                "SELECT plan_json FROM plans WHERE session_id=?1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match plan_json {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-            None => Ok(None),
-        }
-    }
-
-    pub fn list_tasks(&self, session_id: &str) -> Result<Vec<TaskRecord>> {
-        let connection = self.lock()?;
-        let mut statement = connection.prepare(
-            "SELECT id, session_id, idx, title, description, status, depends_on, result,
-                    created_at, updated_at
-             FROM tasks WHERE session_id=?1 ORDER BY idx",
-        )?;
-        let rows = statement.query_map(params![session_id], |row| {
-            let depends_on: String = row.get(6)?;
-            Ok(TaskRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                index: row.get::<_, i64>(2)? as usize,
-                title: row.get(3)?,
-                description: row.get(4)?,
-                status: row.get(5)?,
-                depends_on: serde_json::from_str(&depends_on).unwrap_or_default(),
-                result: row.get(7)?,
-                created_at: row.get(8)?,
-                updated_at: row.get(9)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("cannot read tasks")
-    }
-
-    pub fn update_task_status(
-        &self,
-        session_id: &str,
-        index: usize,
-        status: StepStatus,
-    ) -> Result<()> {
-        let connection = self.lock()?;
-        connection.execute(
-            "UPDATE tasks SET status=?3, updated_at=?4 WHERE id=?1 AND session_id=?2",
-            params![
-                task_id(session_id, index),
-                session_id,
-                step_status(status),
-                now_epoch()
-            ],
-        )?;
-        Ok(())
-    }
-
     pub fn save_handoff(&self, session_id: &str, path: &str, summary: &str) -> Result<()> {
         let connection = self.lock()?;
         connection.execute(
@@ -932,25 +807,6 @@ fn migrate(connection: &mut Connection) -> Result<()> {
                 created_at INTEGER NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS plans (
-                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-                plan_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                idx INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                description TEXT,
-                status TEXT NOT NULL,
-                depends_on TEXT NOT NULL DEFAULT '[]',
-                result TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS handoffs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -961,7 +817,6 @@ fn migrate(connection: &mut Connection) -> Result<()> {
 
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
             CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, idx);
             PRAGMA user_version = 1;
             "#,
         )?;
@@ -1180,20 +1035,6 @@ fn fts_query(query: &str) -> String {
     }
 }
 
-fn task_id(session_id: &str, index: usize) -> String {
-    format!("{session_id}:{index}")
-}
-
-fn step_status(status: StepStatus) -> &'static str {
-    match status {
-        StepStatus::Pending => "pending",
-        StepStatus::Running => "running",
-        StepStatus::Done => "done",
-        StepStatus::Failed => "failed",
-        StepStatus::Skipped => "skipped",
-    }
-}
-
 pub fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1214,7 +1055,6 @@ pub fn default_path() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::plan::{Plan, PlanStep, Risk};
     use tempfile::tempdir;
 
     fn store() -> (StateStore, tempfile::TempDir) {
@@ -1320,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_copies_messages_plan_and_todos() {
+    fn fork_copies_messages_and_todos() {
         let (store, _dir) = store();
         store
             .insert_session(&session_record("source", SESSION_ACTIVE))
@@ -1332,18 +1172,6 @@ mod tests {
         store
             .save_checkpoint("source", &messages, "turn_end")
             .unwrap();
-        let plan = Plan {
-            title: "Plan".to_string(),
-            goal: "goal".to_string(),
-            steps: vec![PlanStep {
-                description: "step".to_string(),
-                files: vec!["src/main.rs".to_string()],
-                risk: Risk::Low,
-                status: StepStatus::Pending,
-            }],
-            notes: None,
-        };
-        store.save_plan("source", &plan).unwrap();
         let todos = vec![TodoItem {
             content: "task".to_string(),
             status: "pending".to_string(),
@@ -1361,12 +1189,7 @@ mod tests {
             assert_eq!(left.role, right.role);
             assert_eq!(left.content, right.content);
         }
-        assert_eq!(store.load_plan(&fork.id).unwrap().unwrap().title, "Plan");
         assert_eq!(store.load_todos(&fork.id).unwrap(), todos);
-
-        // The fork is independent: clearing the source leaves the fork intact.
-        store.clear_plan("source").unwrap();
-        assert!(store.load_plan(&fork.id).unwrap().is_some());
     }
 
     #[test]
@@ -1552,42 +1375,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn plans_and_tasks_round_trip() {
-        let (store, _dir) = store();
-        store
-            .insert_session(&session_record("s", SESSION_ACTIVE))
-            .unwrap();
-        let plan = Plan {
-            title: "Plan".to_string(),
-            goal: "Do work".to_string(),
-            steps: vec![
-                PlanStep {
-                    description: "First".to_string(),
-                    files: vec!["a.rs".to_string()],
-                    risk: Risk::Low,
-                    status: StepStatus::Pending,
-                },
-                PlanStep {
-                    description: "Second".to_string(),
-                    files: Vec::new(),
-                    risk: Risk::Medium,
-                    status: StepStatus::Pending,
-                },
-            ],
-            notes: None,
-        };
-        store.save_plan("s", &plan).unwrap();
-        let loaded = store.load_plan("s").unwrap().unwrap();
-        assert_eq!(loaded.steps.len(), 2);
-        let tasks = store.list_tasks("s").unwrap();
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[1].depends_on, vec!["s:0".to_string()]);
-
-        store.update_task_status("s", 0, StepStatus::Done).unwrap();
-        assert_eq!(store.list_tasks("s").unwrap()[0].status, "done");
     }
 
     #[test]

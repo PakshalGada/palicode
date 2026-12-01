@@ -78,8 +78,6 @@ pub struct GeneralConfig {
     pub default_model: Option<String>,
     /// Maximum provider round-trips per user turn (0 = unlimited).
     pub max_steps: usize,
-    /// Maximum steps in a structured plan (2-12).
-    pub max_plan_steps: usize,
     /// Maximum provider round-trips for a delegated subagent.
     pub max_subagent_steps: usize,
     /// Maximum output tokens per provider request (0 = auto from the catalog).
@@ -96,8 +94,6 @@ pub struct GeneralConfig {
     /// One-time nudge after this many read-only calls without a mutation
     /// (0 = off).
     pub research_reminder_calls: u32,
-    /// Optional stronger model for the structured planner (empty = session model).
-    pub planner_model: String,
     /// Optional stronger model for the self-critique pass (empty = session model).
     pub critic_model: String,
     /// Replace the built-in system prompt.
@@ -108,7 +104,7 @@ pub struct GeneralConfig {
     pub compact_after_chars: usize,
     /// Number of recent messages kept verbatim when compacting.
     pub compact_keep_messages: usize,
-    /// Optional command run after plan execution (e.g. "cargo test").
+    /// Optional command run after a turn that changed files (e.g. "cargo test").
     pub verify_command: Option<String>,
     /// Self-heal attempts when verification fails.
     pub verify_retries: usize,
@@ -785,8 +781,8 @@ pub struct KeybindingsConfig {
     pub toggle_diff: String,
     pub focus_chat: String,
     pub focus_sessions: String,
-    pub focus_plan: String,
     pub focus_agents: String,
+    pub cycle_agent: String,
 }
 
 impl Default for KeybindingsConfig {
@@ -798,8 +794,8 @@ impl Default for KeybindingsConfig {
             toggle_diff: "d".to_string(),
             focus_chat: "c".to_string(),
             focus_sessions: "s".to_string(),
-            focus_plan: "p".to_string(),
             focus_agents: "a".to_string(),
+            cycle_agent: "ctrl+g".to_string(),
         }
     }
 }
@@ -933,6 +929,7 @@ pub enum ColorMode {
 #[serde(default)]
 pub struct TuiConfig {
     pub mouse: bool,
+    /// Enable j/k selection in modal lists and overlays (default true).
     pub vim_nav: bool,
     pub layout: LayoutMode,
     pub motion: MotionMode,
@@ -1058,7 +1055,6 @@ impl Default for GeneralConfig {
             default_provider: None,
             default_model: None,
             max_steps: 0,
-            max_plan_steps: 8,
             max_subagent_steps: 32,
             max_output_tokens: 0,
             max_tool_calls: 0,
@@ -1066,7 +1062,6 @@ impl Default for GeneralConfig {
             no_progress_warn: 4,
             no_progress_stop: 8,
             research_reminder_calls: 24,
-            planner_model: String::new(),
             critic_model: String::new(),
             system_prompt: None,
             context_window: 0,
@@ -1416,9 +1411,6 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.general.max_plan_steps < 2 || self.general.max_plan_steps > 12 {
-            bail!("general.max_plan_steps must be between 2 and 12");
-        }
         if self.general.max_subagent_steps < 2 {
             bail!("general.max_subagent_steps must be at least 2");
         }
@@ -1887,6 +1879,13 @@ action = "deny"
         let text = "[keybindings]\nquit = \"x\"\nhelp = \"ctrl+h\"\n";
         let config: Config = toml::from_str(text).unwrap();
         assert_eq!(config.keybindings.quit, "x");
+        // A config without `cycle_agent` keeps the serde default.
+        assert_eq!(config.keybindings.cycle_agent, "ctrl+g");
+        assert!(KeybindingsConfig::matches(
+            &config.keybindings.cycle_agent,
+            crossterm::event::KeyCode::Char('g'),
+            true
+        ));
         assert!(KeybindingsConfig::matches(
             "x",
             crossterm::event::KeyCode::Char('x'),
@@ -1908,15 +1907,10 @@ action = "deny"
     fn unlimited_agent_loop_and_split_limits() {
         let config = Config::default();
         assert_eq!(config.general.max_steps, 0);
-        assert_eq!(config.general.max_plan_steps, 8);
         assert_eq!(config.general.max_subagent_steps, 32);
         assert_eq!(config.general.no_progress_warn, 4);
         assert_eq!(config.general.no_progress_stop, 8);
         config.validate().unwrap();
-
-        let mut invalid = Config::default();
-        invalid.general.max_plan_steps = 1;
-        assert!(invalid.validate().is_err());
 
         let mut invalid = Config::default();
         invalid.general.max_subagent_steps = 1;

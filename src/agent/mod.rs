@@ -5,8 +5,6 @@
 //! engine and approval gate before execution.
 
 pub mod best_of;
-pub mod executor;
-pub mod plan;
 pub mod profile;
 pub mod subagent;
 pub mod tool_args;
@@ -239,7 +237,9 @@ pub struct AgentSession {
     profile: ModelProfile,
     /// Currently selected primary agent, if any.
     active_agent: Option<String>,
-    /// Exact paths writable even in read-only mode (plan agent).
+    /// Deny file edits for the active agent unless the path is in `write_allow`.
+    deny_edits: bool,
+    /// Exact paths writable even when edits are denied (plan agent).
     write_allow: Vec<String>,
     /// Model to restore when switching back to an agent without a model.
     previous_model: Option<String>,
@@ -262,7 +262,6 @@ pub struct AgentSession {
     no_progress_warn: u32,
     no_progress_stop: u32,
     research_reminder_calls: u32,
-    planner_model: String,
     critic_model: String,
     progress: TurnProgress,
     truncation_continuations: u32,
@@ -313,8 +312,6 @@ pub struct AgentSession {
     turn_files: HashSet<String>,
     /// Paths mutated during this session (pinned across compaction).
     changed_files: HashSet<String>,
-    /// Plan currently being executed (pinned across compaction).
-    active_plan: Option<crate::agent::plan::Plan>,
     last_verify: Option<VerifyOutcome>,
 }
 
@@ -403,33 +400,15 @@ impl AgentSession {
             _ => {}
         }
         let memory = ProjectMemory::load(&ctx.cwd, &config.memory, config.project_trusted);
-        let mut system_prompt = compose_system_prompt(&base_system_prompt, &memory, &ctx);
-        // Profiles without `task` should not be told to delegate research to it.
-        if config.general.system_prompt.is_none() && registry.get("task").is_none() {
-            system_prompt = system_prompt.replace(
-                "- Use the task tool for read-only research that would otherwise flood the conversation.\n",
-                "",
-            );
-        }
-        if profile != ModelProfile::Full {
-            system_prompt.push_str("\n\n");
-            system_prompt.push_str(
-                &crate::context::repo_map::prompt_section(
-                    &ctx.cwd,
-                    crate::context::repo_map::default_budget(),
-                )
-                .unwrap_or_else(|| crate::context::repo_map::hint().to_string()),
-            );
-        }
-        if let Some(conventions) = crate::context::conventions::prompt_section(&ctx.cwd) {
-            system_prompt.push_str("\n\n");
-            system_prompt.push_str(&conventions);
-        }
-        let decisions = crate::context::adr::prompt_index(&ctx.cwd);
-        if !decisions.is_empty() {
-            system_prompt.push_str("\n\n");
-            system_prompt.push_str(&decisions);
-        }
+        // Tool-conditional rules are derived from the session registry, so they
+        // always match the tools that are actually available.
+        let base_with_rules = apply_tool_conditional_rules(
+            &base_system_prompt,
+            registry.get("task").is_some(),
+            registry.get("ask_user").is_some(),
+        );
+        let mut system_prompt = compose_system_prompt(&base_with_rules, &memory, &ctx);
+        append_context_sections(&mut system_prompt, &ctx.cwd, profile);
         let memory_tokens =
             crate::token::estimate_message_tokens(provider.name(), &model, &memory.render_prompt());
         let messages = vec![Message::system(system_prompt.clone())];
@@ -460,6 +439,7 @@ impl AgentSession {
             model,
             profile,
             active_agent: Some("build".to_string()),
+            deny_edits: false,
             write_allow: Vec::new(),
             previous_model: None,
             previous_approval: None,
@@ -478,7 +458,6 @@ impl AgentSession {
             no_progress_warn: config.general.no_progress_warn,
             no_progress_stop: config.general.no_progress_stop,
             research_reminder_calls: config.general.research_reminder_calls,
-            planner_model: config.general.planner_model.clone(),
             critic_model: config.general.critic_model.clone(),
             progress: TurnProgress::default(),
             truncation_continuations: 0,
@@ -522,7 +501,6 @@ impl AgentSession {
             scope_warned: HashSet::new(),
             turn_files: HashSet::new(),
             changed_files: HashSet::new(),
-            active_plan: None,
             last_verify: None,
         };
         session.install_subagent();
@@ -532,7 +510,7 @@ impl AgentSession {
     fn install_subagent(&mut self) {
         // Never let the runner hold a context that already owns the runner.
         self.ctx.subagent = None;
-        if self.depth < 2 && self.registry.get("task").is_some() {
+        if self.depth < subagent::MAX_SUBAGENT_DEPTH && self.registry.get("task").is_some() {
             let runner = SessionSubagentRunner::new(
                 Arc::clone(&self.provider),
                 self.model.clone(),
@@ -542,6 +520,8 @@ impl AgentSession {
                 Arc::clone(&self.config),
                 self.bus.clone(),
                 self.depth + 1,
+                self.deny_edits,
+                self.write_allow.clone(),
             );
             self.ctx.subagent = Some(Arc::new(runner));
         }
@@ -633,14 +613,20 @@ impl AgentSession {
             self.set_approval_mode(previous);
         }
 
-        self.base_system_prompt =
-            if agent.name == "build" && agent.source == crate::agents::AgentSource::BuiltIn {
-                self.default_base_system_prompt.clone()
-            } else {
-                agent.prompt.clone()
-            };
+        self.base_system_prompt = {
+            let mut base = self.default_base_system_prompt.clone();
+            if !agent.prompt.trim().is_empty() {
+                base.push_str("\n\n");
+                base.push_str(agent.prompt.trim());
+            }
+            base
+        };
+        self.deny_edits = agent.deny_edits;
         self.write_allow = agent.write_allow.clone();
         self.refresh_profile();
+        // `refresh_profile` rebuilds the registry; reinstall the runner after
+        // the edit policy changes so it never holds stale policy or tools.
+        self.install_subagent();
         if !same {
             self.pending_reminders.push(format!(
                 "Primary agent switched to '{}'. Follow its role and tool restrictions.",
@@ -682,14 +668,16 @@ impl AgentSession {
         }
     }
 
-    /// Exact-path write allowance (used by the read-only plan agent).
+    /// Exact-path write allowance (used by the plan agent for its plan file).
     fn write_allowed(&self, name: &str, args: &Value) -> bool {
-        if name != "write_file" || self.write_allow.is_empty() {
+        if !is_mutation_tool(name) || self.write_allow.is_empty() {
             return false;
         }
-        let Some(path) = args.get("path").and_then(Value::as_str) else {
-            return false;
-        };
+        let paths = mutation_paths(name, args);
+        !paths.is_empty() && paths.iter().all(|path| self.allowed_write_path(path))
+    }
+
+    fn allowed_write_path(&self, path: &str) -> bool {
         if std::path::Path::new(path)
             .components()
             .any(|component| component == std::path::Component::ParentDir)
@@ -1141,14 +1129,60 @@ impl AgentSession {
 
     pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
         self.base_system_prompt = prompt.into();
-        self.system_prompt =
-            compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
+        // Manual overrides must not lose the rules for tools that are present.
+        let base = apply_tool_conditional_rules(
+            &self.base_system_prompt,
+            self.registry.get("task").is_some(),
+            self.registry.get("ask_user").is_some(),
+        );
+        self.system_prompt = compose_system_prompt(&base, &self.memory, &self.ctx);
         self.memory_tokens = crate::token::estimate_message_tokens(
             self.provider.name(),
             &self.model,
             &self.memory.render_prompt(),
         );
         self.reset();
+    }
+
+    /// Build the prompt for a delegated subagent: base rules plus the role it
+    /// was assigned, without the primary-only agents delegation index.
+    pub fn set_subagent_system_prompt(&mut self, role: &str) {
+        let base = format!("{}\n\n{}", default_system_prompt(&self.ctx.cwd), role);
+        self.set_subagent_base_prompt(base);
+    }
+
+    /// Full system-prompt override for a subagent. Project memory, skills,
+    /// conventions, ADR and the repo map are still composed, but the agents
+    /// delegation index is omitted because subagents cannot delegate.
+    pub fn set_subagent_prompt_override(&mut self, prompt: impl Into<String>) {
+        self.set_subagent_base_prompt(prompt.into());
+    }
+
+    fn set_subagent_base_prompt(&mut self, base: String) {
+        let base = apply_tool_conditional_rules(
+            &base,
+            self.registry.get("task").is_some(),
+            self.registry.get("ask_user").is_some(),
+        );
+        self.base_system_prompt = base;
+        self.system_prompt =
+            compose_system_prompt_with(&self.base_system_prompt, &self.memory, &self.ctx, false);
+        append_context_sections(&mut self.system_prompt, &self.ctx.cwd, self.profile);
+        self.memory_tokens = crate::token::estimate_message_tokens(
+            self.provider.name(),
+            &self.model,
+            &self.memory.render_prompt(),
+        );
+        self.reset();
+    }
+
+    /// Set the edit policy for a delegated session (plan-style write gating).
+    pub fn set_edit_policy(&mut self, deny_edits: bool, write_allow: Vec<String>) {
+        self.deny_edits = deny_edits;
+        self.write_allow = write_allow;
+        // Reinstall the runner so a nested subagent inherits the applied policy
+        // instead of the constructor's default (deny_edits = false).
+        self.install_subagent();
     }
 
     /// Re-read instruction files and project rules after `/init` or an edit.
@@ -1168,8 +1202,16 @@ impl AgentSession {
             &self.model,
             &self.memory.render_prompt(),
         );
+        let base = apply_tool_conditional_rules(
+            &self.base_system_prompt,
+            self.registry.get("task").is_some(),
+            self.registry.get("ask_user").is_some(),
+        );
+        // Subagents omit the primary-only delegation index; reloading memory
+        // must not reintroduce it or drop the repo map/conventions/ADR sections.
         self.system_prompt =
-            compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
+            compose_system_prompt_with(&base, &self.memory, &self.ctx, self.depth == 0);
+        append_context_sections(&mut self.system_prompt, &self.ctx.cwd, self.profile);
         if let Some(system) = self.messages.first_mut() {
             system.content = Some(self.system_prompt.clone());
         }
@@ -1252,33 +1294,13 @@ impl AgentSession {
     }
 
     fn recompose_system_prompt(&mut self) {
-        self.system_prompt =
-            compose_system_prompt(&self.base_system_prompt, &self.memory, &self.ctx);
-        if self.profile != ModelProfile::Full {
-            self.system_prompt.push_str("\n\n");
-            self.system_prompt.push_str(
-                &crate::context::repo_map::prompt_section(
-                    &self.ctx.cwd,
-                    crate::context::repo_map::default_budget(),
-                )
-                .unwrap_or_else(|| crate::context::repo_map::hint().to_string()),
-            );
-        }
-        if self.profile != ModelProfile::Full && self.registry.get("task").is_none() {
-            self.system_prompt = self.system_prompt.replace(
-                "- Use the task tool for read-only research that would otherwise flood the conversation.\n",
-                "",
-            );
-        }
-        if let Some(conventions) = crate::context::conventions::prompt_section(&self.ctx.cwd) {
-            self.system_prompt.push_str("\n\n");
-            self.system_prompt.push_str(&conventions);
-        }
-        let decisions = crate::context::adr::prompt_index(&self.ctx.cwd);
-        if !decisions.is_empty() {
-            self.system_prompt.push_str("\n\n");
-            self.system_prompt.push_str(&decisions);
-        }
+        let base = apply_tool_conditional_rules(
+            &self.base_system_prompt,
+            self.registry.get("task").is_some(),
+            self.registry.get("ask_user").is_some(),
+        );
+        self.system_prompt = compose_system_prompt(&base, &self.memory, &self.ctx);
+        append_context_sections(&mut self.system_prompt, &self.ctx.cwd, self.profile);
         if let Some(system) = self.messages.first_mut() {
             system.content = Some(self.system_prompt.clone());
         }
@@ -1352,11 +1374,14 @@ impl AgentSession {
                 &self.model,
                 self.config.general.context_window,
             ),
+            // Count the full composed prompt (base rules, skills, agents, and
+            // other sections) but not project memory, which has its own row.
             system: crate::token::estimate_message_tokens(
                 provider,
                 &self.model,
-                &self.base_system_prompt,
-            ),
+                &self.system_prompt,
+            )
+            .saturating_sub(self.memory_tokens),
             memory: self.memory_tokens,
             tools,
             conversation,
@@ -1410,38 +1435,6 @@ impl AgentSession {
 
     pub fn bus(&self) -> &EventBus {
         &self.bus
-    }
-
-    /// Repository context handed to the structured planner so plans are
-    /// concrete without an extra research turn.
-    pub fn plan_context(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(section) = crate::context::repo_map::prompt_section(
-            &self.ctx.cwd,
-            crate::context::repo_map::default_budget(),
-        ) {
-            parts.push(section);
-        }
-        let memory = self.memory.render_prompt();
-        if !memory.trim().is_empty() {
-            parts.push(format!(
-                "Project memory:\n{}",
-                crate::util::text::truncate_middle(memory.trim(), 4_000)
-            ));
-        }
-        parts.join("\n\n")
-    }
-
-    pub fn planner(&self) -> plan::Planner {
-        plan::Planner::new(
-            Arc::clone(&self.provider),
-            if self.planner_model.trim().is_empty() {
-                self.model.clone()
-            } else {
-                self.planner_model.clone()
-            },
-            self.config.general.max_plan_steps,
-        )
     }
 
     pub fn approval_mode(&self) -> ApprovalMode {
@@ -1521,20 +1514,9 @@ impl AgentSession {
         self.interrupt = token;
     }
 
-    /// Pin the plan being executed so compaction cannot lose it.
-    pub fn set_active_plan(&mut self, plan: Option<crate::agent::plan::Plan>) {
-        self.active_plan = plan;
-    }
-
-    /// Facts that must survive compaction: plan, todos, changed files, verify.
+    /// Facts that must survive compaction: todos, changed files, verify.
     pub fn pinned_context(&self) -> Option<String> {
         let mut lines = Vec::new();
-        if let Some(plan) = &self.active_plan {
-            lines.push(format!(
-                "Plan:\n{}",
-                truncate_middle(&plan.render(None), 2_000)
-            ));
-        }
         if let Ok(todos) = self.ctx.todos.lock()
             && !todos.is_empty()
         {
@@ -2568,6 +2550,13 @@ impl AgentSession {
         if self.write_allowed(name, args) {
             return Ok(());
         }
+        if self.deny_edits && (is_mutation_tool(name) || name == "lsp_rename") {
+            return Err(
+                "the plan agent cannot edit project files; save plan documents to \
+                 .palicode/PLAN.md, or switch to the build agent to implement"
+                    .to_string(),
+            );
+        }
         let decision = self
             .permissions
             .check(name, args, read_only, plan_step.is_some());
@@ -3196,7 +3185,12 @@ fn scope_allows(path: &str, scope: &[String]) -> bool {
 fn is_mutation_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+        "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "apply_patch"
+            | "replace_symbol"
+            | "insert_after_symbol"
     )
 }
 
@@ -3286,6 +3280,15 @@ pub(crate) fn build_hook_engine(config: &Config, cwd: &Path, shell: &str) -> Hoo
 }
 
 fn compose_system_prompt(base: &str, memory: &ProjectMemory, ctx: &ToolContext) -> String {
+    compose_system_prompt_with(base, memory, ctx, true)
+}
+
+fn compose_system_prompt_with(
+    base: &str,
+    memory: &ProjectMemory,
+    ctx: &ToolContext,
+    include_agents: bool,
+) -> String {
     let mut prompt = base.to_string();
     let memory = memory.render_prompt();
     if !memory.trim().is_empty() {
@@ -3301,16 +3304,88 @@ fn compose_system_prompt(base: &str, memory: &ProjectMemory, ctx: &ToolContext) 
         prompt.push_str("\n\n");
         prompt.push_str(&skills);
     }
-    let agents = ctx
-        .agents
-        .lock()
-        .map(|agents| agents.prompt_index())
-        .unwrap_or_default();
-    if !agents.trim().is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(&agents);
+    if include_agents {
+        let agents = ctx
+            .agents
+            .lock()
+            .map(|agents| agents.prompt_index())
+            .unwrap_or_default();
+        if !agents.trim().is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&agents);
+        }
     }
     prompt
+}
+
+/// Append the project context sections shared by primary and subagent
+/// prompts: repo map (budgeted for non-Full profiles), conventions and ADRs.
+fn append_context_sections(prompt: &mut String, cwd: &Path, profile: ModelProfile) {
+    if profile != ModelProfile::Full {
+        prompt.push_str("\n\n");
+        prompt.push_str(
+            &crate::context::repo_map::prompt_section(
+                cwd,
+                crate::context::repo_map::default_budget(),
+            )
+            .unwrap_or_else(|| crate::context::repo_map::hint().to_string()),
+        );
+    }
+    if let Some(conventions) = crate::context::conventions::prompt_section(cwd) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&conventions);
+    }
+    let decisions = crate::context::adr::prompt_index(cwd);
+    if !decisions.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&decisions);
+    }
+}
+
+fn tool_conditional_rules(has_task: bool, has_ask_user: bool) -> Vec<&'static str> {
+    let mut rules = Vec::new();
+    if has_task {
+        rules.push(
+            "- Use the task tool for a single read-only research subtask that would otherwise \
+             flood the conversation.",
+        );
+        rules.push(
+            "- Use task_dag for several independent read-only research steps that can run in \
+             parallel.",
+        );
+    }
+    if has_ask_user {
+        rules.push(
+            "- Use ask_user when the request is ambiguous, needs a decision, or requires choosing \
+             between approaches.",
+        );
+    }
+    rules
+}
+
+fn is_tool_conditional_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("- Use the task tool for")
+        || line.starts_with("- Use task_dag for")
+        || line.starts_with("- Use ask_user when")
+}
+
+/// Insert rules for tools that are actually registered. The helper removes any
+/// previously injected rules first, so it is safe to call on every recompose.
+fn apply_tool_conditional_rules(base: &str, has_task: bool, has_ask_user: bool) -> String {
+    let rules = tool_conditional_rules(has_task, has_ask_user);
+    let mut lines: Vec<&str> = base
+        .lines()
+        .filter(|line| !is_tool_conditional_rule(line))
+        .collect();
+    let Some(rules_at) = lines.iter().position(|line| line.trim_end() == "Rules:") else {
+        // Custom prompts without a Rules block are left untouched.
+        return base.to_string();
+    };
+    for (offset, rule) in rules.iter().enumerate() {
+        lines.insert(rules_at + 1 + offset, rule);
+    }
+    lines.join("\n")
 }
 
 fn tool_name_matches(allowed: &str, name: &str) -> bool {
@@ -3389,7 +3464,6 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          - Never read whole large files: use grep/glob and small offset/limit ranges.\n\
          - Read a file before editing it. Use grep/glob to locate code instead of guessing paths.\n\
          - Use edit_file for one localized change; use apply_patch for multi-file or multi-hunk changes.\n\
-         - Use the task tool for read-only research that would otherwise flood the conversation.\n\
          - For work with three or more steps, call todo_write and keep exactly one item in_progress.\n\
          - All paths are relative to the working directory and confined to the sandbox.\n\
          - Verify your work with run_shell (tests, build, git diff) before claiming success.\n\
@@ -3407,6 +3481,7 @@ mod tests {
     use crate::provider::types::ProviderStream;
     use crate::provider::{ChatResponse, StreamEvent, ToolCall};
     use crate::tools::ToolRegistry;
+    use crate::tools::task::SubagentRequest;
     use async_trait::async_trait;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -3533,7 +3608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_pins_plan_todos_and_verification() {
+    async fn compaction_pins_todos_and_verification() {
         let dir = tempdir().unwrap();
         let ctx = context(dir.path());
         let mut config = test_config(ApprovalMode::FullAuto);
@@ -3555,17 +3630,6 @@ mod tests {
             Message::user("x".repeat(400)),
             Message::user("recent"),
         ]);
-        session.set_active_plan(Some(crate::agent::plan::Plan {
-            title: "Ship it".to_string(),
-            goal: "verify pinning".to_string(),
-            steps: vec![crate::agent::plan::PlanStep {
-                description: "Edit lib".to_string(),
-                files: vec!["src/lib.rs".to_string()],
-                risk: crate::agent::plan::Risk::Low,
-                status: crate::agent::plan::StepStatus::Running,
-            }],
-            notes: None,
-        }));
         session
             .ctx
             .todos
@@ -3585,7 +3649,6 @@ mod tests {
         assert!(session.force_compact(None).await.unwrap());
         let text = transcript(&session);
         assert!(text.contains("[pinned context]"));
-        assert!(text.contains("Ship it"));
         assert!(text.contains("write the test"));
         assert!(text.contains("src/lib.rs"));
         assert!(text.contains("FAILED"));
@@ -4765,7 +4828,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switching_to_plan_agent_restricts_tools_and_preserves_history() {
+    async fn switching_to_plan_agent_keeps_full_toolset_and_preserves_history() {
         let dir = tempdir().unwrap();
         let ctx = context(dir.path());
         let config = test_config(ApprovalMode::FullAuto);
@@ -4783,15 +4846,45 @@ mod tests {
         let before = session.messages().len();
         session.set_primary_agent_by_name("plan").unwrap();
         assert_eq!(session.active_agent(), Some("plan"));
-        assert_eq!(session.approval_mode(), ApprovalMode::Plan);
-        assert!(session.registry().get("run_shell").is_none());
+        // The plan agent keeps the full toolset and the session approval mode,
+        // exactly like OpenCode; only file edits are gated.
+        assert_eq!(session.approval_mode(), ApprovalMode::FullAuto);
+        assert!(session.registry().get("run_shell").is_some());
         assert!(session.registry().get("write_file").is_some());
         assert_eq!(session.messages().len(), before);
         assert!(session.system_prompt().contains("plan agent"));
     }
 
     #[tokio::test]
-    async fn plan_agent_cannot_write_the_plan_file() {
+    async fn primary_agents_keep_base_rules_and_append_their_role() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.set_primary_agent_by_name("plan").unwrap();
+        let plan = session.system_prompt().to_string();
+        assert!(plan.contains("Never invent file contents"));
+        assert!(plan.contains("plan agent"));
+        // The full profile keeps the task tool, so the matching rules stay.
+        assert!(plan.contains("Use the task tool"));
+        assert!(plan.contains("Use task_dag"));
+        assert!(plan.contains("Use ask_user"));
+
+        session.set_primary_agent_by_name("build").unwrap();
+        let build = session.system_prompt().to_string();
+        assert!(build.contains("Never invent file contents"));
+        assert!(build.contains("You are the build agent"));
+        assert!(!build.contains("You are the plan agent"));
+    }
+
+    #[tokio::test]
+    async fn plan_agent_writes_only_the_plan_file() {
         let provider = ScriptedProvider::new(vec![
             ChatResponse {
                 content: String::new(),
@@ -4823,8 +4916,10 @@ mod tests {
         );
         session.set_primary_agent_by_name("plan").unwrap();
         session.run_turn("plan it", &mut |_| {}).await.unwrap();
-        assert!(!dir.path().join(".palicode/PLAN.md").exists());
-        assert!(transcript(&session).contains("permission denied"));
+        let plan_path = dir.path().join(".palicode/PLAN.md");
+        assert!(plan_path.exists());
+        let saved = std::fs::read_to_string(plan_path).unwrap();
+        assert!(saved.contains("Do the thing"));
     }
 
     #[tokio::test]
@@ -4857,7 +4952,148 @@ mod tests {
         session.set_primary_agent_by_name("plan").unwrap();
         session.run_turn("plan it", &mut |_| {}).await.unwrap();
         assert!(!dir.path().join("other.txt").exists());
-        assert!(transcript(&session).contains("permission denied"));
+        assert!(transcript(&session).contains("plan agent cannot edit project files"));
+    }
+
+    #[tokio::test]
+    async fn plan_agent_cannot_edit_with_symbol_tools() {
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "symbol_escape".to_string(),
+                    name: "replace_symbol".to_string(),
+                    arguments: json!({
+                        "path": "other.txt",
+                        "symbol": "foo",
+                        "new_text": "nope"
+                    })
+                    .to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "blocked".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            provider,
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.set_primary_agent_by_name("plan").unwrap();
+        assert!(session.registry().get("replace_symbol").is_some());
+        assert!(session.write_allowed("replace_symbol", &json!({"path": ".palicode/PLAN.md"})));
+        assert!(!session.write_allowed("replace_symbol", &json!({"path": "other.txt"})));
+        assert!(!session.write_allowed("insert_after_symbol", &json!({"path": "other.txt"})));
+        session.run_turn("plan it", &mut |_| {}).await.unwrap();
+        assert!(!dir.path().join("other.txt").exists());
+        let all = transcript(&session);
+        assert!(
+            all.contains("plan agent cannot edit project files"),
+            "{all}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_memory_keeps_context_sections() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/conventions.md"),
+            "Always run the formatter.",
+        )
+        .unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let mut session = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        assert!(session.system_prompt().contains("<conventions>"));
+        session.reload_memory();
+        assert!(
+            session.system_prompt().contains("<conventions>"),
+            "reload must not drop conventions"
+        );
+        assert!(
+            session
+                .system_prompt()
+                .contains("Always run the formatter.")
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_parent_propagates_edit_policy_to_delegated_runner() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/agents/writer.md"),
+            "---\ndescription: Writes files\ntools: [write_file]\n---\nYou are a delegated writer.",
+        )
+        .unwrap();
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "escape".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": "other.txt", "content": "nope"}).to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "plan_write".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({"path": ".palicode/PLAN.md", "content": "# Plan"})
+                        .to_string(),
+                }],
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.model_profile = ModelProfile::Full;
+        let mut session = AgentSession::new(
+            provider,
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            context(dir.path()),
+            &config,
+        );
+        session.set_primary_agent_by_name("plan").unwrap();
+        let runner = session
+            .context()
+            .subagent
+            .clone()
+            .expect("task runner should be installed for a plan session");
+        let output = runner
+            .run(SubagentRequest {
+                description: "write".to_string(),
+                prompt: "write the plan".to_string(),
+                agent: Some("writer".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!dir.path().join("other.txt").exists());
+        assert!(dir.path().join(".palicode/PLAN.md").exists());
+        let text = runner.transcript(&output.id).unwrap().join("\n");
+        assert!(text.contains("cannot edit project files"));
     }
 
     #[tokio::test]
@@ -5114,7 +5350,7 @@ mod tests {
         assert!(looks_like_question("what is a good TUI feature?"));
         assert!(looks_like_question("Explain how plan mode works"));
         assert!(!looks_like_question("fix the failing test"));
-        assert!(!looks_like_question("/plan add tests"));
+        assert!(!looks_like_question("/mode plan"));
     }
 
     #[tokio::test]

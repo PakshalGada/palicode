@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-- **Plan/Build modes:** the TUI now has two first-class modes. `PLAN` is
-  read-only and produces an editable structured plan; `BUILD` executes it.
-  `Tab`, `Shift+Tab`, or `Ctrl+P` toggles anywhere, `/mode plan|build` works in
-  the composer, and the active mode is a colored badge in the header. Executing
-  a plan auto-switches to Build so edits are never denied. `/plan save` exports
-  the current plan to `.palicode/PLAN.md`.
+- **OpenCode-style Plan/Build agents:** `PLAN` and `BUILD` are now plain
+  primary agents. The plan agent keeps the full toolset (including shell) and
+  only denies file edits, except for `.palicode/PLAN.md`; other tools follow the
+  session permission rules. The structured planner, Plan panel, `/plan`
+  command, plan executor, and `palicode plan` / `run --plan` entry points were
+  removed. Switch with `Tab`, `Shift+Tab`, `Ctrl+P`, `/mode plan|build`, or
+  `/agent plan|build`.
 - **Unlimited agent loop:** `general.max_steps = 0` (the new default) removes the
   32-step ceiling. The loop ends when the model stops calling tools, like Claude
   Code/OpenCode. Headless `--max-turns` still sets an explicit cap.
@@ -21,11 +22,11 @@
   are bounded from the model catalog.
 - **Better answers:** answer-first system prompt for questions, model-aware
   capability profiles (`flash`/`mini`/`small`/`free` ids get the compact tool
-  set), a repo-context bundle for the planner, and optional `planner_model` /
-  `critic_model` overrides.
-- **Config:** split `max_plan_steps` and `max_subagent_steps` from the agent
-  loop; added `max_output_tokens`, `max_tool_calls`, `max_tool_result_chars`,
-  `research_reminder_calls`, and the no-progress knobs.
+  set) and optional `critic_model` overrides.
+- **Config:** split `max_subagent_steps` from the agent loop; added
+  `max_output_tokens`, `max_tool_calls`, `max_tool_result_chars`,
+  `research_reminder_calls`, and the no-progress knobs. Removed
+  `max_plan_steps`, `planner_model`, and the `focus_plan` keybinding.
 
 - TUI polish: consistent geometric glyph set (no emoji) with an ASCII fallback
   (`[tui] icons = "ascii"`), a true colorless theme for `NO_COLOR` and
@@ -37,6 +38,10 @@
   the draft, `Shift+Enter` inserts a newline on terminals with keyboard-protocol
   support (otherwise `Ctrl+J`), and the composer gains `Ctrl+A`, `Ctrl+W`,
   `Ctrl+U`, `Alt+Left/Right`, and multi-line Up/Down movement.
+- **Command palette:** `Ctrl+K` now finds builtin slash commands (`/help`,
+  `/rename`, …) instead of showing "no matches" for a slash query, falls back
+  to commands when no app action matches, keeps insert mode after inserting a
+  command, and replaces other pickers instead of being swallowed by them.
 - Mouse wheel now scrolls pickers and overlays (previously unreachable), and
   scrolls approval/question modals.
 

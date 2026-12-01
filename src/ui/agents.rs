@@ -9,6 +9,8 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct SubagentEntry {
+    /// Stable identity: the agent id when known, else its description.
+    pub key: String,
     pub description: String,
     pub state: SubagentState,
     pub message: Option<String>,
@@ -32,18 +34,52 @@ impl AgentPane {
         Self::default()
     }
 
-    pub fn update(&mut self, description: String, state: SubagentState, message: Option<String>) {
-        if let Some(entry) = self
+    pub fn update(
+        &mut self,
+        description: String,
+        state: SubagentState,
+        message: Option<String>,
+        id: Option<String>,
+    ) {
+        // Lifecycle events carry the agent id when the publisher knows it, so
+        // identical descriptions do not collapse into one entry. Events
+        // without an id fall back to description keying.
+        let key = id.clone().unwrap_or_else(|| description.clone());
+        let index = self
             .entries
-            .iter_mut()
-            .find(|entry| entry.description == description)
-        {
+            .iter()
+            .position(|entry| entry.key == key)
+            .or_else(|| {
+                // Without an id, lifecycle events must find the entry created
+                // by Started (which may be keyed by id) by description.
+                if id.is_none() {
+                    self.entries
+                        .iter()
+                        .position(|entry| {
+                            entry.description == description
+                                && entry.state == SubagentState::Started
+                        })
+                        .or_else(|| {
+                            self.entries
+                                .iter()
+                                .position(|entry| entry.description == description)
+                        })
+                } else {
+                    None
+                }
+            });
+        if let Some(index) = index {
+            let entry = &mut self.entries[index];
+            if id.is_some() {
+                entry.key = key;
+            }
             entry.state = state;
             if message.is_some() {
                 entry.message = message;
             }
         } else {
             self.entries.push(SubagentEntry {
+                key,
                 description,
                 state,
                 message,
@@ -58,19 +94,31 @@ impl AgentPane {
 
     pub fn set_transcript(
         &mut self,
+        id: Option<String>,
         description: String,
         lines: Vec<String>,
         path: Option<String>,
     ) {
-        if let Some(entry) = self
+        let key = id.clone().unwrap_or_else(|| description.clone());
+        let index = self
             .entries
-            .iter_mut()
-            .find(|entry| entry.description == description)
-        {
+            .iter()
+            .position(|entry| entry.key == key)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|entry| entry.description == description)
+            });
+        if let Some(index) = index {
+            let entry = &mut self.entries[index];
+            if id.is_some() {
+                entry.key = key;
+            }
             entry.transcript = lines;
             entry.transcript_path = path;
         } else {
             self.entries.push(SubagentEntry {
+                key,
                 description,
                 state: SubagentState::Finished,
                 message: None,
@@ -106,7 +154,7 @@ impl AgentPane {
         if self.entries.is_empty() {
             lines.push(Line::from(Span::styled("No subagents yet.", theme.dim())));
             lines.push(Line::from(Span::styled(
-                "The model can call task for read-only research.",
+                "The model can call task for research; worktree agents may mutate their own copy.",
                 theme.dim(),
             )));
             return lines;
@@ -197,12 +245,9 @@ impl AgentPane {
             .filter(|entry| entry.state == SubagentState::Started)
             .count();
         let text = if running > 0 {
-            format!("{running} running · j/k select · Enter transcript")
+            format!("{running} running · j/k select · Enter expand")
         } else {
-            format!(
-                "{} total · j/k select · Enter transcript",
-                self.entries.len()
-            )
+            format!("{} total · j/k select · Enter expand", self.entries.len())
         };
         Line::from(Span::styled(
             truncate_chars(&text, 60),
@@ -224,8 +269,10 @@ mod tests {
             "reviewer".to_string(),
             SubagentState::Finished,
             Some("done".to_string()),
+            None,
         );
         pane.set_transcript(
+            Some("agent_1".to_string()),
             "reviewer".to_string(),
             vec![
                 "user: check auth".to_string(),
@@ -246,16 +293,93 @@ mod tests {
     }
 
     #[test]
-    fn updates_existing_subagents_by_description() {
+    fn updates_existing_subagents_by_key() {
         let mut pane = AgentPane::new();
-        pane.update("research".to_string(), SubagentState::Started, None);
+        pane.update("research".to_string(), SubagentState::Started, None, None);
         pane.update(
             "research".to_string(),
             SubagentState::Finished,
             Some("done".to_string()),
+            None,
         );
         assert_eq!(pane.entries.len(), 1);
         assert_eq!(pane.entries[0].state, SubagentState::Finished);
         assert_eq!(pane.entries[0].message.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn keeps_same_description_with_different_ids_separate() {
+        let mut pane = AgentPane::new();
+        pane.update(
+            "research".to_string(),
+            SubagentState::Started,
+            None,
+            Some("agent_1".to_string()),
+        );
+        pane.update(
+            "research".to_string(),
+            SubagentState::Started,
+            None,
+            Some("agent_2".to_string()),
+        );
+        assert_eq!(pane.entries.len(), 2);
+        assert_eq!(pane.entries[0].key, "agent_1");
+        assert_eq!(pane.entries[1].key, "agent_2");
+        assert_eq!(pane.entries[0].description, "research");
+
+        // Lifecycle updates carrying ids must land on their own entry.
+        pane.update(
+            "research".to_string(),
+            SubagentState::Finished,
+            Some("done".to_string()),
+            Some("agent_1".to_string()),
+        );
+        pane.update(
+            "research".to_string(),
+            SubagentState::Failed,
+            Some("boom".to_string()),
+            Some("agent_2".to_string()),
+        );
+        assert_eq!(pane.entries.len(), 2);
+        assert_eq!(pane.entries[0].state, SubagentState::Finished);
+        assert_eq!(pane.entries[0].message.as_deref(), Some("done"));
+        assert_eq!(pane.entries[1].state, SubagentState::Failed);
+        assert_eq!(pane.entries[1].message.as_deref(), Some("boom"));
+
+        pane.set_transcript(
+            Some("agent_1".to_string()),
+            "research".to_string(),
+            vec!["assistant: first".to_string()],
+            None,
+        );
+        pane.set_transcript(
+            Some("agent_2".to_string()),
+            "research".to_string(),
+            vec!["assistant: second".to_string()],
+            None,
+        );
+        assert_eq!(pane.entries.len(), 2);
+        assert_eq!(pane.entries[0].transcript, vec!["assistant: first"]);
+        assert_eq!(pane.entries[1].transcript, vec!["assistant: second"]);
+    }
+
+    #[test]
+    fn idless_lifecycle_events_fall_back_to_description() {
+        let mut pane = AgentPane::new();
+        pane.update(
+            "research".to_string(),
+            SubagentState::Started,
+            None,
+            Some("agent_1".to_string()),
+        );
+        pane.update(
+            "research".to_string(),
+            SubagentState::Finished,
+            Some("done".to_string()),
+            None,
+        );
+        assert_eq!(pane.entries.len(), 1);
+        assert_eq!(pane.entries[0].key, "agent_1");
+        assert_eq!(pane.entries[0].state, SubagentState::Finished);
     }
 }

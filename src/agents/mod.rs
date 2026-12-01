@@ -21,7 +21,11 @@ pub struct AgentDefinition {
     pub deny: Vec<String>,
     /// Approval mode applied while this agent is active.
     pub approval: Option<ApprovalMode>,
-    /// Paths the agent may write even in a read-only mode (exact matches).
+    /// Deny file edits for this agent unless the target is in `write_allow`.
+    /// This mirrors OpenCode's plan policy: editing is blocked, shell and
+    /// other tools keep following the normal permission rules.
+    pub deny_edits: bool,
+    /// Paths the agent may write even when edits are denied (exact matches).
     pub write_allow: Vec<String>,
 }
 
@@ -256,45 +260,48 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             description: "Make changes: edit files, run commands, and verify.".to_string(),
             tools: Vec::new(),
             model: None,
-            prompt: "You are the build agent. Complete the user's task by editing the workspace, \
-                     running tools, and verifying the result. Read before editing, keep changes \
-                     focused, and report what changed."
+            prompt: "You are the build agent. Implement tasks end-to-end: make the change, verify \
+                     it by running the right test, build, or check, and report the outcome.\n\
+                     Read files before editing. Keep diffs minimal and focused, and match the \
+                     surrounding style.\n\
+                     Report what changed with concrete evidence (test/build output or git diff) \
+                     and cite paths as path:line.\n\
+                     Do not commit, push, or open PRs unless the user explicitly asks.\n\
+                     When a request is ambiguous or destructive, ask for clarification instead \
+                     of guessing. If you are blocked, say what remains."
                 .to_string(),
             source: AgentSource::BuiltIn,
             mode: AgentMode::Primary,
             deny: Vec::new(),
             approval: None,
+            deny_edits: false,
             write_allow: Vec::new(),
         },
         AgentDefinition {
             name: "plan".to_string(),
-            description: "Research and plan a task without modifying the workspace.".to_string(),
-            tools: [
-                "read_file",
-                "grep",
-                "glob",
-                "list_dir",
-                "repo_map",
-                "todo_write",
-                "write_file",
-            ]
-            .iter()
-            .map(|name| name.to_string())
-            .collect(),
-            model: None,
-            prompt:
-                "You are the plan agent. This session is read-only: do not modify files or run \
-                     mutating shell commands. Answer conceptual questions directly. When the user \
-                     asks for a plan, inspect only what is needed with a few focused read-only \
-                     calls, then reply with a concise, ordered plan: goals, steps with file paths, \
-                     verification, and open questions. Do not write files; the user can run \
-                     /plan save to export the plan."
+            description:
+                "Research and plan a task without editing project files. Edits are limited to \
+                 .palicode/PLAN.md."
                     .to_string(),
+            // Same tools as build. OpenCode's plan agent also keeps the full
+            // toolset and relies on permissions instead of hiding tools.
+            tools: Vec::new(),
+            model: None,
+            prompt: "You are the plan agent. You research and design; you do not implement.\n\
+                     Explore with read-only tools and prefer read-only shell commands.\n\
+                     Produce an ordered plan with concrete steps: files to touch, the approach, \
+                     and the verification command for each step. State trade-offs and risks.\n\
+                     Do not edit project files or configuration.\n\
+                     When asked to save a plan, write only .palicode/PLAN.md (create or replace) \
+                     and keep the reply short.\n\
+                     When the user is ready to implement, tell them to switch to the build agent."
+                .to_string(),
             source: AgentSource::BuiltIn,
             mode: AgentMode::Primary,
             deny: Vec::new(),
-            approval: Some(ApprovalMode::Plan),
-            write_allow: Vec::new(),
+            approval: None,
+            deny_edits: true,
+            write_allow: vec![".palicode/PLAN.md".to_string()],
         },
     ]
 }
@@ -354,6 +361,12 @@ fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
         .get("approval")
         .and_then(|values| values.first())
         .and_then(|value| ApprovalMode::parse(value));
+    let deny_edits = fields
+        .get("deny_edits")
+        .or_else(|| fields.get("deny-edits"))
+        .and_then(|values| values.first())
+        .and_then(|value| parse_bool(value))
+        .unwrap_or(false);
     let write_allow = fields
         .get("write_allow")
         .or_else(|| fields.get("write-allow"))
@@ -386,8 +399,17 @@ fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
         mode,
         deny,
         approval,
+        deny_edits,
         write_allow,
     })
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 fn user_agents_dir() -> Option<PathBuf> {
@@ -495,8 +517,10 @@ mod tests {
         assert!(names.contains(&"plan"));
         let plan = registry.get("plan").unwrap();
         assert_eq!(plan.mode, AgentMode::Primary);
-        assert_eq!(plan.approval, Some(ApprovalMode::Plan));
-        assert!(plan.write_allow.is_empty());
+        assert_eq!(plan.approval, None);
+        assert!(plan.tools.is_empty(), "plan should use the full toolset");
+        assert!(plan.deny_edits);
+        assert_eq!(plan.write_allow, vec![".palicode/PLAN.md"]);
         assert!(!registry.prompt_index().contains("build"));
     }
 

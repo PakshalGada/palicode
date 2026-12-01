@@ -1,7 +1,5 @@
 //! Agent worker: owns the session and communicates with the TUI via channels.
 
-use crate::agent::executor::{self, PlanOutcome};
-use crate::agent::plan::Plan;
 use crate::agent::{AgentEvent, AgentSession, CheckpointSink};
 use crate::approval::{
     ApprovalRequest, ApprovalResponse, Approver, Asker, QuestionAnswer, QuestionRequest,
@@ -30,11 +28,6 @@ pub enum AgentCommand {
         arguments: String,
     },
     LocalShell(String),
-    GeneratePlan(String),
-    ExecutePlan {
-        plan: Plan,
-        selected: Vec<usize>,
-    },
     SetModel(String),
     SetProvider(String),
     SetProviderModel {
@@ -114,11 +107,9 @@ pub enum UiMessage {
     },
     Error(String),
     TurnFinished,
-    PlanFinished(PlanOutcome),
     /// Persisted history finished loading in the background.
     Hydrated {
         messages: Vec<Message>,
-        plan: Option<Plan>,
         recovered: Option<String>,
     },
     /// The `@` file index is ready.
@@ -378,78 +369,6 @@ async fn run(
                     Err(err) => format!("! {command}\nERROR: {err:#}"),
                 };
                 let _ = ui.send(UiMessage::Agent(AgentEvent::Status(message)));
-                let _ = ui.send(UiMessage::TurnFinished);
-            }
-            AgentCommand::GeneratePlan(task) => {
-                let _ = ui.send(UiMessage::Status("planning…".to_string()));
-                let tools = session.registry().names();
-                let context = session.plan_context();
-                let cwd = session.context().cwd.clone();
-                match session
-                    .planner()
-                    .create_with_context(&task, &cwd, &tools, &context)
-                    .await
-                {
-                    Ok(plan) => {
-                        if let Some(store) = &store
-                            && let Err(err) = store.save_plan(&current_session, &plan)
-                        {
-                            warn!(error = %err, "cannot persist plan");
-                        }
-                        session.bus().publish(Event::Plan(plan));
-                    }
-                    Err(err) => {
-                        let message = format!("planning failed: {err:#}");
-                        session.bus().publish(Event::Error(message.clone()));
-                        let _ = ui.send(UiMessage::Error(message));
-                    }
-                }
-                let _ = ui.send(UiMessage::TurnFinished);
-            }
-            AgentCommand::ExecutePlan { mut plan, selected } => {
-                // A plan is executed by the writable build agent. Otherwise a
-                // plan started in Plan mode would be denied every edit.
-                if session.approval_mode() == ApprovalMode::Plan
-                    || session.active_agent() != Some("build")
-                {
-                    let _ = session.set_primary_agent_by_name("build");
-                    let build_mode = match config.general.approval_mode {
-                        ApprovalMode::Plan | ApprovalMode::DontAsk => ApprovalMode::AutoEdit,
-                        mode => mode,
-                    };
-                    session.set_approval_mode(build_mode);
-                    let _ = ui.send(UiMessage::AgentChanged {
-                        name: "build".to_string(),
-                        model: session.model().to_string(),
-                        mode: session.approval_mode(),
-                    });
-                }
-                let tx = ui.clone();
-                let mut sink = move |event: AgentEvent| {
-                    let _ = tx.send(UiMessage::Agent(event));
-                };
-                match executor::execute_plan(&mut session, &mut plan, &selected, &mut sink).await {
-                    Ok(outcome) => {
-                        if let Some(store) = &store
-                            && let Err(err) = store.save_plan(&current_session, &plan)
-                        {
-                            warn!(error = %err, "cannot persist plan status");
-                        }
-                        match session.maybe_compact().await {
-                            Ok(true) => session
-                                .bus()
-                                .publish(Event::Status("context compacted".to_string())),
-                            Ok(false) => {}
-                            Err(err) => {
-                                warn!(error = %err, "context compaction failed");
-                            }
-                        }
-                        let _ = ui.send(UiMessage::PlanFinished(outcome));
-                    }
-                    Err(err) => {
-                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
-                    }
-                }
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::SetModel(model) => {

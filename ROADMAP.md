@@ -50,8 +50,8 @@ pass, `cargo fmt --check` clean,
 - Multi-session dashboard (`palicode dashboard`) with background sessions,
   ordered prompt queues, interrupt/remove, goal loops with completion markers
   and round caps, plus dependency-aware subagent workflows (`palicode workflow`).
-- Session fork (`/fork`, `palicode sessions fork`) copies messages, plan, and
-  todos; share exports Markdown/JSON (`/share`, `palicode sessions share`) with
+- Session fork (`/fork`, `palicode sessions fork`) copies messages and todos;
+  share exports Markdown/JSON (`/share`, `palicode sessions share`) with
   secret redaction.
 - MIT license + Cargo release metadata; tag-triggered GitHub Release publishing
   with per-asset checksums/`SHA256SUMS`; `palicode update [--check]` with
@@ -106,7 +106,7 @@ Match Claude Code and OpenCode on the daily-driver terminal features below.
 | Provider presets | 10 built-in OpenAI-compatible/Anthropic presets + config blocks | custom models | models.dev catalog | P1 |
 | Model catalog, context, pricing | embedded catalog + `models --refresh` models.dev cache with offline fallback | yes | models.dev | Done |
 | MCP tools + prompts | resources only (`src/tools/mcp.rs:3`) | yes | yes | P0 |
-| Todo/task list tool | plan steps only | `TodoWrite` | yes | P0 |
+| Todo/task list tool | `todo_write` / `todo_read` | `TodoWrite` | yes | Done |
 | `/cost`, usage, cache tokens | status line + budget only | yes | yes | P0 |
 | Desktop/terminal notifications | no | yes | yes | P0 |
 | Plugins / custom tools | tools, commands, skills, agents, hooks, install/update/remove, marketplace indexes | marketplace | plugins + custom tools | Done |
@@ -172,7 +172,7 @@ redaction.
 Current state (verified in `src/ui/`):
 - Fixed 5-column layout (18/62/18) with a hard 100x22 minimum; below that it
   only prints "Terminal too small" (`app.rs:3039`).
-- Right rail is Plan + Agents only; no Tasks/Todo/Diff tabs.
+- Right rail is Agents + Todos + Diff tabs.
 - One crowded status line with hardcoded hints (`app.rs:3521`).
 - Only `mono-dark` / `mono-light` (`theme.rs`); no custom palettes or 256-color
   fallback.
@@ -191,7 +191,7 @@ Current state (verified in `src/ui/`):
 - Layout by size: >=140 cols three columns; 100-139 columns hide the right
   rail behind `Ctrl+B`; 70-99 columns single column with a tab bar; minimum
   60x18.
-- Right rail tabs: Plan, Tasks, Agents, Diff, Tools (`Alt+1..5`, `[`/`]`).
+- Right rail tabs: Agents, Todos, Diff, Tools (`Alt+1..4`, `[`/`]`).
 - Collapsible sidebar (`Ctrl+B`) and rail (`Ctrl+R`), persisted in `[tui]`.
 - Mouse-drag separators; double-click resets widths.
 - Status bar with priority truncation and segments: mode, model, git branch +

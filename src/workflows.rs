@@ -224,6 +224,8 @@ pub async fn run(
         Arc::new(config),
         EventBus::default(),
         1,
+        false,
+        Vec::new(),
     );
 
     let mut statuses: BTreeMap<String, StepStatus> = workflow

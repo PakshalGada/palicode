@@ -17,10 +17,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MAX_SUBAGENT_DEPTH: usize = 2;
+pub(crate) const MAX_SUBAGENT_DEPTH: usize = 2;
 const MAX_SUBAGENT_STEPS: usize = 32;
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ struct Shared {
     sequence: AtomicU64,
     notifications: Mutex<Vec<String>>,
     transcripts: Mutex<HashMap<String, PathBuf>>,
+    step_clamp_warned: AtomicBool,
 }
 
 pub struct SessionSubagentRunner {
@@ -40,6 +41,9 @@ pub struct SessionSubagentRunner {
     bus: EventBus,
     depth: usize,
     session_id: String,
+    /// The delegating session's edit policy, inherited by every child.
+    parent_deny_edits: bool,
+    parent_write_allow: Vec<String>,
     shared: Arc<Shared>,
 }
 
@@ -55,6 +59,8 @@ impl Clone for SessionSubagentRunner {
             bus: self.bus.clone(),
             depth: self.depth,
             session_id: self.session_id.clone(),
+            parent_deny_edits: self.parent_deny_edits,
+            parent_write_allow: self.parent_write_allow.clone(),
             shared: Arc::clone(&self.shared),
         }
     }
@@ -71,6 +77,8 @@ impl SessionSubagentRunner {
         config: Arc<Config>,
         bus: EventBus,
         depth: usize,
+        parent_deny_edits: bool,
+        parent_write_allow: Vec<String>,
     ) -> Self {
         let session_id = ctx.session_id.clone();
         Self {
@@ -83,6 +91,8 @@ impl SessionSubagentRunner {
             bus,
             depth,
             session_id,
+            parent_deny_edits,
+            parent_write_allow,
             shared: Arc::new(Shared::default()),
         }
     }
@@ -144,7 +154,7 @@ impl SessionSubagentRunner {
             .or_else(|| definition.as_ref().and_then(|agent| agent.model.clone()))
             .unwrap_or_else(|| self.model.clone());
 
-        let tools = if !request.allowed_tools.is_empty() {
+        let mut tools = if !request.allowed_tools.is_empty() {
             self.registry.subset(&request.allowed_tools)
         } else if let Some(definition) = &definition {
             if definition.tools.is_empty() {
@@ -155,6 +165,13 @@ impl SessionSubagentRunner {
         } else {
             self.registry.for_subagent()
         };
+        // A definition can explicitly deny tools even when the allowlist (or
+        // the default subagent set) would otherwise include them.
+        if let Some(definition) = &definition
+            && !definition.deny.is_empty()
+        {
+            tools = tools.without(&definition.deny);
+        }
         if tools.names().is_empty() {
             bail!(
                 "agent '{}' resolves to an empty tool allowlist",
@@ -194,50 +211,57 @@ impl SessionSubagentRunner {
             );
         }
         self.bus.publish(Event::Subagent {
+            id: Some(id.clone()),
             description: description.clone(),
             state: SubagentState::Started,
             message: Some(id.clone()),
         });
 
         let mut config = (*self.config).clone();
-        config.general.max_steps = config
-            .general
-            .max_subagent_steps
-            .clamp(2, MAX_SUBAGENT_STEPS);
+        let configured_steps = config.general.max_subagent_steps;
+        let clamped_steps = configured_steps.clamp(2, MAX_SUBAGENT_STEPS);
+        if (configured_steps == 0 || configured_steps != clamped_steps)
+            && !self.shared.step_clamp_warned.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                configured = configured_steps,
+                used = clamped_steps,
+                "general.max_subagent_steps is clamped to {clamped_steps}; \
+                 0 is treated as the minimum, not unlimited"
+            );
+        }
+        config.general.max_steps = clamped_steps;
+        if let Some(approval) = definition.as_ref().and_then(|agent| agent.approval) {
+            config.general.approval_mode = approval;
+        }
         let config = Arc::new(config);
 
+        // A subagent is treated as mutating only when it actually has a tool
+        // that can change the workspace; read-only research sets include
+        // bookkeeping tools like todo_write and ask_user.
         let mutating = tools.names().iter().any(|name| {
-            !matches!(
+            matches!(
                 *name,
-                "read_file"
-                    | "read_media"
-                    | "grep"
-                    | "glob"
-                    | "list_dir"
-                    | "git_status"
-                    | "git_diff"
-                    | "process_output"
-                    | "process_stop"
-                    | "web_fetch"
-                    | "web_search"
-                    | "lsp_diagnostics"
-                    | "skill"
+                "write_file"
+                    | "edit_file"
+                    | "multi_edit"
+                    | "apply_patch"
+                    | "replace_symbol"
+                    | "run_shell"
+                    | "test_runner"
+                    | "lsp_rename"
             )
         });
-        let system_prompt = request
-            .system_prompt
-            .clone()
-            .or_else(|| definition.as_ref().map(|agent| agent.prompt.clone()))
-            .unwrap_or_else(|| {
-                if mutating {
-                    format!(
-                        "You are a delegated coding agent working in {}.\nComplete the assigned task using the tools available to you. Verify your work and return a concise report.",
-                        ctx.cwd.display()
-                    )
-                } else {
-                    subagent_system_prompt(&ctx.cwd)
-                }
-            });
+        let role = if let Some(definition) = &definition {
+            definition.prompt.clone()
+        } else if mutating {
+            format!(
+                "You are a delegated coding agent working in {}.\nComplete the assigned task using the tools available to you. Verify your work and return a concise report (at most ~20 lines) with evidence.",
+                ctx.cwd.display()
+            )
+        } else {
+            subagent_system_prompt(&ctx.cwd)
+        };
 
         let mut session = AgentSession::new_internal(
             Arc::clone(&self.provider),
@@ -250,7 +274,27 @@ impl SessionSubagentRunner {
         );
         session.set_session_id(&id);
         session.set_effort(self.effort.clone());
-        session.set_system_prompt(system_prompt);
+        if let Some(prompt) = &request.system_prompt {
+            // A caller-provided prompt is a full override, but it still gets
+            // project context (and no agents index).
+            session.set_subagent_prompt_override(prompt.clone());
+        } else {
+            session.set_subagent_system_prompt(&role);
+        }
+        // Inherit the parent's edit policy; a definition may tighten it
+        // further. When the parent denies edits, its allowlist wins so a
+        // plan-mode parent cannot delegate its way around the gate.
+        let deny_edits =
+            self.parent_deny_edits || definition.as_ref().is_some_and(|agent| agent.deny_edits);
+        let write_allow = if self.parent_deny_edits {
+            self.parent_write_allow.clone()
+        } else {
+            definition
+                .as_ref()
+                .map(|agent| agent.write_allow.clone())
+                .unwrap_or_default()
+        };
+        session.set_edit_policy(deny_edits, write_allow);
         if let Some((_, messages)) = &initial
             && !messages.is_empty()
         {
@@ -264,7 +308,7 @@ impl SessionSubagentRunner {
             &self.session_id,
             &id,
             &description,
-            request.agent.as_deref(),
+            request,
             &model,
             &messages,
         );
@@ -292,6 +336,7 @@ impl SessionSubagentRunner {
             .await;
         if let Ok(path) = &transcript {
             self.bus.publish(Event::SubagentTranscript {
+                id: Some(id.clone()),
                 description: description.clone(),
                 lines: lines_for(&messages),
                 path: Some(path.display().to_string()),
@@ -306,6 +351,7 @@ impl SessionSubagentRunner {
                     turn.text.trim().to_string()
                 };
                 self.bus.publish(Event::Subagent {
+                    id: Some(id.clone()),
                     description,
                     state: SubagentState::Finished,
                     message: Some(one_line(&summary, 240)),
@@ -321,6 +367,7 @@ impl SessionSubagentRunner {
             }
             Err(err) => {
                 self.bus.publish(Event::Subagent {
+                    id: Some(id.clone()),
                     description,
                     state: SubagentState::Failed,
                     message: Some(one_line(&format!("{err:#}"), 240)),
@@ -391,6 +438,9 @@ impl SubagentRunner for SessionSubagentRunner {
             prompt: prompt.to_string(),
             agent: file.agent.clone(),
             model: Some(file.model.clone()),
+            allowed_tools: file.allowed_tools.clone(),
+            system_prompt: file.system_prompt.clone(),
+            worktree: file.worktree,
             ..Default::default()
         };
         self.execute(
@@ -415,6 +465,15 @@ struct TranscriptFile {
     agent: Option<String>,
     model: String,
     updated: i64,
+    /// Per-run tool override, persisted so continuation uses the same set.
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    /// Per-run system-prompt override, persisted for continuation.
+    #[serde(default)]
+    system_prompt: Option<String>,
+    /// Whether the run happened in a throwaway worktree.
+    #[serde(default)]
+    worktree: bool,
     messages: Vec<Message>,
 }
 
@@ -434,7 +493,7 @@ fn save_transcript(
     session_id: &str,
     id: &str,
     description: &str,
-    agent: Option<&str>,
+    request: &SubagentRequest,
     model: &str,
     messages: &[Message],
 ) -> Result<PathBuf> {
@@ -452,12 +511,15 @@ fn save_transcript(
     let file = TranscriptFile {
         id: id.to_string(),
         description: description.to_string(),
-        agent: agent.map(str::to_string),
+        agent: request.agent.clone(),
         model: model.to_string(),
         updated: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0),
+        allowed_tools: request.allowed_tools.clone(),
+        system_prompt: request.system_prompt.clone(),
+        worktree: request.worktree,
         messages: redacted,
     };
     std::fs::write(&path, serde_json::to_vec_pretty(&file)?)?;
@@ -498,7 +560,7 @@ fn subagent_system_prompt(cwd: &Path) -> String {
         "You are a read-only research subagent working in {cwd}.\n\
          Use read_file, grep, glob, list_dir, git_status and git_diff to investigate.\n\
          You cannot modify files or run shell commands. Never claim to have changed anything.\n\
-         Return a concise report with concrete file paths and line numbers.\n\
+         Return a concise report of at most ~15 lines, with concrete file paths and line numbers.\n\
          If you cannot answer, state exactly what is missing.",
         cwd = cwd.display()
     )
@@ -549,19 +611,141 @@ mod tests {
         }
     }
 
-    fn runner(dir: &Path) -> SessionSubagentRunner {
-        let config = Arc::new(Config::default());
+    struct ScriptedProvider {
+        responses: Mutex<std::collections::VecDeque<ChatResponse>>,
+        tools_seen: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(responses: Vec<ChatResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into()),
+                tools_seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn tool_names_seen(&self) -> Vec<Vec<String>> {
+            self.tools_seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn base_url(&self) -> &str {
+            "http://localhost"
+        }
+
+        async fn chat_stream(&self, request: ChatRequest) -> Result<ProviderStream> {
+            self.tools_seen.lock().unwrap().push(
+                request
+                    .tools
+                    .iter()
+                    .map(|spec| spec.function.name.clone())
+                    .collect(),
+            );
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| ChatResponse {
+                    content: "done".to_string(),
+                    ..ChatResponse::default()
+                });
+            let (tx, stream) = ProviderStream::channel(4);
+            tx.send(Ok(StreamEvent::Finished(response))).await.unwrap();
+            drop(tx);
+            Ok(stream)
+        }
+
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(vec!["scripted".to_string()])
+        }
+    }
+
+    fn runner_with(
+        dir: &Path,
+        provider: Arc<dyn Provider>,
+        config: Config,
+        parent_deny_edits: bool,
+        parent_write_allow: Vec<String>,
+    ) -> SessionSubagentRunner {
         let ctx = ToolContext::from_config(dir, &ToolsConfig::default()).unwrap();
         SessionSubagentRunner::new(
-            Arc::new(EchoProvider),
+            provider,
             "echo".to_string(),
             None,
             ToolRegistry::with_defaults(),
             ctx,
-            config,
+            Arc::new(config),
             EventBus::default(),
             0,
+            parent_deny_edits,
+            parent_write_allow,
         )
+    }
+
+    fn runner(dir: &Path) -> SessionSubagentRunner {
+        runner_with(
+            dir,
+            Arc::new(EchoProvider),
+            Config::default(),
+            false,
+            Vec::new(),
+        )
+    }
+
+    fn write_agent(dir: &Path, name: &str, front_matter: &str) {
+        std::fs::create_dir_all(dir.join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.join(format!(".palicode/agents/{name}.md")),
+            format!("---\n{front_matter}\n---\nYou are a delegated writer."),
+        )
+        .unwrap();
+    }
+
+    fn write_call(path: &str, content: &str) -> ChatResponse {
+        ChatResponse {
+            content: String::new(),
+            tool_calls: vec![crate::provider::ToolCall {
+                id: format!("call_{path}"),
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({"path": path, "content": content}).to_string(),
+            }],
+            ..ChatResponse::default()
+        }
+    }
+
+    fn task_call(agent: &str, prompt: &str) -> ChatResponse {
+        ChatResponse {
+            content: String::new(),
+            tool_calls: vec![crate::provider::ToolCall {
+                id: "call_task".to_string(),
+                name: "task".to_string(),
+                arguments: serde_json::json!({
+                    "description": "delegate",
+                    "prompt": prompt,
+                    "agent": agent,
+                })
+                .to_string(),
+            }],
+            ..ChatResponse::default()
+        }
+    }
+
+    fn system_prompt_from_transcript(output: &SubagentOutput) -> String {
+        let path = output.transcript_path.as_ref().unwrap();
+        let data = std::fs::read(path).unwrap();
+        let file: TranscriptFile = serde_json::from_slice(&data).unwrap();
+        file.messages
+            .iter()
+            .find(|message| message.role == Role::System)
+            .and_then(|message| message.content.clone())
+            .unwrap()
     }
 
     #[tokio::test]
@@ -651,5 +835,261 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("background agent did not report completion");
+    }
+
+    #[tokio::test]
+    async fn named_agent_deny_edits_blocks_writes_when_delegated() {
+        let dir = tempdir().unwrap();
+        write_agent(
+            dir.path(),
+            "writer",
+            "description: Writes files\ntools: [write_file]\ndeny_edits: true",
+        );
+        let mut config = Config::default();
+        config.general.approval_mode = crate::config::ApprovalMode::FullAuto;
+        let provider = ScriptedProvider::new(vec![
+            write_call("note.txt", "nope"),
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let runner = runner_with(dir.path(), provider, config, false, Vec::new());
+        let output = runner
+            .run(SubagentRequest {
+                description: "write".to_string(),
+                prompt: "write note.txt".to_string(),
+                agent: Some("writer".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!dir.path().join("note.txt").exists());
+        let text = runner.transcript(&output.id).unwrap().join("\n");
+        assert!(text.contains("cannot edit project files"));
+    }
+
+    #[tokio::test]
+    async fn plan_parent_blocks_delegated_writes_outside_plan_file() {
+        let dir = tempdir().unwrap();
+        write_agent(
+            dir.path(),
+            "writer",
+            "description: Writes files\ntools: [write_file]",
+        );
+        let mut config = Config::default();
+        config.general.approval_mode = crate::config::ApprovalMode::FullAuto;
+        let provider = ScriptedProvider::new(vec![
+            write_call("other.txt", "nope"),
+            write_call(".palicode/PLAN.md", "# Plan"),
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let runner = runner_with(
+            dir.path(),
+            provider,
+            config,
+            true,
+            vec![".palicode/PLAN.md".to_string()],
+        );
+        let output = runner
+            .run(SubagentRequest {
+                description: "write".to_string(),
+                prompt: "write the plan".to_string(),
+                agent: Some("writer".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!dir.path().join("other.txt").exists());
+        assert!(dir.path().join(".palicode/PLAN.md").exists());
+        let text = runner.transcript(&output.id).unwrap().join("\n");
+        assert!(text.contains("cannot edit project files"));
+    }
+
+    #[tokio::test]
+    async fn plan_parent_blocks_grandchild_writes_outside_plan_file() {
+        let dir = tempdir().unwrap();
+        // The middle agent can delegate again, so the depth-2 runner must
+        // inherit the plan parent's edit lock instead of the constructor's
+        // default (deny_edits = false).
+        write_agent(
+            dir.path(),
+            "delegator",
+            "description: Delegates\ntools: [task, write_file]",
+        );
+        write_agent(
+            dir.path(),
+            "writer",
+            "description: Writes files\ntools: [write_file]",
+        );
+        let mut config = Config::default();
+        config.general.approval_mode = crate::config::ApprovalMode::FullAuto;
+        // Keep the task tool in the child registry regardless of provider.
+        config.general.model_profile = crate::config::ModelProfile::Full;
+        let provider = ScriptedProvider::new(vec![
+            task_call("writer", "write other.txt then the plan"),
+            write_call("other.txt", "nope"),
+            write_call(".palicode/PLAN.md", "# Plan"),
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let runner = runner_with(
+            dir.path(),
+            provider,
+            config,
+            true,
+            vec![".palicode/PLAN.md".to_string()],
+        );
+        runner
+            .run(SubagentRequest {
+                description: "delegate".to_string(),
+                prompt: "delegate the write".to_string(),
+                agent: Some("delegator".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!dir.path().join("other.txt").exists());
+        assert!(dir.path().join(".palicode/PLAN.md").exists());
+    }
+
+    #[tokio::test]
+    async fn continuation_preserves_per_run_overrides() {
+        let dir = tempdir().unwrap();
+        let provider = ScriptedProvider::new(Vec::new());
+        let runner = runner_with(
+            dir.path(),
+            provider.clone(),
+            Config::default(),
+            false,
+            Vec::new(),
+        );
+        let first = runner
+            .run(SubagentRequest {
+                description: "read".to_string(),
+                prompt: "first".to_string(),
+                allowed_tools: vec!["read_file".to_string()],
+                system_prompt: Some("CUSTOM SUBAGENT PROMPT".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let saved: TranscriptFile = serde_json::from_slice(
+            &std::fs::read(first.transcript_path.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.allowed_tools, vec!["read_file".to_string()]);
+        assert_eq!(
+            saved.system_prompt.as_deref(),
+            Some("CUSTOM SUBAGENT PROMPT")
+        );
+        assert!(!saved.worktree);
+
+        runner.continue_agent(&first.id, "second").await.unwrap();
+        let seen = provider.tool_names_seen();
+        assert_eq!(seen.len(), 2, "both runs should reach the provider");
+        for tools in &seen {
+            assert_eq!(
+                tools,
+                &vec!["read_file".to_string()],
+                "continuation must keep the per-run tool allowlist"
+            );
+        }
+    }
+
+    #[test]
+    fn old_transcripts_load_with_default_overrides() {
+        let data = serde_json::json!({
+            "id": "agent_old",
+            "description": "old",
+            "agent": null,
+            "model": "echo",
+            "updated": 0,
+            "messages": []
+        });
+        let file: TranscriptFile = serde_json::from_value(data).unwrap();
+        assert!(file.allowed_tools.is_empty());
+        assert!(file.system_prompt.is_none());
+        assert!(!file.worktree);
+    }
+
+    #[tokio::test]
+    async fn subagent_prompt_has_base_rules_and_context_but_no_delegation_index() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/conventions.md"),
+            "Always use tabs.",
+        )
+        .unwrap();
+        // A defined agent makes the primary delegation index non-empty, so its
+        // absence below is meaningful.
+        write_agent(
+            dir.path(),
+            "reviewer",
+            "description: Reviews changes\ntools: [read_file]",
+        );
+        let runner = runner(dir.path());
+        let output = runner
+            .run(SubagentRequest {
+                description: "look".to_string(),
+                prompt: "hello".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let prompt = system_prompt_from_transcript(&output);
+        assert!(prompt.contains("You are palicode"));
+        assert!(prompt.contains("Never invent file contents"));
+        assert!(!prompt.contains("Delegate with task"));
+        assert!(prompt.contains("<conventions>"));
+        assert!(prompt.contains("Always use tabs."));
+        assert!(prompt.contains("read-only research subagent"));
+    }
+
+    #[tokio::test]
+    async fn continued_agent_keeps_its_tool_restriction() {
+        let dir = tempdir().unwrap();
+        write_agent(
+            dir.path(),
+            "reader",
+            "description: Reads files\ntools: [read_file]",
+        );
+        let provider = ScriptedProvider::new(Vec::new());
+        let runner = runner_with(
+            dir.path(),
+            provider.clone(),
+            Config::default(),
+            false,
+            Vec::new(),
+        );
+        let first = runner
+            .run(SubagentRequest {
+                description: "read".to_string(),
+                prompt: "first".to_string(),
+                agent: Some("reader".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        runner.continue_agent(&first.id, "second").await.unwrap();
+        let seen = provider.tool_names_seen();
+        assert!(seen.len() >= 2, "expected both runs to reach the provider");
+        for tools in seen {
+            assert_eq!(
+                tools,
+                vec!["read_file".to_string()],
+                "continuation must keep the definition's tool subset"
+            );
+        }
     }
 }
