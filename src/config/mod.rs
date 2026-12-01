@@ -664,8 +664,139 @@ impl LspConfig {
                 language_id,
             ));
         }
+        if self.enabled {
+            return preset_for_extension(&extension);
+        }
         None
     }
+}
+
+/// Built-in language servers used when `[lsp] enabled = true` and no explicit
+/// server matches. The binary must be installed; palicode never downloads it.
+fn preset_for_extension(extension: &str) -> Option<(String, LspServerConfig, String)> {
+    let (name, command, args, extensions, language_id, root_markers) = match extension {
+        "rs" => (
+            "rust",
+            "rust-analyzer",
+            &[][..],
+            &["rs"][..],
+            "rust",
+            &["Cargo.toml"][..],
+        ),
+        "py" | "pyi" => (
+            "python",
+            "pyright-langserver",
+            &["--stdio"][..],
+            &["py", "pyi"][..],
+            "python",
+            &["pyproject.toml", "setup.py", "requirements.txt"][..],
+        ),
+        "ts" | "tsx" | "mts" | "cts" => (
+            "typescript",
+            "typescript-language-server",
+            &["--stdio"][..],
+            &["ts", "tsx", "mts", "cts"][..],
+            "typescript",
+            &["tsconfig.json", "package.json"][..],
+        ),
+        "js" | "jsx" | "mjs" | "cjs" => (
+            "javascript",
+            "typescript-language-server",
+            &["--stdio"][..],
+            &["js", "jsx", "mjs", "cjs"][..],
+            "javascript",
+            &["jsconfig.json", "package.json"][..],
+        ),
+        "go" => ("go", "gopls", &[][..], &["go"][..], "go", &["go.mod"][..]),
+        "c" | "h" => (
+            "c",
+            "clangd",
+            &[][..],
+            &["c", "h"][..],
+            "c",
+            &["compile_commands.json", "CMakeLists.txt", "Makefile"][..],
+        ),
+        "cc" | "cpp" | "cxx" | "hpp" => (
+            "cpp",
+            "clangd",
+            &[][..],
+            &["cc", "cpp", "cxx", "hpp"][..],
+            "cpp",
+            &["compile_commands.json", "CMakeLists.txt", "Makefile"][..],
+        ),
+        "java" => (
+            "java",
+            "jdtls",
+            &[][..],
+            &["java"][..],
+            "java",
+            &["pom.xml", "build.gradle", "settings.gradle"][..],
+        ),
+        "rb" => (
+            "ruby",
+            "ruby-lsp",
+            &[][..],
+            &["rb"][..],
+            "ruby",
+            &["Gemfile"][..],
+        ),
+        "php" => (
+            "php",
+            "intelephense",
+            &["--stdio"][..],
+            &["php"][..],
+            "php",
+            &["composer.json"][..],
+        ),
+        "lua" => (
+            "lua",
+            "lua-language-server",
+            &[][..],
+            &["lua"][..],
+            "lua",
+            &[".luarc.json", "stylua.toml"][..],
+        ),
+        "sh" | "bash" | "zsh" => (
+            "bash",
+            "bash-language-server",
+            &["start"][..],
+            &["sh", "bash", "zsh"][..],
+            "shellscript",
+            &[".shellcheckrc"][..],
+        ),
+        "yaml" | "yml" => (
+            "yaml",
+            "yaml-language-server",
+            &["--stdio"][..],
+            &["yaml", "yml"][..],
+            "yaml",
+            &[".yamllint"][..],
+        ),
+        "json" | "jsonc" => (
+            "json",
+            "vscode-json-language-server",
+            &["--stdio"][..],
+            &["json", "jsonc"][..],
+            "json",
+            &["package.json"][..],
+        ),
+        _ => return None,
+    };
+    Some((
+        name.to_string(),
+        LspServerConfig {
+            command: command.to_string(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            extensions: extensions.iter().map(|ext| (*ext).to_string()).collect(),
+            language_id: language_id.to_string(),
+            timeout_secs: 15,
+            root_markers: root_markers
+                .iter()
+                .map(|marker| (*marker).to_string())
+                .collect(),
+        },
+        language_id.to_string(),
+    ))
 }
 
 fn inferred_extensions(name: &str) -> Vec<String> {
@@ -1555,11 +1686,6 @@ impl Config {
         if self.web.max_bytes < 1_024 {
             bail!("web.max_bytes must be at least 1024");
         }
-        if self.lsp.enabled && self.lsp.command.trim().is_empty() && self.lsp.servers.is_empty() {
-            bail!(
-                "lsp.command must be set when lsp.enabled is true (or configure [lsp.servers.*])"
-            );
-        }
         for (name, server) in &self.lsp.servers {
             if server.command.trim().is_empty() {
                 bail!("lsp.servers.{name}.command must not be empty");
@@ -1572,7 +1698,11 @@ impl Config {
             bail!("output.style must be default, concise, or verbose");
         }
         for (index, hook) in self.hooks.rules.iter().enumerate() {
-            if hook.command.trim().is_empty() {
+            if hook.kind.eq_ignore_ascii_case("http") {
+                if hook.url.trim().is_empty() {
+                    bail!("hooks.rules[{index}].url must not be empty for http hooks");
+                }
+            } else if hook.command.trim().is_empty() {
                 bail!("hooks.rules[{index}].command must not be empty");
             }
             if hook.timeout_secs == 0 || hook.timeout_secs > 600 {
@@ -1861,6 +1991,21 @@ mod tests {
         assert_eq!(parse_effort(" LOW ").unwrap(), "low");
         assert_eq!(parse_effort("extra-high").unwrap(), "xhigh");
         assert!(parse_effort("turbo").is_err());
+    }
+
+    #[test]
+    fn lsp_presets_work_when_enabled_without_explicit_servers() {
+        let mut config = Config::default();
+        config.lsp.enabled = true;
+        config.validate().unwrap();
+        let (name, server, language) = config.lsp.server_for_extension("rs").unwrap();
+        assert_eq!(name, "rust");
+        assert_eq!(server.command, "rust-analyzer");
+        assert_eq!(language, "rust");
+        let (name, server, _) = config.lsp.server_for_extension("ts").unwrap();
+        assert_eq!(name, "typescript");
+        assert_eq!(server.command, "typescript-language-server");
+        assert!(config.lsp.server_for_extension("txt").is_none());
     }
 
     #[test]

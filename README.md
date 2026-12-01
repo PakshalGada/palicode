@@ -26,6 +26,13 @@ binary.
   `additional_context`, `replace_output`, and `fail_closed`.
 - **Durable memory**: `/remember`, `/dream`, and `palicode memory remember|dream`
   write inspectable Markdown under the global or workspace memory root.
+- **Formatter and LSP presets**: `[tools.formatters] enabled = true` runs
+  rustfmt/gofmt/ruff/prettier/biome/shfmt/clang-format and more;
+  `[lsp] enabled = true` starts rust-analyzer, pyright, typescript-language-server,
+  gopls, clangd, jdtls, ruby-lsp, intelephense, lua-language-server,
+  bash-language-server, yaml-language-server, or vscode-json-language-server.
+- **Worktree apply**: kept subagent worktrees can be inspected, applied with
+  `git apply --3way`, or removed from the CLI.
 
 ## Install
 
