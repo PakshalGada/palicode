@@ -349,11 +349,13 @@ impl SessionManager {
         if !messages.is_empty() {
             session.import_messages(messages);
         }
-        if let Some(store) = &self.store
-            && let Ok(Some(saved)) = store.session_agent(&id)
-            && session.active_agent() != Some(saved.as_str())
-        {
-            let _ = session.set_primary_agent_by_name(&saved);
+        if let Some(store) = &self.store {
+            session.set_telemetry_store(store.clone());
+            if let Ok(Some(saved)) = store.session_agent(&id)
+                && session.active_agent() != Some(saved.as_str())
+            {
+                let _ = session.set_primary_agent_by_name(&saved);
+            }
         }
         let agent = session.active_agent().unwrap_or("build").to_string();
 

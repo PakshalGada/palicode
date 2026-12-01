@@ -20,6 +20,7 @@ mod search;
 mod semantic;
 mod session;
 mod skill;
+mod stats;
 
 use crate::config::{ApprovalMode, Config};
 use crate::provider;
@@ -535,6 +536,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show local usage, cost, and tool reliability
+    Stats {
+        /// Window in days (default 7)
+        #[arg(long, value_name = "N", default_value_t = 7)]
+        days: u64,
+        /// Include every project
+        #[arg(long)]
+        all: bool,
+        /// Project directory to report on (default: current directory)
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+        /// Include models and tools
+        #[arg(long)]
+        full: bool,
+        /// Include the per-model table
+        #[arg(long)]
+        models: bool,
+        /// Include the per-tool table
+        #[arg(long)]
+        tools: bool,
+        /// Include cost details
+        #[arg(long)]
+        cost: bool,
+    },
     /// Print the effective config, or write an example config
     Config {
         /// Write the commented example config to the config path
@@ -594,6 +622,36 @@ enum MemoryAction {
     Dismiss {
         /// Candidate id, or `all` (default)
         id: Option<String>,
+    },
+    /// Add a durable note to the file-based memory inbox
+    Remember {
+        /// Note text
+        #[arg(value_name = "TEXT", trailing_var_arg = true, required = true)]
+        text: Vec<String>,
+        /// Store in global memory instead of workspace memory
+        #[arg(long)]
+        global: bool,
+    },
+    /// Consolidate inbox observations into topics
+    Dream {
+        /// Use global memory
+        #[arg(long)]
+        global: bool,
+    },
+    /// List inbox observations
+    Observations {
+        /// Use global memory
+        #[arg(long)]
+        global: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Alias for `dream`
+    Flush {
+        /// Use global memory
+        #[arg(long)]
+        global: bool,
     },
 }
 
@@ -1217,6 +1275,31 @@ pub async fn run() -> Result<i32> {
             agents::run(&config, &cwd, json)?;
             0
         }
+        Command::Stats {
+            days,
+            all,
+            project,
+            json,
+            full,
+            models,
+            tools,
+            cost,
+        } => {
+            stats::run(
+                stats::StatsOptions {
+                    days,
+                    all,
+                    project,
+                    json,
+                    full,
+                    models,
+                    tools,
+                    cost,
+                },
+                &cwd,
+            )?;
+            0
+        }
         Command::Config { init, force, show } => {
             handle_config(&config, &config_path, init, force, show)?;
             0
@@ -1226,7 +1309,7 @@ pub async fn run() -> Result<i32> {
 }
 
 fn print_completions(shell: &str) -> Result<()> {
-    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions trust auth plugin memory tools completions man doctor purge cleanup update config help";
+    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions trust auth plugin memory tools stats completions man doctor purge cleanup update config help";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => println!(
             r#"_palicode() {{
@@ -1858,6 +1941,58 @@ fn memory_command(cwd: &Path, action: MemoryAction) -> Result<()> {
             let ids = memory_ids(id.as_deref())?;
             let dismissed = crate::autolearn::dismiss_pending(&store, cwd, ids.as_deref())?;
             println!("dismissed {dismissed} memory candidate(s)");
+        }
+        MemoryAction::Remember { text, global } => {
+            let note = text.join(" ");
+            let scope = if global {
+                crate::memory::v2::Scope::Global
+            } else {
+                crate::memory::v2::Scope::Workspace
+            };
+            let path = crate::memory::v2::remember(cwd, scope, &note)?;
+            println!("remembered in {}", path.display());
+        }
+        MemoryAction::Dream { global } | MemoryAction::Flush { global } => {
+            let scope = if global {
+                crate::memory::v2::Scope::Global
+            } else {
+                crate::memory::v2::Scope::Workspace
+            };
+            let report = crate::memory::v2::dream(cwd, scope)?;
+            println!(
+                "consolidated {} observation(s) into {} topic(s); archived {}",
+                report.processed, report.topics, report.archived
+            );
+        }
+        MemoryAction::Observations { global, json } => {
+            let scope = if global {
+                crate::memory::v2::Scope::Global
+            } else {
+                crate::memory::v2::Scope::Workspace
+            };
+            let observations = crate::memory::v2::observations(cwd, scope)?;
+            if json {
+                let rows: Vec<serde_json::Value> = observations
+                    .iter()
+                    .map(|observation| {
+                        serde_json::json!({
+                            "path": observation.path.display().to_string(),
+                            "content": observation.content,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if observations.is_empty() {
+                println!("No pending observations. Use `palicode memory remember <text>`.");
+            } else {
+                for observation in observations {
+                    println!(
+                        "{}\n{}\n",
+                        observation.path.display(),
+                        observation.content.trim()
+                    );
+                }
+            }
         }
     }
     Ok(())

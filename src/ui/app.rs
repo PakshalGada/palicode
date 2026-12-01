@@ -353,16 +353,26 @@ struct QuestionModal {
 }
 
 enum Overlay {
-    Help { scroll: u16 },
+    Help {
+        scroll: u16,
+    },
     Palette(PaletteState),
     Models(ModelPicker),
     Tools(ToolsOverlay),
     Settings(SettingsState),
-    Permissions { text: String, scroll: u16 },
+    Permissions {
+        text: String,
+        scroll: u16,
+    },
     Mentions(MentionState),
     Commands(CommandState),
     Sessions(SessionListState),
     Rail(RailState),
+    PlanReview {
+        path: String,
+        content: String,
+        scroll: u16,
+    },
 }
 
 struct Toast {
@@ -825,7 +835,7 @@ impl App {
                     scroll.saturating_add(1)
                 };
             }
-            Overlay::Help { scroll } => {
+            Overlay::Help { scroll } | Overlay::PlanReview { scroll, .. } => {
                 *scroll = if delta < 0 {
                     scroll.saturating_sub(1)
                 } else {
@@ -953,7 +963,8 @@ impl App {
             | Some(Overlay::Permissions { .. })
             | Some(Overlay::Mentions(_))
             | Some(Overlay::Commands(_))
-            | Some(Overlay::Rail(_)) => {}
+            | Some(Overlay::Rail(_))
+            | Some(Overlay::PlanReview { .. }) => {}
             None => {
                 if self.focus == Focus::Chat && self.chat_insert {
                     if text.contains('\n') || text.len() > 500 {
@@ -1583,6 +1594,7 @@ impl App {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalResponse::Allow),
             KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalResponse::AllowAlways),
             KeyCode::Char('p') | KeyCode::Char('P') => Some(ApprovalResponse::AllowProject),
+            KeyCode::Char('g') | KeyCode::Char('G') => Some(ApprovalResponse::AllowSaved),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 Some(ApprovalResponse::Deny {
                     reason: "denied by user".to_string(),
@@ -1613,6 +1625,7 @@ impl App {
                 ApprovalResponse::Allow => format!("Allowed {tool}"),
                 ApprovalResponse::AllowAlways => format!("Allowed {tool} for this session"),
                 ApprovalResponse::AllowProject => format!("Allowed {tool} in project config"),
+                ApprovalResponse::AllowSaved => format!("Saved a grant for {tool}"),
                 ApprovalResponse::Deny { .. } => format!("Denied {tool}"),
             };
             let color = match response {
@@ -1738,6 +1751,8 @@ impl App {
         let mut command_space = false;
         let mut switch_to: Option<String> = None;
         let mut delete_target: Option<String> = None;
+        let mut approve_plan = false;
+        let mut request_plan_changes = false;
 
         match &mut overlay {
             Overlay::Help { scroll } => match key.code {
@@ -1976,6 +1991,25 @@ impl App {
                     _ => {}
                 }
             }
+            Overlay::PlanReview { scroll, .. } => match key.code {
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    approve_plan = true;
+                    close = true;
+                }
+                KeyCode::Char('r')
+                | KeyCode::Char('R')
+                | KeyCode::Char('s')
+                | KeyCode::Char('S') => {
+                    request_plan_changes = true;
+                    close = true;
+                }
+                KeyCode::Char('q') | KeyCode::Esc => close = true,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                _ => {}
+            },
             Overlay::Models(picker) => {
                 let models = filtered_models(picker);
                 match key.code {
@@ -2122,6 +2156,19 @@ impl App {
         }
         if let Some(id) = delete_target {
             self.delete_session(id);
+        }
+        if approve_plan {
+            self.send(AgentCommand::ApprovePlan);
+            self.notify(
+                "Plan approved; switching to Build",
+                self.theme.palette.success,
+            );
+        }
+        if request_plan_changes {
+            self.send(AgentCommand::RequestPlanChanges(
+                "Please revise the plan and resubmit it for review.".to_string(),
+            ));
+            self.notify("Requested plan changes", self.theme.palette.warning);
         }
         if let Some(action) = action {
             self.perform_action(action);
@@ -2449,6 +2496,20 @@ impl App {
         }
         if value == "/memory" {
             self.send(AgentCommand::ShowMemory);
+            return;
+        }
+        if let Some(note) = value.strip_prefix("/remember ") {
+            if note.trim().is_empty() {
+                self.notify("Usage: /remember <note>", self.theme.palette.warning);
+            } else {
+                self.chat.push_user(value.clone());
+                self.send(AgentCommand::Remember(note.trim().to_string()));
+            }
+            return;
+        }
+        if value == "/dream" || value == "/flush" {
+            self.chat.push_user(value.clone());
+            self.send(AgentCommand::Dream);
             return;
         }
         if value.starts_with("/memory ") {
@@ -3948,6 +4009,21 @@ impl App {
             AgentEvent::AssistantMessage => {
                 self.chat.end_streaming();
             }
+            AgentEvent::PlanSubmitted { path, content } => {
+                self.overlay = Some(Overlay::PlanReview {
+                    path,
+                    content,
+                    scroll: 0,
+                });
+                self.status_text = "plan review".to_string();
+                self.notify(
+                    "Plan ready: approve or request changes",
+                    self.theme.palette.accent,
+                );
+            }
+            AgentEvent::PlanStateChanged { state } => {
+                self.status_text = format!("plan {}", state.as_str());
+            }
             AgentEvent::ToolCall {
                 id,
                 name,
@@ -4210,6 +4286,11 @@ impl App {
                 Overlay::Commands(state) => self.render_commands(frame, state),
                 Overlay::Sessions(state) => self.render_session_list(frame, state),
                 Overlay::Rail(state) => self.render_rail_overlay(frame, state),
+                Overlay::PlanReview {
+                    path,
+                    content,
+                    scroll,
+                } => self.render_plan_review(frame, path, content, *scroll),
             }
         }
         self.overlay = overlay;
@@ -5526,6 +5607,23 @@ impl App {
         frame.render_widget(paragraph, inner);
     }
 
+    fn render_plan_review(&self, frame: &mut Frame, path: &str, content: &str, scroll: u16) {
+        let popup = popup_rect(frame.area(), 85, 85);
+        let inner = popup_block(frame, popup, "Plan review", &self.theme);
+        let mut text = String::new();
+        text.push_str(&format!("{path}\n\n"));
+        text.push_str(content.trim());
+        text.push_str(
+            "\n\n────────────────────────────────────────────────────────────\n\
+             a approve · r request changes · ↑/↓ scroll · q close\n",
+        );
+        let paragraph = Paragraph::new(text)
+            .style(self.theme.text())
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, inner);
+    }
+
     fn render_help(&self, frame: &mut Frame, scroll: u16) {
         let popup = popup_rect(frame.area(), 75, 80);
         let inner = popup_block(frame, popup, "Help", &self.theme);
@@ -6108,6 +6206,13 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" always this tool   ", self.theme.text()),
+            Span::styled(
+                "g",
+                Style::default()
+                    .fg(self.theme.palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" save project grant   ", self.theme.text()),
             Span::styled(
                 "p",
                 Style::default()

@@ -18,23 +18,35 @@ pub struct CustomCommand {
     pub description: String,
     pub argument_hint: Option<String>,
     pub allowed_tools: Vec<String>,
+    /// Optional agent definition this command runs as.
+    pub agent: Option<String>,
+    /// Optional model override for the expanded turn.
+    pub model: Option<String>,
+    /// Run the command in a child session and report back.
+    pub subagent: bool,
     pub body: String,
     pub source: CommandSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandSource {
-    Project,
-    Plugin,
+    /// Claude Code / Grok / Cursor user-level command.
+    UserCompat,
     User,
+    Plugin,
+    /// Claude Code / Grok / Cursor project-level command.
+    ProjectCompat,
+    Project,
 }
 
 impl CommandSource {
     fn priority(self) -> u8 {
         match self {
-            CommandSource::User => 0,
-            CommandSource::Plugin => 1,
-            CommandSource::Project => 2,
+            CommandSource::UserCompat => 0,
+            CommandSource::User => 1,
+            CommandSource::Plugin => 2,
+            CommandSource::ProjectCompat => 3,
+            CommandSource::Project => 4,
         }
     }
 }
@@ -49,15 +61,24 @@ pub struct CommandRegistry {
 pub struct ExpandedCommand {
     pub prompt: String,
     pub allowed_tools: Vec<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub subagent: bool,
 }
 
 impl CommandRegistry {
     pub fn load(cwd: &Path, trusted: bool) -> Self {
         let mut registry = Self::default();
+        for dir in crate::compat::user_dirs("commands") {
+            registry.load_dir(&dir, CommandSource::UserCompat);
+        }
         if let Some(user) = user_command_dir() {
             registry.load_dir(&user, CommandSource::User);
         }
         if trusted {
+            for dir in crate::compat::project_dirs(cwd, "commands") {
+                registry.load_dir(&dir, CommandSource::ProjectCompat);
+            }
             // Plugin contributions sit between user defaults and project files,
             // so an explicit project command always wins.
             let plugins = crate::plugins::PluginRegistry::load(cwd, true);
@@ -81,33 +102,45 @@ impl CommandRegistry {
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
         {
-            self.insert_path(path, source);
+            self.insert_path(path, source, None);
         }
     }
 
     fn load_dir(&mut self, dir: &Path, source: CommandSource) {
+        self.load_dir_from(dir, dir, source);
+    }
+
+    fn load_dir_from(&mut self, root: &Path, dir: &Path, source: CommandSource) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-            })
-            .collect();
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
         paths.sort();
         for path in paths {
-            self.insert_path(&path, source);
+            if path.is_dir() {
+                self.load_dir_from(root, &path, source);
+            } else if path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            {
+                let name = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|relative| {
+                        relative
+                            .with_extension("")
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
+                    .filter(|name| !name.is_empty());
+                self.insert_path(&path, source, name.as_deref());
+            }
         }
     }
 
-    fn insert_path(&mut self, path: &Path, source: CommandSource) {
-        match parse_command(path, source) {
+    fn insert_path(&mut self, path: &Path, source: CommandSource, name: Option<&str>) {
+        match parse_command(path, source, name) {
             Ok(command) => {
                 let replace = self
                     .commands
@@ -142,8 +175,10 @@ impl CommandRegistry {
         for command in self.commands.values() {
             let source = match command.source {
                 CommandSource::Project => "project",
+                CommandSource::ProjectCompat => "project-compat",
                 CommandSource::Plugin => "plugin",
                 CommandSource::User => "user",
+                CommandSource::UserCompat => "user-compat",
             };
             let hint = command
                 .argument_hint
@@ -200,20 +235,26 @@ impl CommandRegistry {
         Ok(ExpandedCommand {
             prompt,
             allowed_tools: command.allowed_tools.clone(),
+            agent: command.agent.clone(),
+            model: command.model.clone(),
+            subagent: command.subagent,
         })
     }
 }
 
-fn parse_command(path: &Path, source: CommandSource) -> Result<CustomCommand> {
+fn parse_command(path: &Path, source: CommandSource, name: Option<&str>) -> Result<CustomCommand> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read command {}", path.display()))?;
     let (front, body) = split_frontmatter(&text);
     let fields = front.map(parse_frontmatter).unwrap_or_default();
-    let name = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .context("command file has no name")?
-        .to_string();
+    let name = name
+        .map(str::to_string)
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_string)
+        })
+        .context("command file has no name")?;
     let description = fields
         .get("description")
         .and_then(|values| values.first())
@@ -237,11 +278,28 @@ fn parse_command(path: &Path, source: CommandSource) -> Result<CustomCommand> {
                 .collect()
         })
         .unwrap_or_default();
+    let agent = fields
+        .get("agent")
+        .and_then(|values| values.first())
+        .cloned()
+        .filter(|value| !value.trim().is_empty());
+    let model = fields
+        .get("model")
+        .and_then(|values| values.first())
+        .cloned()
+        .filter(|value| !value.trim().is_empty());
+    let subagent = fields
+        .get("subagent")
+        .and_then(|values| values.first())
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
     Ok(CustomCommand {
         name,
         description,
         argument_hint,
         allowed_tools,
+        agent,
+        model,
+        subagent,
         body: body.trim().to_string(),
         source,
     })
@@ -452,6 +510,28 @@ mod tests {
         assert!(expanded.prompt.contains("NOTE-CONTENT"));
         assert!(expanded.prompt.contains("BUILT"));
         assert_eq!(expanded.allowed_tools, vec!["run_shell"]);
+    }
+
+    #[test]
+    fn loads_nested_claude_commands_after_trust() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(".claude/commands/team/review.md"),
+            "---\ndescription: Team review\nagent: reviewer\nmodel: fast\nsubagent: true\n---\nReview $ARGUMENTS",
+        );
+        let registry = CommandRegistry::load(dir.path(), true);
+        let command = registry.get("team/review").unwrap();
+        assert_eq!(command.source, CommandSource::ProjectCompat);
+        assert_eq!(command.agent.as_deref(), Some("reviewer"));
+        assert_eq!(command.model.as_deref(), Some("fast"));
+        assert!(command.subagent);
+        let (_, args) = registry.lookup("/team/review src/lib.rs").unwrap();
+        assert_eq!(args, "src/lib.rs");
+        assert!(
+            CommandRegistry::load(dir.path(), false)
+                .get("team/review")
+                .is_none()
+        );
     }
 
     #[test]

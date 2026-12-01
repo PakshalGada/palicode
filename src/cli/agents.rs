@@ -33,12 +33,7 @@ pub fn run(config: &Config, cwd: &Path, json: bool) -> Result<()> {
                 name: &agent.name,
                 mode: agent.mode.label(),
                 description: &agent.description,
-                source: match agent.source {
-                    crate::agents::AgentSource::BuiltIn => "built-in",
-                    crate::agents::AgentSource::Project => "project",
-                    crate::agents::AgentSource::Plugin => "plugin",
-                    crate::agents::AgentSource::User => "user",
-                },
+                source: source_label(agent.source),
                 tools: &agent.tools,
                 deny: &agent.deny,
                 model: agent.model.as_deref(),
@@ -52,12 +47,7 @@ pub fn run(config: &Config, cwd: &Path, json: bool) -> Result<()> {
         println!(
             "{:<12} primary   {:<10} {}",
             agent.name,
-            match agent.source {
-                crate::agents::AgentSource::BuiltIn => "built-in",
-                crate::agents::AgentSource::Project => "project",
-                crate::agents::AgentSource::Plugin => "plugin",
-                crate::agents::AgentSource::User => "user",
-            },
+            source_label(agent.source),
             agent.description
         );
     }
@@ -65,14 +55,20 @@ pub fn run(config: &Config, cwd: &Path, json: bool) -> Result<()> {
         println!(
             "{:<12} subagent  {:<10} {}",
             agent.name,
-            match agent.source {
-                crate::agents::AgentSource::BuiltIn => "built-in",
-                crate::agents::AgentSource::Project => "project",
-                crate::agents::AgentSource::Plugin => "plugin",
-                crate::agents::AgentSource::User => "user",
-            },
+            source_label(agent.source),
             agent.description
         );
     }
     Ok(())
+}
+
+fn source_label(source: crate::agents::AgentSource) -> &'static str {
+    match source {
+        crate::agents::AgentSource::BuiltIn => "built-in",
+        crate::agents::AgentSource::Project => "project",
+        crate::agents::AgentSource::ProjectCompat => "project-compat",
+        crate::agents::AgentSource::Plugin => "plugin",
+        crate::agents::AgentSource::User => "user",
+        crate::agents::AgentSource::UserCompat => "user-compat",
+    }
 }

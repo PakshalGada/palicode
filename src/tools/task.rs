@@ -39,6 +39,39 @@ pub struct SubagentOutput {
     pub transcript_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Deliver at the next safe point in the current turn.
+    Steer,
+    /// Deliver after the current turn completes.
+    Queue,
+    /// Interrupt the current turn, then deliver immediately.
+    Interject,
+}
+
+impl Delivery {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "steer" => Some(Self::Steer),
+            "queue" | "queued" | "next" => Some(Self::Queue),
+            "interject" | "interrupt" | "urgent" => Some(Self::Interject),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SubagentInfo {
+    pub id: String,
+    pub description: String,
+    pub agent: Option<String>,
+    pub model: String,
+    pub status: String,
+    pub summary: Option<String>,
+    pub transcript_path: Option<String>,
+    pub worktree: Option<String>,
+}
+
 #[async_trait]
 pub trait SubagentRunner: Send + Sync {
     async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput>;
@@ -52,6 +85,29 @@ pub trait SubagentRunner: Send + Sync {
     async fn continue_agent(&self, id: &str, prompt: &str) -> Result<SubagentOutput> {
         let _ = (id, prompt);
         bail!("this subagent runner does not support continuation")
+    }
+
+    /// Live subagents known to this runner.
+    fn list(&self) -> Vec<SubagentInfo> {
+        Vec::new()
+    }
+
+    /// Send a message to a running child.
+    fn send(&self, id: &str, message: &str, delivery: Delivery) -> Result<()> {
+        let _ = (id, message, delivery);
+        bail!("this subagent runner does not support messaging")
+    }
+
+    /// Stop a running child.
+    fn stop(&self, id: &str) -> Result<()> {
+        let _ = id;
+        bail!("this subagent runner does not support stopping children")
+    }
+
+    /// Wait for a child to finish.
+    async fn wait(&self, id: &str, timeout: std::time::Duration) -> Result<SubagentOutput> {
+        let _ = (id, timeout);
+        bail!("this subagent runner does not support waiting")
     }
 
     /// Read a persisted sidechain transcript.
@@ -139,9 +195,20 @@ impl Tool for TaskTool {
             .subagent
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("subagents are not available in this context"))?;
+        let agent_name = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let background = args
             .get("background")
             .and_then(Value::as_bool)
+            .or_else(|| {
+                let name = agent_name.as_deref()?;
+                ctx.agents
+                    .lock()
+                    .ok()
+                    .and_then(|agents| agents.get(name).map(|agent| agent.background))
+            })
             .unwrap_or(false);
         let worktree = args
             .get("worktree")
@@ -150,10 +217,7 @@ impl Tool for TaskTool {
         let request = SubagentRequest {
             description: description.clone(),
             prompt,
-            agent: args
-                .get("agent")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            agent: agent_name,
             model: args
                 .get("model")
                 .and_then(Value::as_str)

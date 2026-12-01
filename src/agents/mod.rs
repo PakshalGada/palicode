@@ -1,7 +1,7 @@
 //! Custom agent definitions from `.palicode/agents/*.md` and the user agents
 //! directory.
 
-use crate::config::ApprovalMode;
+use crate::config::{ApprovalMode, PolicyRule};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,45 @@ pub struct AgentDefinition {
     pub deny_edits: bool,
     /// Paths the agent may write even when edits are denied (exact matches).
     pub write_allow: Vec<String>,
+    /// Coarse tool capability. `deny` and `tools` still apply on top.
+    pub capability: AgentCapability,
+    /// Optional nesting/step budgets for delegated runs.
+    pub max_depth: Option<usize>,
+    pub max_steps: Option<usize>,
+    /// Start delegated runs in the background by default.
+    pub background: bool,
+    /// Agent-scoped policy rules, loaded from `[agents.<name>]`.
+    pub policy: Vec<PolicyRule>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentCapability {
+    ReadOnly,
+    ReadWrite,
+    Execute,
+    #[default]
+    All,
+}
+
+impl AgentCapability {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "read-only" | "readonly" | "read" | "research" => Some(Self::ReadOnly),
+            "read-write" | "readwrite" | "edit" | "writer" => Some(Self::ReadWrite),
+            "execute" | "exec" | "shell" => Some(Self::Execute),
+            "all" | "full" | "*" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::ReadWrite => "read-write",
+            Self::Execute => "execute",
+            Self::All => "all",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,18 +97,24 @@ impl AgentMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSource {
     BuiltIn,
-    Project,
-    Plugin,
+    /// Claude Code / Grok / Cursor user-level agent.
+    UserCompat,
     User,
+    Plugin,
+    /// Claude Code / Grok / Cursor project-level agent.
+    ProjectCompat,
+    Project,
 }
 
 impl AgentSource {
     fn priority(self) -> u8 {
         match self {
             AgentSource::BuiltIn => 0,
-            AgentSource::User => 1,
-            AgentSource::Plugin => 2,
-            AgentSource::Project => 3,
+            AgentSource::UserCompat => 1,
+            AgentSource::User => 2,
+            AgentSource::Plugin => 3,
+            AgentSource::ProjectCompat => 4,
+            AgentSource::Project => 5,
         }
     }
 }
@@ -84,10 +129,16 @@ impl AgentRegistry {
     pub fn load(cwd: &Path, trusted: bool) -> Self {
         let mut registry = Self::default();
         registry.insert_builtins();
+        for dir in crate::compat::user_dirs("agents") {
+            registry.load_dir(&dir, AgentSource::UserCompat);
+        }
         if let Some(user) = user_agents_dir() {
             registry.load_dir(&user, AgentSource::User);
         }
         if trusted {
+            for dir in crate::compat::project_dirs(cwd, "agents") {
+                registry.load_dir(&dir, AgentSource::ProjectCompat);
+            }
             let plugins = crate::plugins::PluginRegistry::load(cwd, true);
             for path in plugins.agent_paths() {
                 registry.load_path(&path, AgentSource::Plugin);
@@ -226,8 +277,10 @@ impl AgentRegistry {
         for agent in self.agents.values() {
             let source = match agent.source {
                 AgentSource::Project => "project",
+                AgentSource::ProjectCompat => "project-compat",
                 AgentSource::Plugin => "plugin",
                 AgentSource::User => "user",
+                AgentSource::UserCompat => "user-compat",
                 AgentSource::BuiltIn => "built-in",
             };
             lines.push(format!(
@@ -276,6 +329,11 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             approval: None,
             deny_edits: false,
             write_allow: Vec::new(),
+            capability: AgentCapability::All,
+            max_depth: None,
+            max_steps: None,
+            background: false,
+            policy: Vec::new(),
         },
         AgentDefinition {
             name: "plan".to_string(),
@@ -292,9 +350,12 @@ fn builtin_agents() -> Vec<AgentDefinition> {
                      Produce an ordered plan with concrete steps: files to touch, the approach, \
                      and the verification command for each step. State trade-offs and risks.\n\
                      Do not edit project files or configuration.\n\
-                     When asked to save a plan, write only .palicode/PLAN.md (create or replace) \
-                     and keep the reply short.\n\
-                     When the user is ready to implement, tell them to switch to the build agent."
+                     Write the plan to .palicode/PLAN.md (create or replace) and call the \
+                     submit_plan tool when it is ready for review. If the user requests changes, \
+                     revise the plan file, increment the detail where needed, and call submit_plan \
+                     again.\n\
+                     After approval, the user or harness switches to the build agent to implement \
+                     the plan."
                 .to_string(),
             source: AgentSource::BuiltIn,
             mode: AgentMode::Primary,
@@ -302,6 +363,11 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             approval: None,
             deny_edits: true,
             write_allow: vec![".palicode/PLAN.md".to_string()],
+            capability: AgentCapability::All,
+            max_depth: None,
+            max_steps: None,
+            background: false,
+            policy: Vec::new(),
         },
     ]
 }
@@ -380,6 +446,25 @@ fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
                 .collect()
         })
         .unwrap_or_default();
+    let capability = fields
+        .get("capability")
+        .and_then(|values| values.first())
+        .and_then(|value| AgentCapability::parse(value))
+        .unwrap_or_default();
+    let max_depth = fields
+        .get("max_depth")
+        .or_else(|| fields.get("max-depth"))
+        .and_then(|values| values.first())
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    let max_steps = fields
+        .get("max_steps")
+        .or_else(|| fields.get("max-steps"))
+        .and_then(|values| values.first())
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    let background = fields
+        .get("background")
+        .and_then(|values| values.first())
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
     let prompt = fields
         .get("prompt")
         .and_then(|values| values.first())
@@ -401,6 +486,11 @@ fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
         approval,
         deny_edits,
         write_allow,
+        capability,
+        max_depth,
+        max_steps,
+        background,
+        policy: Vec::new(),
     })
 }
 
@@ -500,6 +590,25 @@ mod tests {
         assert_eq!(agent.tools, vec!["read_file", "grep", "git_diff"]);
         assert!(agent.prompt.contains("strict reviewer"));
         assert!(registry.prompt_index().contains("reviewer"));
+        assert!(
+            AgentRegistry::load(dir.path(), false)
+                .get("reviewer")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn loads_claude_project_agents_after_trust() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".claude/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".claude/agents/reviewer.md"),
+            "---\ndescription: Review changes\ntools: [read_file, grep]\n---\nYou review code.",
+        )
+        .unwrap();
+        let registry = AgentRegistry::load(dir.path(), true);
+        let agent = registry.get("reviewer").unwrap();
+        assert_eq!(agent.source, AgentSource::ProjectCompat);
         assert!(
             AgentRegistry::load(dir.path(), false)
                 .get("reviewer")

@@ -5,6 +5,7 @@
 
 pub mod ask;
 pub mod background;
+pub mod batch;
 pub mod edit_match;
 pub mod file_history;
 pub mod file_state;
@@ -14,6 +15,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod media;
 pub mod patch;
+pub mod plan;
 pub mod process;
 pub mod repo_map;
 pub mod retrieve;
@@ -21,6 +23,7 @@ pub mod sandbox;
 pub mod search;
 pub mod shell;
 pub mod shell_state;
+pub mod subagent_tools;
 pub mod symbol_edit;
 pub mod task;
 pub mod test;
@@ -30,10 +33,10 @@ pub mod web;
 pub mod winjob;
 
 use crate::config::{LspConfig, ModelProfile, ToolsConfig, WebConfig};
-use crate::util::path::{display_path, resolve_path};
+use crate::util::path::{display_path, resolve_path, resolve_path_with_roots};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -51,6 +54,11 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     /// `None` disables path sandboxing.
     pub sandbox_root: Option<PathBuf>,
+    /// Extra roots allowed by `permissions.additional_directories`.
+    pub additional_roots: Vec<PathBuf>,
+    /// When true, paths under `additional_roots` are allowed; the permission
+    /// engine still decides whether they need approval.
+    pub allow_external: bool,
     pub shell: String,
     pub shell_timeout: Duration,
     pub max_output_bytes: usize,
@@ -317,6 +325,8 @@ impl ToolContext {
         Ok(Self {
             cwd,
             sandbox_root,
+            additional_roots: Vec::new(),
+            allow_external: false,
             shell: config.shell.clone(),
             shell_timeout: Duration::from_secs(config.shell_timeout_secs),
             max_output_bytes: config.max_output_bytes,
@@ -402,9 +412,20 @@ impl ToolContext {
         Ok(output)
     }
 
-    /// Resolve a path, enforcing the sandbox when enabled.
+    /// Resolve a path, enforcing the sandbox when enabled. Additional roots
+    /// are only honored for agent-managed sessions; the permission engine then
+    /// applies `external_directory` policy.
     pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
-        resolve_path(&self.cwd, self.sandbox_root.as_deref(), raw)
+        if self.allow_external && !self.additional_roots.is_empty() {
+            resolve_path_with_roots(
+                &self.cwd,
+                self.sandbox_root.as_deref(),
+                &self.additional_roots,
+                raw,
+            )
+        } else {
+            resolve_path(&self.cwd, self.sandbox_root.as_deref(), raw)
+        }
     }
 
     /// Render an absolute path relative to the working directory.
@@ -437,6 +458,13 @@ pub struct OutputMetadata {
     pub spill_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// A plan file was submitted for review; stop the turn and open the review
+    /// overlay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_path: Option<String>,
+    /// Enter/leave plan mode after this tool result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_exit: Option<bool>,
 }
 
 impl OutputMetadata {
@@ -447,6 +475,8 @@ impl OutputMetadata {
             "truncated": self.truncated,
             "spill_path": self.spill_path,
             "duration_ms": self.duration_ms,
+            "plan_path": self.plan_path,
+            "plan_exit": self.plan_exit,
         })
     }
 }
@@ -676,6 +706,7 @@ impl ToolRegistry {
     /// Registry with plugins loaded from `cwd/.palicode/plugins`.
     pub fn for_config_at(config: &crate::config::Config, cwd: &std::path::Path) -> Self {
         let mut registry = Self::default();
+        registry.register(batch::BatchTool);
         registry.register(fs::ReadFile);
         registry.register(fs::WriteFile);
         registry.register(fs::EditFile);
@@ -719,8 +750,13 @@ impl ToolRegistry {
             registry.register(mcp::GetMcpPrompt);
         }
         registry.register(crate::skills::SkillTool);
+        registry.register(plan::SubmitPlanTool);
         registry.register(task::TaskTool);
         registry.register(task::TaskDagTool);
+        registry.register(subagent_tools::ListSubagentsTool);
+        registry.register(subagent_tools::SendSubagentMessageTool);
+        registry.register(subagent_tools::WaitSubagentTool);
+        registry.register(subagent_tools::KillSubagentTool);
         registry.register(todo::TodoWrite);
         registry.register(todo::TodoRead);
         registry.register(repo_map::RepoMapTool);
@@ -758,6 +794,11 @@ impl ToolRegistry {
 
     /// Registry restricted to an explicit tool allowlist. Unknown names are
     /// ignored so an agent definition cannot register arbitrary behavior.
+    pub fn subset_names(&self, names: &[&str]) -> Self {
+        let owned: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
+        self.subset(&owned)
+    }
+
     pub fn subset(&self, names: &[String]) -> Self {
         let wanted: std::collections::HashSet<String> = names
             .iter()
@@ -823,6 +864,77 @@ impl ToolRegistry {
         self.tools.keys().copied().collect()
     }
 
+    async fn execute_batch(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        let calls = args
+            .get("calls")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("batch requires a `calls` array"))?;
+        if calls.len() > 20 {
+            bail!("batch supports at most 20 calls");
+        }
+        let parallel = args
+            .get("parallel")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let max_concurrency = args
+            .get("max_concurrency")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 8) as usize;
+
+        #[derive(Clone)]
+        struct BatchCall {
+            tool: String,
+            args: Value,
+        }
+        let mut prepared = Vec::new();
+        for call in calls {
+            let tool = call
+                .get("tool")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("batch call is missing `tool`"))?
+                .to_string();
+            if matches!(tool.as_str(), "batch" | "task" | "task_dag") {
+                bail!("batch cannot call `{tool}`");
+            }
+            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            if !args.is_object() {
+                bail!("batch args for `{tool}` must be an object");
+            }
+            let spec = self
+                .get(&tool)
+                .with_context(|| format!("batch references unknown tool `{tool}`"))?;
+            if !spec.read_only() {
+                bail!("batch only supports read-only tools; `{tool}` can mutate");
+            }
+            prepared.push(BatchCall { tool, args });
+        }
+
+        let mut results: Vec<Value> = Vec::new();
+        if parallel {
+            for chunk in prepared.chunks(max_concurrency) {
+                let futures = chunk.iter().map(|call| async {
+                    let result = self
+                        .execute_single(&call.tool, call.args.clone(), ctx)
+                        .await;
+                    batch_result(&call.tool, result)
+                });
+                let mut chunk_results = futures_util::future::join_all(futures).await;
+                results.append(&mut chunk_results);
+            }
+        } else {
+            for call in &prepared {
+                let result = self
+                    .execute_single(&call.tool, call.args.clone(), ctx)
+                    .await;
+                results.push(batch_result(&call.tool, result));
+            }
+        }
+        Ok(ToolOutput::text(serde_json::to_string_pretty(
+            &json!({ "results": results }),
+        )?))
+    }
+
     pub fn specs(&self) -> Vec<crate::provider::ToolSpec> {
         self.tools
             .values()
@@ -833,6 +945,18 @@ impl ToolRegistry {
     }
 
     pub async fn execute(&self, name: &str, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        if name == "batch" {
+            return self.execute_batch(args, ctx).await;
+        }
+        self.execute_single(name, args, ctx).await
+    }
+
+    async fn execute_single(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput> {
         let tool = self
             .get(name)
             .with_context(|| format!("unknown tool '{name}'"))?;
@@ -923,7 +1047,7 @@ impl ToolRegistry {
 /// failed formatters; successful runs are silent.
 async fn run_formatters(tool: &str, args: &Value, ctx: &ToolContext) -> Vec<String> {
     let config = &ctx.formatters;
-    if !config.enabled || config.rules.is_empty() {
+    if !config.enabled {
         return Vec::new();
     }
     let paths = match tool {
@@ -954,14 +1078,22 @@ async fn run_formatters(tool: &str, args: &Value, ctx: &ToolContext) -> Vec<Stri
         let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
             continue;
         };
-        for rule in &config.rules {
-            let matches = rule
-                .extensions
-                .iter()
-                .any(|ext| ext.trim_start_matches('.').eq_ignore_ascii_case(extension));
-            if !matches || rule.command.trim().is_empty() {
-                continue;
-            }
+        let mut rules: Vec<crate::config::FormatterRule> = config
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.extensions
+                    .iter()
+                    .any(|ext| ext.trim_start_matches('.').eq_ignore_ascii_case(extension))
+            })
+            .cloned()
+            .collect();
+        if rules.is_empty() && config.rules.is_empty() {
+            rules = builtin_formatter_rules(extension, ctx);
+        }
+        let mut file_warnings = Vec::new();
+        let mut succeeded = false;
+        for rule in &rules {
             let quoted = shell_quote(&path.display().to_string());
             let script = if rule.command.contains("{file}") {
                 rule.command.replace("{file}", &quoted)
@@ -980,22 +1112,25 @@ async fn run_formatters(tool: &str, args: &Value, ctx: &ToolContext) -> Vec<Stri
                     .clamp(1, 600),
             );
             match tokio::time::timeout(timeout, command.output()).await {
-                Ok(Ok(output)) if output.status.success() => {}
+                Ok(Ok(output)) if output.status.success() => {
+                    succeeded = true;
+                    break;
+                }
                 Ok(Ok(output)) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    warnings.push(format!(
+                    file_warnings.push(format!(
                         "{} failed for {}: {}",
                         rule.command,
                         path.display(),
                         stderr.trim().chars().take(300).collect::<String>()
                     ));
                 }
-                Ok(Err(err)) => warnings.push(format!(
+                Ok(Err(err)) => file_warnings.push(format!(
                     "{} could not run for {}: {err}",
                     rule.command,
                     path.display()
                 )),
-                Err(_) => warnings.push(format!(
+                Err(_) => file_warnings.push(format!(
                     "{} timed out after {}s for {}",
                     rule.command,
                     timeout.as_secs(),
@@ -1003,8 +1138,71 @@ async fn run_formatters(tool: &str, args: &Value, ctx: &ToolContext) -> Vec<Stri
                 )),
             }
         }
+        if !succeeded {
+            warnings.extend(file_warnings);
+        }
     }
     warnings
+}
+
+/// Built-in formatter presets, tried in order. The first success wins. The
+/// local `node_modules/.bin` copy is preferred for JS/TS tooling.
+fn builtin_formatter_rules(
+    extension: &str,
+    ctx: &ToolContext,
+) -> Vec<crate::config::FormatterRule> {
+    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+    let prettier = local_or_path(&ctx.cwd, "prettier");
+    let biome = local_or_path(&ctx.cwd, "biome");
+    let commands: Vec<&str> = match extension.as_str() {
+        "rs" => vec!["rustfmt --edition 2024 {file}"],
+        "go" => vec!["gofmt -w {file}"],
+        "py" => vec!["ruff format {file}", "black {file}"],
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "json" | "css" | "scss" | "less" | "md"
+        | "markdown" | "yaml" | "yml" | "html" => {
+            vec![prettier.as_str(), biome.as_str()]
+        }
+        "sh" | "bash" => vec!["shfmt -w {file}"],
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => vec!["clang-format -i {file}"],
+        "kt" | "kts" => vec!["ktlint -F {file}"],
+        "tf" | "tfvars" => vec!["terraform fmt {file}"],
+        "ex" | "exs" => vec!["mix format {file}"],
+        "dart" => vec!["dart format {file}"],
+        "lua" => vec!["stylua {file}"],
+        _ => Vec::new(),
+    };
+    commands
+        .into_iter()
+        .map(|command| crate::config::FormatterRule {
+            extensions: vec![extension.clone()],
+            command: command.to_string(),
+            timeout_secs: None,
+        })
+        .collect()
+}
+
+fn local_or_path(cwd: &Path, tool: &str) -> String {
+    let local = cwd.join("node_modules").join(".bin").join(tool);
+    if local.is_file() {
+        shell_quote(&local.display().to_string())
+    } else {
+        tool.to_string()
+    }
+}
+
+fn batch_result(tool: &str, result: Result<ToolOutput>) -> Value {
+    match result {
+        Ok(output) => json!({
+            "tool": tool,
+            "ok": true,
+            "output": crate::util::text::truncate_middle(&output.content, 8_000),
+        }),
+        Err(err) => json!({
+            "tool": tool,
+            "ok": false,
+            "error": format!("{err:#}"),
+        }),
+    }
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1293,6 +1491,58 @@ mod tests {
             "formatted"
         );
     }
+    #[tokio::test]
+    async fn batch_runs_read_only_calls_and_rejects_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let config = crate::config::Config::default();
+        let registry = ToolRegistry::for_config(&config);
+        let ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
+        let output = registry
+            .execute(
+                "batch",
+                serde_json::json!({
+                    "calls": [
+                        {"tool": "read_file", "args": {"path": "a.txt"}},
+                        {"tool": "read_file", "args": {"path": "b.txt"}}
+                    ],
+                    "parallel": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("alpha"));
+        assert!(output.content.contains("beta"));
+
+        let error = registry
+            .execute(
+                "batch",
+                serde_json::json!({
+                    "calls": [{"tool": "write_file", "args": {"path": "c.txt", "content": "x"}}]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("read-only"));
+    }
+
+    #[test]
+    fn builtin_formatter_presets_cover_common_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx =
+            ToolContext::from_config(dir.path(), &crate::config::ToolsConfig::default()).unwrap();
+        let rust = builtin_formatter_rules("rs", &ctx);
+        assert_eq!(rust.len(), 1);
+        assert!(rust[0].command.contains("rustfmt"));
+        let python = builtin_formatter_rules("py", &ctx);
+        assert_eq!(python.len(), 2);
+        assert!(python[0].command.contains("ruff"));
+        assert!(builtin_formatter_rules("unknown", &ctx).is_empty());
+    }
+
     #[test]
     fn progress_reporter_streams_a_throttled_tail() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

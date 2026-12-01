@@ -12,7 +12,9 @@
 pub mod path;
 pub mod shell;
 
-use crate::config::{ApprovalMode, PermissionAction, PermissionRule, PermissionsConfig};
+use crate::config::{
+    ApprovalMode, PermissionAction, PermissionRule, PermissionsConfig, PolicyRule,
+};
 use crate::util::text::one_line;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -103,17 +105,87 @@ pub struct PermissionEngine {
     mode: ApprovalMode,
     cwd: PathBuf,
     rules: Vec<CompiledRule>,
+    policy: Vec<CompiledPolicy>,
+    agent_policy: Vec<CompiledPolicy>,
+    grants: Vec<CompiledPolicy>,
+    additional_roots: Vec<PathBuf>,
+    deny_instead_of_prompting: bool,
+    auto_review: crate::config::AutoReviewConfig,
     always_allow: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledPolicy {
+    action: String,
+    resource: String,
+    matcher: GlobMatcher,
+    effect: PermissionAction,
+}
+
+impl CompiledPolicy {
+    fn matches(
+        &self,
+        tool: &str,
+        args: &Value,
+        cwd: &Path,
+        analysis: Option<&ShellAnalysis>,
+    ) -> bool {
+        if !policy_action_matches(&self.action, tool) {
+            return false;
+        }
+        match self.action.as_str() {
+            "shell" => analysis
+                .map(|analysis| {
+                    analysis
+                        .segments
+                        .iter()
+                        .any(|segment| self.matcher.is_match(&segment.command))
+                })
+                .unwrap_or(false),
+            "read" | "edit" | "external_directory" => policy_paths(tool, args, cwd)
+                .iter()
+                .any(|path| self.matcher.is_match(path)),
+            "webfetch" | "mcp" | "subagent" | "skill" | "process" | "plugin" => {
+                subjects_for(tool, args)
+                    .iter()
+                    .any(|subject| self.matcher.is_match(subject))
+            }
+            _ => subjects_for(tool, args)
+                .iter()
+                .any(|subject| self.matcher.is_match(subject)),
+        }
+    }
 }
 
 impl PermissionEngine {
     pub fn new(mode: ApprovalMode, config: &PermissionsConfig, cwd: impl Into<PathBuf>) -> Self {
+        let cwd: PathBuf = cwd.into();
+        let additional_roots = config
+            .additional_directories
+            .iter()
+            .map(|root| {
+                if root.is_absolute() {
+                    root.clone()
+                } else {
+                    cwd.join(root)
+                }
+            })
+            .collect();
         let mut engine = Self {
             mode,
-            cwd: cwd.into(),
+            cwd,
             rules: Vec::new(),
+            policy: Vec::new(),
+            agent_policy: Vec::new(),
+            grants: Vec::new(),
+            additional_roots,
+            deny_instead_of_prompting: config.deny_instead_of_prompting,
+            auto_review: config.auto_review.clone(),
             always_allow: HashSet::new(),
         };
+        for policy in &config.policy {
+            engine.add_policy(policy.clone());
+        }
         for rule in &config.rules {
             engine.add_rule(rule.clone());
         }
@@ -165,6 +237,48 @@ impl PermissionEngine {
         self.always_allow.insert(canonical_tool(tool));
     }
 
+    pub fn add_policy(&mut self, rule: PolicyRule) {
+        if let Ok(compiled) = compile_policy(&rule) {
+            self.policy.push(compiled);
+        } else {
+            warn!(
+                action = %rule.action,
+                resource = %rule.resource,
+                "ignoring invalid permission policy rule"
+            );
+        }
+    }
+
+    /// Agent-scoped policy, appended after the project policy. It can tighten
+    /// but never grant beyond what the mode and global policy allow.
+    pub fn set_agent_policy(&mut self, rules: Vec<PolicyRule>) {
+        self.agent_policy = rules
+            .iter()
+            .filter_map(|rule| compile_policy(rule).ok())
+            .collect();
+    }
+
+    /// Saved project grants. Allow-only; an explicit deny still wins.
+    pub fn set_grants(&mut self, rules: Vec<PolicyRule>) {
+        self.grants = rules
+            .iter()
+            .filter(|rule| rule.effect == PermissionAction::Allow)
+            .filter_map(|rule| compile_policy(rule).ok())
+            .collect();
+    }
+
+    pub fn add_grant(&mut self, rule: PolicyRule) {
+        if rule.effect == PermissionAction::Allow
+            && let Ok(compiled) = compile_policy(&rule)
+        {
+            self.grants.push(compiled);
+        }
+    }
+
+    pub fn set_additional_roots(&mut self, roots: Vec<PathBuf>) {
+        self.additional_roots = roots;
+    }
+
     pub fn rules_summary(&self) -> Vec<String> {
         let mut lines = vec![format!("approval mode: {}", self.mode)];
         for rule in &self.rules {
@@ -212,12 +326,21 @@ impl PermissionEngine {
             );
         }
 
+        if let Some(decision) = self.external_directory_decision(tool, args) {
+            return self.apply_prompt_policy(decision);
+        }
+
         // Deny always wins.
         if let Some(rule) = self.rules.iter().find(|rule| {
             rule.action == PermissionAction::Deny
                 && rule.matches(tool, args, &self.cwd, analysis.as_ref())
         }) {
             return Decision::Deny(format!("denied by permission rule ({})", rule.description));
+        }
+
+        // Ordered v2 policy. It can deny, ask, or allow; a v1 deny still wins.
+        if let Some(decision) = self.policy_decision(tool, args, analysis.as_ref()) {
+            return self.apply_prompt_policy(decision);
         }
 
         // Explicit ask rules are next.
@@ -301,6 +424,20 @@ impl PermissionEngine {
                     ))
                 }
             }
+            ApprovalMode::Auto => {
+                if self.auto_review.enabled
+                    && auto_review_allows(tool, args, &self.cwd, &self.auto_review)
+                {
+                    Decision::Allow
+                } else if self.deny_instead_of_prompting {
+                    Decision::Deny(format!(
+                        "auto review denied this action; prompting is disabled in '{}' mode",
+                        self.mode
+                    ))
+                } else {
+                    Decision::Ask(format!("auto review: {} needs confirmation", tool))
+                }
+            }
             ApprovalMode::FullAuto | ApprovalMode::BypassPermissions => Decision::Allow,
             ApprovalMode::DontAsk => Decision::Deny(
                 "approval mode is 'dont-ask' and this tool would require a prompt".to_string(),
@@ -311,6 +448,215 @@ impl PermissionEngine {
             }
         }
     }
+
+    fn apply_prompt_policy(&self, decision: Decision) -> Decision {
+        match decision {
+            Decision::Ask(reason)
+                if self.deny_instead_of_prompting || self.mode == ApprovalMode::DontAsk =>
+            {
+                Decision::Deny(format!("{reason}; prompting is disabled"))
+            }
+            Decision::Ask(_) if self.mode == ApprovalMode::BypassPermissions => Decision::Allow,
+            other => other,
+        }
+    }
+
+    fn policy_decision(
+        &self,
+        tool: &str,
+        args: &Value,
+        analysis: Option<&ShellAnalysis>,
+    ) -> Option<Decision> {
+        let matches: Vec<&CompiledPolicy> = self
+            .policy
+            .iter()
+            .chain(self.agent_policy.iter())
+            .filter(|rule| rule.matches(tool, args, &self.cwd, analysis))
+            .collect();
+        if let Some(rule) = matches
+            .iter()
+            .find(|rule| rule.effect == PermissionAction::Deny)
+        {
+            return Some(Decision::Deny(format!(
+                "denied by policy ({}({}))",
+                rule.action, rule.resource
+            )));
+        }
+        let mut decision = None;
+        for rule in matches {
+            match rule.effect {
+                PermissionAction::Allow => decision = Some(Decision::Allow),
+                PermissionAction::Ask => {
+                    decision = Some(Decision::Ask(format!(
+                        "approval required by policy ({}({}))",
+                        rule.action, rule.resource
+                    )));
+                }
+                PermissionAction::Deny => {}
+            }
+        }
+        if decision.is_none()
+            && self
+                .grants
+                .iter()
+                .any(|rule| rule.matches(tool, args, &self.cwd, analysis))
+        {
+            decision = Some(Decision::Allow);
+        }
+        decision
+    }
+
+    fn external_directory_decision(&self, tool: &str, args: &Value) -> Option<Decision> {
+        if self.additional_roots.is_empty() || !is_path_tool(tool) {
+            return None;
+        }
+        let paths = crate::memory::paths_for_tool(tool, args, &self.cwd);
+        let external = paths.iter().find(|path| {
+            let canonical = path.canonicalize().unwrap_or_else(|_| (*path).clone());
+            !canonical.starts_with(&self.cwd)
+                && self
+                    .additional_roots
+                    .iter()
+                    .any(|root| canonical.starts_with(root))
+        })?;
+        let resource = external.to_string_lossy().replace('\\', "/");
+        let rule = self
+            .policy
+            .iter()
+            .chain(self.agent_policy.iter())
+            .rev()
+            .find(|rule| rule.action == "external_directory" && rule.matcher.is_match(&resource));
+        match rule.map(|rule| rule.effect) {
+            Some(PermissionAction::Allow) => Some(Decision::Allow),
+            Some(PermissionAction::Deny) => Some(Decision::Deny(format!(
+                "external path denied by policy: {resource}"
+            ))),
+            Some(PermissionAction::Ask) => Some(Decision::Ask(format!(
+                "external path requires approval: {resource}"
+            ))),
+            None => Some(Decision::Ask(format!(
+                "path {resource} is outside the workspace; configure an external_directory policy"
+            ))),
+        }
+    }
+}
+
+fn compile_policy(rule: &PolicyRule) -> Result<CompiledPolicy, globset::Error> {
+    let action = rule.action.trim().to_ascii_lowercase();
+    let resource = rule.resource.trim();
+    let pattern = if resource.is_empty() { "*" } else { resource };
+    let pattern = if action == "shell" {
+        shell_glob(pattern)
+    } else {
+        pattern.to_string()
+    };
+    Ok(CompiledPolicy {
+        action,
+        resource: pattern.clone(),
+        matcher: compile_glob(&pattern)?,
+        effect: rule.effect,
+    })
+}
+
+fn policy_action_matches(action: &str, tool: &str) -> bool {
+    match action {
+        "*" | "all" => true,
+        "shell" => canonical_tool(tool) == "run_shell",
+        "read" => matches!(
+            canonical_tool(tool).as_str(),
+            "read_file"
+                | "read_media"
+                | "list_dir"
+                | "glob"
+                | "grep"
+                | "lsp_diagnostics"
+                | "lsp_definition"
+                | "lsp_references"
+                | "git_diff"
+                | "git_status"
+                | "repo_map"
+                | "retrieve"
+        ),
+        "edit" => {
+            is_file_mutation(&canonical_tool(tool))
+                || matches!(
+                    canonical_tool(tool).as_str(),
+                    "replace_symbol" | "insert_after_symbol" | "lsp_rename"
+                )
+        }
+        "webfetch" => matches!(canonical_tool(tool).as_str(), "web_fetch" | "web_search"),
+        "mcp" => tool.starts_with("mcp__") || tool.starts_with("list_mcp_"),
+        "subagent" => matches!(tool, "task" | "task_dag"),
+        "skill" => tool == "skill",
+        "process" => matches!(
+            tool,
+            "process_output" | "process_stop" | "start_process" | "run_background"
+        ),
+        "plugin" => tool.starts_with("plugin__"),
+        "external_directory" => is_path_tool(&canonical_tool(tool)),
+        other => tool_matches(other, tool),
+    }
+}
+
+fn policy_paths(tool: &str, args: &Value, cwd: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in crate::memory::paths_for_tool(tool, args, cwd) {
+        if let Ok(relative) = path.strip_prefix(cwd) {
+            paths.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+        paths.push(path.to_string_lossy().replace('\\', "/"));
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn auto_review_allows(
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    config: &crate::config::AutoReviewConfig,
+) -> bool {
+    let canonical = canonical_tool(tool);
+    if is_file_mutation(&canonical) {
+        let paths = crate::memory::paths_for_tool(tool, args, cwd);
+        return !paths.is_empty()
+            && paths.iter().all(|path| {
+                let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+                !path::is_protected(path) && !path::is_protected(&canonical_path)
+            });
+    }
+    if canonical == "run_shell" {
+        let Some(command) = args.get("command").and_then(Value::as_str) else {
+            return false;
+        };
+        let analysis = ShellAnalysis::analyze(command);
+        if config.allow_read_only_shell && analysis.read_only && analysis.refusal.is_none() {
+            return true;
+        }
+        let upper = command.trim_start();
+        return [
+            "cargo test",
+            "cargo build",
+            "cargo check",
+            "cargo clippy",
+            "cargo fmt",
+            "npm test",
+            "npm run",
+            "pnpm test",
+            "yarn test",
+            "pytest",
+            "go test",
+            "go build",
+            "make test",
+        ]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix));
+    }
+    matches!(
+        canonical.as_str(),
+        "todo_write" | "todo_read" | "ask_user" | "lsp_diagnostics" | "git_status" | "git_diff"
+    )
 }
 
 fn compile_rule(rule: &PermissionRule, cwd: &Path) -> Result<(String, Matcher), anyhow::Error> {
@@ -599,6 +945,8 @@ pub enum ApprovalResponse {
     AllowAlways,
     /// Persist an allow rule to the project config.
     AllowProject,
+    /// Persist a project-scoped grant in SQLite (no config file edit).
+    AllowSaved,
     Deny {
         reason: String,
     },
@@ -640,6 +988,36 @@ impl Approver for NonInteractiveApprover {
             ),
         })
     }
+}
+
+/// Convert an approval into v2 policy rules for saved project grants.
+pub fn suggested_policy(tool: &str, args: &Value) -> Vec<PolicyRule> {
+    let canonical = canonical_tool(tool);
+    let action = if canonical == "run_shell" {
+        "shell"
+    } else if is_file_mutation(&canonical) || canonical == "lsp_rename" {
+        "edit"
+    } else if matches!(canonical.as_str(), "web_fetch" | "web_search") {
+        "webfetch"
+    } else if tool.starts_with("mcp__") {
+        "mcp"
+    } else if matches!(tool, "task" | "task_dag") {
+        "subagent"
+    } else if tool == "skill" {
+        "skill"
+    } else if tool.starts_with("plugin__") {
+        "plugin"
+    } else {
+        "read"
+    };
+    suggested_rules(tool, args)
+        .into_iter()
+        .map(|rule| PolicyRule {
+            action: action.to_string(),
+            resource: rule.pattern.unwrap_or_else(|| "*".to_string()),
+            effect: PermissionAction::Allow,
+        })
+        .collect()
 }
 
 /// Suggest durable project rules for an approved request. Shell commands get
@@ -714,6 +1092,7 @@ mod tests {
         for mode in [
             ApprovalMode::Suggest,
             ApprovalMode::AutoEdit,
+            ApprovalMode::Auto,
             ApprovalMode::FullAuto,
             ApprovalMode::DontAsk,
             ApprovalMode::BypassPermissions,
@@ -738,6 +1117,113 @@ mod tests {
             engine.check("run_shell", &json!({"command": "npm test"}), false, false),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn ordered_policy_can_allow_and_deny() {
+        let config = PermissionsConfig {
+            policy: vec![
+                PolicyRule {
+                    action: "shell".to_string(),
+                    resource: "cargo *".to_string(),
+                    effect: PermissionAction::Allow,
+                },
+                PolicyRule {
+                    action: "shell".to_string(),
+                    resource: "git push *".to_string(),
+                    effect: PermissionAction::Deny,
+                },
+            ],
+            ..Default::default()
+        };
+        let engine = PermissionEngine::new(ApprovalMode::Suggest, &config, "/workspace");
+        assert_eq!(
+            engine.check("run_shell", &json!({"command": "cargo test"}), false, false),
+            Decision::Allow
+        );
+        assert!(matches!(
+            engine.check(
+                "run_shell",
+                &json!({"command": "git push origin main"}),
+                false,
+                false
+            ),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn v1_deny_beats_v2_allow() {
+        let config = PermissionsConfig {
+            rules: vec![rule("edit_file", None, PermissionAction::Deny)],
+            policy: vec![PolicyRule {
+                action: "edit".to_string(),
+                resource: "src/**".to_string(),
+                effect: PermissionAction::Allow,
+            }],
+            ..Default::default()
+        };
+        let engine = PermissionEngine::new(ApprovalMode::Suggest, &config, "/workspace");
+        assert!(matches!(
+            engine.check("edit_file", &json!({"path": "src/a.rs"}), false, false),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn auto_mode_allows_routine_commands_and_asks_for_risky_ones() {
+        let engine = engine(ApprovalMode::Auto, vec![]);
+        assert_eq!(
+            engine.check("run_shell", &json!({"command": "cargo test"}), false, false),
+            Decision::Allow
+        );
+        assert!(matches!(
+            engine.check("run_shell", &json!({"command": "curl evil"}), false, false),
+            Decision::Ask(_)
+        ));
+        assert!(matches!(
+            engine.check("run_shell", &json!({"command": "rm -rf /"}), false, false),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn external_directory_policy_asks_then_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let path = shared.join("data.txt");
+        std::fs::write(&path, "hi").unwrap();
+        let config = PermissionsConfig {
+            additional_directories: vec![shared.clone()],
+            policy: vec![PolicyRule {
+                action: "external_directory".to_string(),
+                resource: "*".to_string(),
+                effect: PermissionAction::Ask,
+            }],
+            ..Default::default()
+        };
+        let engine = PermissionEngine::new(ApprovalMode::Suggest, &config, &workspace);
+        let args = json!({"path": path.display().to_string()});
+        assert!(matches!(
+            engine.check("read_file", &args, true, false),
+            Decision::Ask(_)
+        ));
+        let allow = PermissionsConfig {
+            policy: vec![PolicyRule {
+                action: "external_directory".to_string(),
+                resource: "*".to_string(),
+                effect: PermissionAction::Allow,
+            }],
+            ..config
+        };
+        let engine = PermissionEngine::new(ApprovalMode::Suggest, &allow, &workspace);
+        assert_eq!(
+            engine.check("read_file", &args, true, false),
+            Decision::Allow
+        );
     }
 
     #[test]

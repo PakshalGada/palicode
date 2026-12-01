@@ -60,6 +60,80 @@ pub struct MemoryCandidate {
     pub status: String,
 }
 
+/// One provider response, recorded for cost and token analytics.
+#[derive(Debug, Clone, Default)]
+pub struct UsageEvent {
+    pub session_id: String,
+    pub turn: u64,
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub duration_ms: u64,
+    pub tool_calls: u64,
+}
+
+/// One tool call, recorded for reliability analytics.
+#[derive(Debug, Clone, Default)]
+pub struct ToolEvent {
+    pub session_id: String,
+    pub turn: u64,
+    pub tool: String,
+    pub duration_ms: u64,
+    pub success: bool,
+    pub error_class: Option<String>,
+    pub output_bytes: u64,
+}
+
+/// One permission decision, recorded for policy-quality analytics.
+#[derive(Debug, Clone, Default)]
+pub struct PermissionEvent {
+    pub session_id: String,
+    pub tool: String,
+    pub subject: String,
+    pub decision: String,
+    pub source: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UsageTotals {
+    pub sessions: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub duration_ms: u64,
+    pub tool_calls: u64,
+    pub turns: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ModelUsage {
+    pub provider: String,
+    pub model: String,
+    pub turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ToolUsage {
+    pub tool: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub p50_ms: u64,
+    pub output_bytes: u64,
+}
+
 /// Thread-safe handle to the SQLite database. Cheap to clone.
 #[derive(Clone)]
 pub struct StateStore {
@@ -203,6 +277,304 @@ impl StateStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn record_usage_event(&self, event: &UsageEvent) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO usage_events
+                (session_id, turn, kind, provider, model, input_tokens, output_tokens,
+                 cache_read_tokens, cache_write_tokens, cost_usd, duration_ms, tool_calls, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                event.session_id,
+                event.turn as i64,
+                event.kind,
+                event.provider,
+                event.model,
+                event.input_tokens as i64,
+                event.output_tokens as i64,
+                event.cache_read_tokens as i64,
+                event.cache_write_tokens as i64,
+                event.cost_usd,
+                event.duration_ms as i64,
+                event.tool_calls as i64,
+                now_epoch(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_tool_event(&self, event: &ToolEvent) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO tool_events
+                (session_id, turn, tool, duration_ms, success, error_class, output_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event.session_id,
+                event.turn as i64,
+                event.tool,
+                event.duration_ms as i64,
+                event.success as i64,
+                event.error_class,
+                event.output_bytes as i64,
+                now_epoch(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_permission_event(&self, event: &PermissionEvent) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO permission_events
+                (session_id, tool, subject, decision, source, mode, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.session_id,
+                event.tool,
+                event.subject,
+                event.decision,
+                event.source,
+                event.mode,
+                now_epoch(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_plan_state(
+        &self,
+        session_id: &str,
+        state: &str,
+        path: Option<&str>,
+        revision: u32,
+    ) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO session_plan (session_id, state, path, revision, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+                state=excluded.state, path=excluded.path,
+                revision=excluded.revision, updated_at=excluded.updated_at",
+            params![session_id, state, path, revision as i64, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn plan_state(&self, session_id: &str) -> Result<Option<(String, Option<String>, u32)>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT state, path, revision FROM session_plan WHERE session_id=?1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u32)),
+            )
+            .optional()
+            .context("plan state")
+    }
+
+    pub fn add_permission_grant(
+        &self,
+        project: &str,
+        action: &str,
+        resource: &str,
+        effect: &str,
+    ) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO permission_grants (project, action, resource, effect, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project, action, resource, effect) DO NOTHING",
+            params![project, action, resource, effect, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn permission_grants(&self, project: &str) -> Result<Vec<(String, String, String)>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT action, resource, effect FROM permission_grants
+             WHERE project = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![project], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("permission grants")
+    }
+
+    pub fn record_plan_event(&self, session_id: &str, action: &str, revision: u32) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO plan_events (session_id, action, revision, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, action, revision as i64, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn usage_totals(&self, since: i64, cwd: Option<&str>) -> Result<UsageTotals> {
+        let connection = self.lock()?;
+        let sql = match cwd {
+            Some(_) => {
+                "SELECT COUNT(DISTINCT session_id), COALESCE(SUM(input_tokens),0),
+                        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_usd),0),
+                        COALESCE(SUM(duration_ms),0), COALESCE(SUM(tool_calls),0), COUNT(*)
+                 FROM usage_events
+                 WHERE created_at >= ?1
+                   AND session_id IN (SELECT id FROM sessions WHERE cwd = ?2)"
+            }
+            None => {
+                "SELECT COUNT(DISTINCT session_id), COALESCE(SUM(input_tokens),0),
+                        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_usd),0),
+                        COALESCE(SUM(duration_ms),0), COALESCE(SUM(tool_calls),0), COUNT(*)
+                 FROM usage_events
+                 WHERE created_at >= ?1"
+            }
+        };
+        let map = |row: &rusqlite::Row<'_>| {
+            Ok(UsageTotals {
+                sessions: row.get::<_, i64>(0)? as u64,
+                input_tokens: row.get::<_, i64>(1)? as u64,
+                output_tokens: row.get::<_, i64>(2)? as u64,
+                cache_read_tokens: row.get::<_, i64>(3)? as u64,
+                cache_write_tokens: row.get::<_, i64>(4)? as u64,
+                cost_usd: row.get(5)?,
+                duration_ms: row.get::<_, i64>(6)? as u64,
+                tool_calls: row.get::<_, i64>(7)? as u64,
+                turns: row.get::<_, i64>(8)? as u64,
+            })
+        };
+        match cwd {
+            Some(cwd) => connection
+                .query_row(sql, params![since, cwd], map)
+                .context("usage totals"),
+            None => connection
+                .query_row(sql, params![since], map)
+                .context("usage totals"),
+        }
+    }
+
+    pub fn model_usage(&self, since: i64, cwd: Option<&str>) -> Result<Vec<ModelUsage>> {
+        let connection = self.lock()?;
+        let sql = match cwd {
+            Some(_) => {
+                "SELECT provider, model, COUNT(*), COALESCE(SUM(input_tokens),0),
+                        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_usd),0)
+                 FROM usage_events
+                 WHERE created_at >= ?1
+                   AND session_id IN (SELECT id FROM sessions WHERE cwd = ?2)
+                 GROUP BY provider, model ORDER BY SUM(cost_usd) DESC, COUNT(*) DESC"
+            }
+            None => {
+                "SELECT provider, model, COUNT(*), COALESCE(SUM(input_tokens),0),
+                        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_usd),0)
+                 FROM usage_events
+                 WHERE created_at >= ?1
+                 GROUP BY provider, model ORDER BY SUM(cost_usd) DESC, COUNT(*) DESC"
+            }
+        };
+        let map = |row: &rusqlite::Row<'_>| {
+            Ok(ModelUsage {
+                provider: row.get(0)?,
+                model: row.get(1)?,
+                turns: row.get::<_, i64>(2)? as u64,
+                input_tokens: row.get::<_, i64>(3)? as u64,
+                output_tokens: row.get::<_, i64>(4)? as u64,
+                cache_read_tokens: row.get::<_, i64>(5)? as u64,
+                cache_write_tokens: row.get::<_, i64>(6)? as u64,
+                cost_usd: row.get(7)?,
+            })
+        };
+        let mut statement = connection.prepare(sql)?;
+        let rows: Vec<ModelUsage> = match cwd {
+            Some(cwd) => statement
+                .query_map(params![since, cwd], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => statement
+                .query_map(params![since], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn tool_usage(&self, since: i64, cwd: Option<&str>) -> Result<Vec<ToolUsage>> {
+        let connection = self.lock()?;
+        let sql = match cwd {
+            Some(_) => {
+                "SELECT tool, duration_ms, success, output_bytes
+                 FROM tool_events
+                 WHERE created_at >= ?1
+                   AND session_id IN (SELECT id FROM sessions WHERE cwd = ?2)"
+            }
+            None => {
+                "SELECT tool, duration_ms, success, output_bytes
+                 FROM tool_events
+                 WHERE created_at >= ?1"
+            }
+        };
+        let mut statement = connection.prepare(sql)?;
+        let rows: Vec<(String, u64, bool, u64)> = match cwd {
+            Some(cwd) => statement
+                .query_map(params![since, cwd], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)? as u64,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => statement
+                .query_map(params![since], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)? as u64,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        let mut grouped: std::collections::BTreeMap<String, (Vec<u64>, u64, u64)> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (tool, duration, success, bytes) = row;
+            let entry = grouped.entry(tool).or_default();
+            entry.0.push(duration);
+            if !success {
+                entry.1 += 1;
+            }
+            entry.2 += bytes;
+        }
+        let mut out = Vec::new();
+        for (tool, (mut durations, errors, bytes)) in grouped {
+            durations.sort_unstable();
+            let p50 = durations
+                .get(durations.len().saturating_sub(1) / 2)
+                .copied()
+                .unwrap_or(0);
+            out.push(ToolUsage {
+                tool,
+                calls: durations.len() as u64,
+                errors,
+                p50_ms: p50,
+                output_bytes: bytes,
+            });
+        }
+        out.sort_by(|left, right| {
+            right
+                .calls
+                .cmp(&left.calls)
+                .then(left.tool.cmp(&right.tool))
+        });
+        Ok(out)
     }
 
     pub fn update_session_meta(&self, id: &str, title: &str, turns: usize) -> Result<()> {
@@ -910,6 +1282,99 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         connection.execute_batch("PRAGMA user_version = 7;")?;
         debug!(version = 7, "applied state database migration");
     }
+    if version < 8 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'turn',
+                provider TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_events(session_id);
+
+            CREATE TABLE IF NOT EXISTS tool_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                tool TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                success INTEGER NOT NULL DEFAULT 1,
+                error_class TEXT,
+                output_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_created ON tool_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_tool_name ON tool_events(tool);
+
+            CREATE TABLE IF NOT EXISTS permission_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                decision TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'engine',
+                mode TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_permission_created ON permission_events(created_at);
+
+            CREATE TABLE IF NOT EXISTS plan_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 8;
+            "#,
+        )?;
+        debug!(version = 8, "applied state database migration");
+    }
+    if version < 9 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS permission_grants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT NOT NULL,
+                action TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                effect TEXT NOT NULL DEFAULT 'allow',
+                created_at INTEGER NOT NULL,
+                UNIQUE(project, action, resource, effect)
+            );
+            CREATE INDEX IF NOT EXISTS idx_grants_project ON permission_grants(project);
+            PRAGMA user_version = 9;
+            "#,
+        )?;
+        debug!(version = 9, "applied state database migration");
+    }
+    if version < 10 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS session_plan (
+                session_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'inactive',
+                path TEXT,
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 10;
+            "#,
+        )?;
+        debug!(version = 10, "applied state database migration");
+    }
     Ok(())
 }
 
@@ -1127,6 +1592,69 @@ mod tests {
         );
         let two = store.list_sessions_for_cwd("/project/two").unwrap();
         assert_eq!(two[0].status, SESSION_ACTIVE);
+    }
+
+    #[test]
+    fn usage_and_tool_events_aggregate_per_project() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("a", SESSION_ACTIVE))
+            .unwrap();
+        store
+            .record_usage_event(&UsageEvent {
+                session_id: "a".to_string(),
+                turn: 1,
+                kind: "turn".to_string(),
+                provider: "ollama".to_string(),
+                model: "qwen3.5:9b".to_string(),
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cache_write_tokens: 5,
+                cost_usd: 0.01,
+                duration_ms: 500,
+                tool_calls: 2,
+            })
+            .unwrap();
+        store
+            .record_tool_event(&ToolEvent {
+                session_id: "a".to_string(),
+                turn: 1,
+                tool: "read_file".to_string(),
+                duration_ms: 20,
+                success: true,
+                error_class: None,
+                output_bytes: 1_000,
+            })
+            .unwrap();
+        store
+            .record_tool_event(&ToolEvent {
+                session_id: "a".to_string(),
+                turn: 1,
+                tool: "read_file".to_string(),
+                duration_ms: 40,
+                success: false,
+                error_class: Some("timeout".to_string()),
+                output_bytes: 10,
+            })
+            .unwrap();
+
+        let totals = store.usage_totals(0, Some("/tmp/work")).unwrap();
+        assert_eq!(totals.sessions, 1);
+        assert_eq!(totals.input_tokens, 100);
+        assert_eq!(totals.output_tokens, 20);
+        assert_eq!(totals.tool_calls, 2);
+        assert!((totals.cost_usd - 0.01).abs() < 1e-9);
+
+        let models = store.model_usage(0, Some("/tmp/work")).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "qwen3.5:9b");
+
+        let tools = store.tool_usage(0, Some("/tmp/work")).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].calls, 2);
+        assert_eq!(tools[0].errors, 1);
+        assert_eq!(tools[0].p50_ms, 20);
     }
 
     #[test]

@@ -5,6 +5,28 @@ Minimal, shortcut-driven terminal coding agent in Rust. Provider-agnostic
 DeepSeek, Ollama, and local OpenAI-compatible runtimes), tool-driven, single
 binary.
 
+## Highlights in 0.7
+
+- **Plan review**: the plan agent writes `.palicode/PLAN.md`, calls `submit_plan`,
+  and opens a review overlay. Approve to switch to Build, or request changes.
+- **Policy v2**: ordered `[[permissions.policy]]` rules with `action`,
+  `resource`, and `effect`; per-agent capability/policy; external directories;
+  saved project grants; and an `auto` mode with read-only shell heuristics.
+- **Addressable subagents**: `list_subagents`, `send_subagent_message`
+  (`steer`/`queue`/`interject`), `wait_subagent`, and `kill_subagent`.
+- **Local analytics**: `palicode stats` reports cost, tokens, cache, per-model
+  usage, and per-tool error rate/p50 from SQLite.
+- **Compatibility**: trusted projects also load `.claude`, `.grok`, `.agents`,
+  and `.cursor` skills, commands, and agents.
+- **Structured status line**: a stable JSON payload on stdin, plus built-in
+  segments.
+- **Batch reads**: the `batch` tool runs up to 20 read-only tool calls in one
+  turn.
+- **HTTP hooks**: command and HTTP hooks with `updated_input`,
+  `additional_context`, `replace_output`, and `fail_closed`.
+- **Durable memory**: `/remember`, `/dream`, and `palicode memory remember|dream`
+  write inspectable Markdown under the global or workspace memory root.
+
 ## Install
 
 ```bash
@@ -74,6 +96,10 @@ palicode resume <session-id>   # resume a specific durable session
 palicode models                # all provider models
 palicode models --refresh      # sync context/pricing from models.dev (cached)
 palicode agents                # primary and subagent definitions
+palicode stats                 # local cost, tokens, and tool reliability
+palicode stats --all --full    # every project, models and tools
+palicode memory remember "Use cargo test before committing"
+palicode memory dream          # consolidate notes into topics
 palicode --agent plan          # start with the plan agent (edits limited to .palicode/PLAN.md)
 palicode index build           # build .palicode/cache/repo-map.json (palicode-index)
 palicode index query <text>    # query files/symbols from the repo map

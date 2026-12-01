@@ -210,18 +210,38 @@ pub async fn run_capture(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<(String, String, Option<i32>)> {
-    let child = tokio::process::Command::new(shell)
+    run_capture_with_input(shell, command, cwd, timeout, None).await
+}
+
+/// Run a short command, optionally feeding `input` to its stdin. Used by the
+/// status-line command, which receives the JSON payload on stdin.
+pub async fn run_capture_with_input(
+    shell: &str,
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    input: Option<&str>,
+) -> Result<(String, String, Option<i32>)> {
+    let mut child = tokio::process::Command::new(shell)
         .args(shell_args(shell, command))
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("cannot run command: {command}"))?;
-    #[cfg(unix)]
+    if let Some(input) = input
+        && let Some(mut stdin) = child.stdin.take()
     {
-        // No process group here; hooks are small and short-lived.
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.shutdown().await;
     }
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(result) => {

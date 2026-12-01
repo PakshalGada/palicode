@@ -67,6 +67,13 @@ pub enum AgentEvent {
         tool: String,
         reason: String,
     },
+    PlanSubmitted {
+        path: String,
+        content: String,
+    },
+    PlanStateChanged {
+        state: PlanState,
+    },
     Status(String),
     Diff {
         /// Kept for the Phase 3 diff pane; the REPL shows the tool summary.
@@ -135,6 +142,36 @@ impl StopReason {
             StopReason::ToolCap => "The configured tool-call cap was reached.",
             StopReason::EmptyResponse => "The previous response contained no answer text.",
             StopReason::Truncated => "The previous response was cut off by the output limit.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanState {
+    #[default]
+    Inactive,
+    Planning,
+    Review,
+    Approved,
+}
+
+impl PlanState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Planning => "planning",
+            Self::Review => "review",
+            Self::Approved => "approved",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "inactive" | "off" | "" => Some(Self::Inactive),
+            "planning" | "plan" | "active" => Some(Self::Planning),
+            "review" | "pending" => Some(Self::Review),
+            "approved" | "done" => Some(Self::Approved),
+            _ => None,
         }
     }
 }
@@ -313,6 +350,21 @@ pub struct AgentSession {
     /// Paths mutated during this session (pinned across compaction).
     changed_files: HashSet<String>,
     last_verify: Option<VerifyOutcome>,
+    /// Capability profile of the active primary agent.
+    active_capability: crate::agents::AgentCapability,
+    /// Optional durable analytics sink (usage, tool, and permission events).
+    telemetry_store: Option<crate::state::StateStore>,
+    /// Monotonic turn counter used by analytics rows.
+    turn_index: u64,
+    /// Current plan-mode state and plan file.
+    plan_state: PlanState,
+    plan_path: Option<String>,
+    plan_revision: u32,
+    plan_submitted_turn: bool,
+    /// Wall-clock start of the session, for the status line.
+    created_at: Instant,
+    /// Start of the most recent turn, for the status line.
+    turn_started_at: Option<Instant>,
 }
 
 /// Result of a verification command.
@@ -382,6 +434,19 @@ impl AgentSession {
         ctx.model = model.clone();
         ctx.semantic = config.semantic.clone();
         ctx.retrieval = config.retrieval.clone();
+        ctx.additional_roots = config
+            .permissions
+            .additional_directories
+            .iter()
+            .map(|root| {
+                if root.is_absolute() {
+                    root.clone()
+                } else {
+                    ctx.cwd.join(root)
+                }
+            })
+            .collect();
+        ctx.allow_external = !ctx.additional_roots.is_empty();
         let base_max_read_lines = ctx.max_read_lines;
         let base_max_output_bytes = ctx.max_output_bytes;
         profile::apply_context_limits(&mut ctx, profile);
@@ -409,6 +474,10 @@ impl AgentSession {
         );
         let mut system_prompt = compose_system_prompt(&base_with_rules, &memory, &ctx);
         append_context_sections(&mut system_prompt, &ctx.cwd, profile);
+        if let Some(durable) = crate::memory::v2::render_prompt(&ctx.cwd) {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&durable);
+        }
         let memory_tokens =
             crate::token::estimate_message_tokens(provider.name(), &model, &memory.render_prompt());
         let messages = vec![Message::system(system_prompt.clone())];
@@ -502,7 +571,24 @@ impl AgentSession {
             turn_files: HashSet::new(),
             changed_files: HashSet::new(),
             last_verify: None,
+            active_capability: crate::agents::AgentCapability::All,
+            plan_state: PlanState::Inactive,
+            plan_path: None,
+            plan_revision: 1,
+            plan_submitted_turn: false,
+            telemetry_store: None,
+            turn_index: 0,
+            created_at: Instant::now(),
+            turn_started_at: None,
         };
+        session.active_capability = session
+            .config
+            .agents
+            .get("build")
+            .and_then(|policy| policy.capability.as_deref())
+            .and_then(crate::agents::AgentCapability::parse)
+            .unwrap_or(crate::agents::AgentCapability::All);
+        session.apply_agent_policy("build");
         session.install_subagent();
         session
     }
@@ -567,6 +653,9 @@ impl AgentSession {
         } else {
             base.subset(&agent.tools)
         };
+        if self.active_capability != crate::agents::AgentCapability::All {
+            registry = registry.subset_names(capability_tools(self.active_capability));
+        }
         if !agent.deny.is_empty() {
             registry = registry.without(&agent.deny);
         }
@@ -580,8 +669,20 @@ impl AgentSession {
         }
         let same = self.active_agent.as_deref() == Some(agent.name.as_str());
         self.active_agent = Some(agent.name.clone());
+        self.active_capability = self
+            .config
+            .agents
+            .get(&agent.name)
+            .and_then(|policy| policy.capability.as_deref())
+            .and_then(crate::agents::AgentCapability::parse)
+            .unwrap_or(agent.capability);
+        self.apply_agent_policy(&agent.name);
 
         let builtin = agent.source == crate::agents::AgentSource::BuiltIn;
+        if builtin && agent.name == "plan" {
+            self.plan_state = PlanState::Planning;
+            self.persist_plan_state();
+        }
         if let Some(model) = &agent.model {
             if self.previous_model.is_none() {
                 self.previous_model = Some(self.model.clone());
@@ -638,7 +739,96 @@ impl AgentSession {
         true
     }
 
-    /// Switch by name, returning a helpful error for unknown/subagent names.
+    pub fn plan_state(&self) -> PlanState {
+        self.plan_state
+    }
+
+    pub fn plan_path(&self) -> Option<&str> {
+        self.plan_path.as_deref()
+    }
+
+    pub fn plan_revision(&self) -> u32 {
+        self.plan_revision
+    }
+
+    pub fn restore_plan_state(&mut self, state: PlanState, path: Option<String>, revision: u32) {
+        self.plan_state = state;
+        self.plan_path = path;
+        self.plan_revision = revision.max(1);
+    }
+
+    pub fn set_plan_state(&mut self, state: PlanState) {
+        self.plan_state = state;
+        self.bus
+            .publish(Event::Status(format!("plan state: {}", state.as_str())));
+        self.persist_plan_state();
+    }
+
+    fn persist_plan_state(&self) {
+        let Some(store) = &self.telemetry_store else {
+            return;
+        };
+        let _ = store.save_plan_state(
+            &self.ctx.session_id,
+            self.plan_state.as_str(),
+            self.plan_path.as_deref(),
+            self.plan_revision,
+        );
+    }
+
+    /// Approve the current plan and switch to the build agent.
+    pub fn approve_plan(&mut self) -> Result<()> {
+        if self.plan_state != PlanState::Review {
+            bail!("there is no plan waiting for approval");
+        }
+        self.plan_state = PlanState::Approved;
+        self.plan_revision = self.plan_revision.saturating_add(1);
+        self.deny_edits = false;
+        self.write_allow.clear();
+        self.set_primary_agent_by_name("build")?;
+        self.plan_state = PlanState::Approved;
+        self.persist_plan_state();
+        if let Some(store) = &self.telemetry_store {
+            let _ = store.record_plan_event(&self.ctx.session_id, "approved", self.plan_revision);
+        }
+        self.pending_reminders.push(
+            "The user approved the plan. Implement it, verify each step, and report evidence."
+                .to_string(),
+        );
+        Ok(())
+    }
+
+    /// Keep planning and feed the user's line comments back to the model.
+    pub fn request_plan_changes(&mut self, comments: &str) {
+        self.plan_state = PlanState::Planning;
+        self.plan_revision = self.plan_revision.saturating_add(1);
+        if let Some(store) = &self.telemetry_store {
+            let _ = store.record_plan_event(
+                &self.ctx.session_id,
+                "changes_requested",
+                self.plan_revision,
+            );
+        }
+        let comments = comments.trim();
+        if !comments.is_empty() {
+            self.pending_reminders.push(format!(
+                "The user requested plan changes:\n{comments}\nRevise the plan file and call submit_plan again."
+            ));
+        }
+        self.persist_plan_state();
+    }
+
+    /// Apply the `[agents.<name>]` policy table to this session's engine.
+    pub fn apply_agent_policy(&mut self, name: &str) {
+        let rules = self
+            .config
+            .agents
+            .get(name)
+            .map(|policy| policy.policy.clone())
+            .unwrap_or_default();
+        self.permissions.set_agent_policy(rules);
+    }
+
     pub fn set_primary_agent_by_name(&mut self, name: &str) -> Result<()> {
         let Some(agent) = self.agent_definition(name) else {
             let available: Vec<String> = self
@@ -814,7 +1004,8 @@ impl AgentSession {
     }
 
     /// One-shot completion with no tools and no streaming to the UI.
-    async fn complete_once(&mut self, request: ChatRequest) -> Result<String> {
+    async fn complete_once(&mut self, request: ChatRequest, kind: &str) -> Result<String> {
+        let started = Instant::now();
         let mut stream = self.provider.chat_stream(request).await?;
         let mut content = String::new();
         while let Some(event) = stream.next().await {
@@ -827,6 +1018,7 @@ impl AgentSession {
                     }
                     if let Some(usage) = finished.usage {
                         self.record_usage(usage);
+                        self.record_usage_event(usage, kind, started.elapsed().as_millis(), 0);
                     }
                     break;
                 }
@@ -863,7 +1055,7 @@ impl AgentSession {
             effort: None,
             prompt_cache: false,
         };
-        let text = self.complete_once(request).await?;
+        let text = self.complete_once(request, "critic").await?;
         let text = text.trim();
         let lower = text.to_ascii_lowercase();
         if text.is_empty()
@@ -1025,11 +1217,16 @@ impl AgentSession {
             effort: None,
             prompt_cache: false,
         };
+        let started = Instant::now();
         let response = self
             .provider
             .chat(request)
             .await
             .context("context compaction request failed")?;
+        if let Some(usage) = response.usage {
+            self.record_usage(usage);
+            self.record_usage_event(usage, "compaction", started.elapsed().as_millis(), 0);
+        }
         let summary = response.content.trim();
         if summary.is_empty() {
             bail!("context compactor returned an empty summary");
@@ -1051,6 +1248,13 @@ impl AgentSession {
         compacted.extend_from_slice(&self.messages[keep_start..]);
         self.messages = compacted;
         self.checkpoint("compaction");
+        let _ = self
+            .run_hook(
+                HookEvent::PostCompact,
+                None,
+                serde_json::json!({"message_count": self.messages.len()}),
+            )
+            .await;
         Ok(true)
     }
 
@@ -1331,6 +1535,9 @@ impl AgentSession {
         if let Some(message) = outcome.summary() {
             self.pending_reminders.push(message);
         }
+        if let Some(context) = &outcome.additional_context {
+            self.pending_reminders.push(context.clone());
+        }
         outcome
     }
 
@@ -1431,6 +1638,50 @@ impl AgentSession {
             ));
         }
         lines.join("\n")
+    }
+
+    /// Stable JSON payload for external status-line commands and the built-in
+    /// status segments.
+    pub fn status_line_payload(&self) -> Value {
+        let usage = self.context_usage();
+        let (branch, repo_root) = crate::status_line::git_info(&self.ctx.cwd);
+        serde_json::json!({
+            "cwd": self.ctx.cwd.display().to_string(),
+            "session_id": self.ctx.session_id,
+            "mode": self.approval_mode().to_string(),
+            "plan_state": self.plan_state.as_str(),
+            "agent": self.active_agent().unwrap_or("build"),
+            "model": {
+                "id": self.model,
+                "display_name": self.model,
+            },
+            "workspace": {
+                "branch": branch,
+                "repo_root": repo_root,
+                "worktree": self.ctx.cwd.display().to_string(),
+            },
+            "cost": {
+                "total_cost_usd": self.cost_usd(),
+                "total_duration_ms": self.created_at.elapsed().as_millis() as u64,
+            },
+            "context_window": {
+                "context_window_size": usage.window,
+                "context_tokens": usage.total(),
+                "used_percentage": usage.percent(),
+                "session_usage": {
+                    "input_tokens": self.total_prompt_tokens,
+                    "output_tokens": self.total_completion_tokens,
+                    "cache_read_tokens": self.total_cache_read_tokens,
+                    "cache_write_tokens": self.total_cache_write_tokens,
+                }
+            },
+            "turn": {
+                "started_at_ms": self.turn_started_at.map(|started| started.elapsed().as_millis() as u64).unwrap_or(0),
+                "elapsed_ms": self.turn_started_at.map(|started| started.elapsed().as_millis() as u64).unwrap_or(0),
+            },
+            "agents": { "running": 0, "total": 0 },
+            "trigger": "state",
+        })
     }
 
     pub fn bus(&self) -> &EventBus {
@@ -1548,6 +1799,17 @@ impl AgentSession {
                 lines.push(truncate_middle(&verify.detail, 800));
             }
         }
+        if let Some(path) = &self.plan_path {
+            lines.push(format!("Plan state: {} ({path})", self.plan_state.as_str()));
+            if let Ok(resolved) = self.ctx.resolve(path)
+                && let Ok(content) = std::fs::read_to_string(resolved)
+            {
+                lines.push(format!(
+                    "Plan excerpt:\n{}",
+                    truncate_middle(content.trim(), 4_000)
+                ));
+            }
+        }
         (!lines.is_empty()).then(|| lines.join("\n\n"))
     }
 
@@ -1631,8 +1893,144 @@ impl AgentSession {
         }
     }
 
+    fn record_usage_event(&self, usage: Usage, kind: &str, duration_ms: u128, tool_calls: usize) {
+        let Some(store) = &self.telemetry_store else {
+            return;
+        };
+        let cost = crate::model_catalog::estimate_cost_for(
+            Some(self.provider.name()),
+            &self.model,
+            crate::model_catalog::TokenUsage {
+                input: usage.prompt_tokens,
+                output: usage.completion_tokens,
+                cache_read: usage.cache_read_tokens,
+                cache_write: usage.cache_write_tokens,
+            },
+            self.config.general.input_cost_per_mtok,
+            self.config.general.output_cost_per_mtok,
+        );
+        let event = crate::state::UsageEvent {
+            session_id: self.ctx.session_id.clone(),
+            turn: self.turn_index,
+            kind: kind.to_string(),
+            provider: self.provider.name().to_string(),
+            model: self.model.clone(),
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            cost_usd: cost,
+            duration_ms: u64::try_from(duration_ms).unwrap_or(u64::MAX),
+            tool_calls: tool_calls as u64,
+        };
+        if let Err(err) = store.record_usage_event(&event) {
+            tracing::debug!(error = %err, "cannot record usage event");
+        }
+    }
+
+    fn record_tool_event(
+        &self,
+        call: &ToolCall,
+        success: bool,
+        bytes: usize,
+        duration_ms: u128,
+        error: Option<&str>,
+    ) {
+        let Some(store) = &self.telemetry_store else {
+            return;
+        };
+        let error_class = if success {
+            None
+        } else {
+            Some(classify_tool_error(error.unwrap_or_default()))
+        };
+        let event = crate::state::ToolEvent {
+            session_id: self.ctx.session_id.clone(),
+            turn: self.turn_index,
+            tool: call.name.clone(),
+            duration_ms: u64::try_from(duration_ms).unwrap_or(u64::MAX),
+            success,
+            error_class,
+            output_bytes: bytes as u64,
+        };
+        if let Err(err) = store.record_tool_event(&event) {
+            tracing::debug!(error = %err, "cannot record tool event");
+        }
+    }
+
+    fn record_permission_event(&self, tool: &str, args: &Value, decision: &Decision) {
+        let Some(store) = &self.telemetry_store else {
+            return;
+        };
+        let (decision, source) = match decision {
+            Decision::Allow => ("allow", "engine"),
+            Decision::Ask(_) => ("ask", "engine"),
+            Decision::Deny(reason) if reason.starts_with("denied by permission rule") => {
+                ("deny", "policy")
+            }
+            Decision::Deny(reason) if reason.starts_with("built-in safety") => ("deny", "builtin"),
+            Decision::Deny(_) => ("deny", "mode"),
+        };
+        let event = crate::state::PermissionEvent {
+            session_id: self.ctx.session_id.clone(),
+            tool: tool.to_string(),
+            subject: crate::util::text::one_line(&args.to_string(), 200),
+            decision: decision.to_string(),
+            source: source.to_string(),
+            mode: self.approval_mode().to_string(),
+        };
+        if let Err(err) = store.record_permission_event(&event) {
+            tracing::debug!(error = %err, "cannot record permission event");
+        }
+    }
+
     pub fn set_session_id(&mut self, id: impl Into<String>) {
         self.ctx.set_session_id(id);
+    }
+
+    /// Attach a durable analytics sink. Existing sessions keep working with
+    /// `None`, which makes tests and embedding cheap.
+    pub fn set_telemetry_store(&mut self, store: crate::state::StateStore) {
+        self.telemetry_store = Some(store);
+        self.load_permission_grants();
+    }
+
+    /// Reload project-scoped saved grants from SQLite.
+    pub fn load_permission_grants(&mut self) {
+        let Some(store) = &self.telemetry_store else {
+            return;
+        };
+        let project = self
+            .ctx
+            .cwd
+            .canonicalize()
+            .unwrap_or_else(|_| self.ctx.cwd.clone())
+            .display()
+            .to_string();
+        let Ok(rows) = store.permission_grants(&project) else {
+            return;
+        };
+        let rules: Vec<crate::config::PolicyRule> = rows
+            .into_iter()
+            .filter_map(|(action, resource, effect)| {
+                let effect = match effect.as_str() {
+                    "allow" => crate::config::PermissionAction::Allow,
+                    "ask" => crate::config::PermissionAction::Ask,
+                    "deny" => crate::config::PermissionAction::Deny,
+                    _ => return None,
+                };
+                Some(crate::config::PolicyRule {
+                    action,
+                    resource,
+                    effect,
+                })
+            })
+            .collect();
+        self.permissions.set_grants(rules);
+    }
+
+    pub fn telemetry_store(&self) -> Option<&crate::state::StateStore> {
+        self.telemetry_store.as_ref()
     }
 
     /// Clear conversation history but keep the current system prompt.
@@ -1714,6 +2112,8 @@ impl AgentSession {
         self.active_skill = None;
         self.step_limit_reached = false;
         self.budget_exceeded = false;
+        self.turn_index = self.turn_index.saturating_add(1);
+        self.turn_started_at = Some(Instant::now());
         self.progress = TurnProgress::default();
         self.truncation_continuations = 0;
         self.length_retries = 0;
@@ -1880,6 +2280,7 @@ impl AgentSession {
             let duration_ms = response_started.elapsed().as_millis();
             if let Some(usage) = response.usage {
                 self.record_usage(usage);
+                self.record_usage_event(usage, "turn", duration_ms, response.tool_calls.len());
                 dispatch(&self.bus, &mut *emit, AgentEvent::Usage(usage));
                 if self.budget_exceeded {
                     stop_reason = StopReason::TokenCap;
@@ -2167,6 +2568,11 @@ impl AgentSession {
                 }
             }
 
+            if self.plan_submitted_turn {
+                self.plan_submitted_turn = false;
+                stop_reason = StopReason::Completed;
+                break 'turn;
+            }
             if self.max_tool_calls > 0 && self.progress.tool_calls >= self.max_tool_calls {
                 stop_reason = StopReason::ToolCap;
                 break 'turn;
@@ -2291,6 +2697,7 @@ impl AgentSession {
         let (response, text_streamed) = self.stream_response(request, &mut *emit).await?;
         if let Some(usage) = response.usage {
             self.record_usage(usage);
+            self.record_usage_event(usage, "final", 0, 0);
             dispatch(&self.bus, &mut *emit, AgentEvent::Usage(usage));
         }
         let mut content = response.content;
@@ -2560,6 +2967,7 @@ impl AgentSession {
         let decision = self
             .permissions
             .check(name, args, read_only, plan_step.is_some());
+        self.record_permission_event(name, args, &decision);
         if matches!(&decision, Decision::Ask(_))
             && allowed_tools
                 .iter()
@@ -2577,6 +2985,13 @@ impl AgentSession {
         match decision {
             Decision::Allow => Ok(()),
             Decision::Deny(reason) => {
+                let _ = self
+                    .run_hook(
+                        HookEvent::PermissionDenied,
+                        Some(name),
+                        serde_json::json!({"message": reason, "tool": name}),
+                    )
+                    .await;
                 let _ = self
                     .run_hook(
                         HookEvent::Notification,
@@ -2635,6 +3050,41 @@ impl AgentSession {
                         }
                         Ok(())
                     }
+                    Ok(ApprovalResponse::AllowSaved) => {
+                        let policy = crate::approval::suggested_policy(name, args);
+                        if policy.is_empty() {
+                            self.permissions.allow_tool_for_session(name);
+                            return Ok(());
+                        }
+                        let project = self
+                            .ctx
+                            .cwd
+                            .canonicalize()
+                            .unwrap_or_else(|_| self.ctx.cwd.clone())
+                            .display()
+                            .to_string();
+                        for rule in policy {
+                            if let Some(store) = &self.telemetry_store {
+                                let effect = match rule.effect {
+                                    crate::config::PermissionAction::Allow => "allow",
+                                    crate::config::PermissionAction::Ask => "ask",
+                                    crate::config::PermissionAction::Deny => "deny",
+                                };
+                                if let Err(err) = store.add_permission_grant(
+                                    &project,
+                                    &rule.action,
+                                    &rule.resource,
+                                    effect,
+                                ) {
+                                    return Err(format!("cannot save permission grant: {err:#}"));
+                                }
+                            }
+                            self.permissions.add_grant(rule);
+                        }
+                        self.pending_reminders
+                            .push("Saved a project-scoped permission grant.".to_string());
+                        Ok(())
+                    }
                     Ok(ApprovalResponse::Deny { reason }) => {
                         let _ = self
                             .run_hook(
@@ -2689,7 +3139,7 @@ impl AgentSession {
         };
 
         // Repair the name and arguments before anything observes the call.
-        let (args, repair_note) = {
+        let (mut args, repair_note) = {
             let names = self.registry.names();
             match crate::agent::tool_args::repair_tool_call(
                 &call.name,
@@ -2780,6 +3230,10 @@ impl AgentSession {
             let error = format!("blocked by PreToolUse hook: {reason}");
             return finished(call, error, started);
         }
+        if let Some(updated) = pre.updated_input {
+            call.arguments = updated.to_string();
+            args = updated;
+        }
 
         let Some(tool) = self.registry.get(&call.name) else {
             let error = format!("unknown tool '{}'", call.name);
@@ -2869,13 +3323,17 @@ impl AgentSession {
                             post.reason.unwrap_or_else(|| "no reason given".to_string())
                         ))
                     } else {
+                        let mut tool_output = tool_output;
+                        if let Some(replacement) = post.replace_output {
+                            tool_output.content = replacement;
+                        }
                         Ok(tool_output)
                     }
                 }
                 Err(error) => {
                     let post = self
                         .run_hook(
-                            HookEvent::PostToolUse,
+                            HookEvent::PostToolUseFailure,
                             Some(&call.name),
                             serde_json::json!({
                                 "tool_name": call.name.clone(),
@@ -2999,6 +3457,7 @@ impl AgentSession {
         repeated: bool,
         emit: EventSink<'_>,
     ) -> Observation {
+        let error_text = output.as_ref().err().cloned();
         let (content, images, is_error, metadata) = match output {
             Ok(ToolOutput {
                 content,
@@ -3036,6 +3495,38 @@ impl AgentSession {
         }
         let limit = self.max_tool_result_chars.min(self.ctx.max_output_bytes);
         let content = truncate_middle(&content, limit);
+        if let Some(path) = metadata.plan_path.clone() {
+            let plan_content = self
+                .ctx
+                .resolve(&path)
+                .ok()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            self.plan_state = PlanState::Review;
+            self.plan_path = Some(path.clone());
+            self.plan_revision = self.plan_revision.saturating_add(1);
+            self.plan_submitted_turn = true;
+            self.persist_plan_state();
+            if let Some(store) = &self.telemetry_store {
+                let _ =
+                    store.record_plan_event(&self.ctx.session_id, "submitted", self.plan_revision);
+            }
+            dispatch(
+                &self.bus,
+                &mut *emit,
+                AgentEvent::PlanSubmitted {
+                    path,
+                    content: plan_content,
+                },
+            );
+        }
+        self.record_tool_event(
+            &call,
+            !is_error,
+            metadata.bytes.unwrap_or(content.len()),
+            duration_ms,
+            error_text.as_deref(),
+        );
         debug!(
             tool = %call.name,
             ms = duration_ms,
@@ -3092,6 +3583,122 @@ fn canonical_tool_signature(call: &ToolCall) -> String {
         .map(|value| value.to_string())
         .unwrap_or_else(|_| call.arguments.trim().to_string());
     format!("{}:{}", call.name, args)
+}
+
+fn capability_tools(capability: crate::agents::AgentCapability) -> &'static [&'static str] {
+    const READ: &[&str] = &[
+        "read_file",
+        "read_media",
+        "list_dir",
+        "glob",
+        "grep",
+        "repo_map",
+        "retrieve",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "git_show",
+        "git_blame",
+        "lsp_diagnostics",
+        "lsp_definition",
+        "lsp_references",
+        "lsp_symbols",
+        "web_fetch",
+        "web_search",
+        "ask_user",
+        "todo_read",
+    ];
+    const EXECUTE: &[&str] = &[
+        "read_file",
+        "read_media",
+        "list_dir",
+        "glob",
+        "grep",
+        "repo_map",
+        "retrieve",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "git_show",
+        "git_blame",
+        "lsp_diagnostics",
+        "lsp_definition",
+        "lsp_references",
+        "lsp_symbols",
+        "web_fetch",
+        "web_search",
+        "ask_user",
+        "todo_read",
+        "run_shell",
+        "start_process",
+        "process_output",
+        "process_stop",
+        "test_runner",
+    ];
+    match capability {
+        crate::agents::AgentCapability::ReadOnly => READ,
+        crate::agents::AgentCapability::ReadWrite => {
+            // A read-write agent keeps the read surface plus edits.
+            &[
+                "read_file",
+                "read_media",
+                "list_dir",
+                "glob",
+                "grep",
+                "repo_map",
+                "retrieve",
+                "git_status",
+                "git_diff",
+                "git_log",
+                "git_show",
+                "git_blame",
+                "lsp_diagnostics",
+                "lsp_definition",
+                "lsp_references",
+                "lsp_symbols",
+                "web_fetch",
+                "web_search",
+                "ask_user",
+                "todo_read",
+                "write_file",
+                "edit_file",
+                "multi_edit",
+                "apply_patch",
+                "replace_symbol",
+                "insert_after_symbol",
+                "lsp_rename",
+                "todo_write",
+            ]
+        }
+        crate::agents::AgentCapability::Execute => EXECUTE,
+        crate::agents::AgentCapability::All => {
+            // Empty allowlist means "no capability restriction".
+            &[]
+        }
+    }
+}
+
+fn classify_tool_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout".to_string()
+    } else if lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("approval")
+        || lower.contains("plan mode")
+    {
+        "permission".to_string()
+    } else if lower.contains("schema")
+        || lower.contains("invalid argument")
+        || lower.contains("missing field")
+        || lower.contains("unknown tool")
+    {
+        "schema".to_string()
+    } else if lower.contains("provider") || lower.contains("http") || lower.contains("status") {
+        "provider".to_string()
+    } else {
+        "other".to_string()
+    }
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -4155,9 +4762,13 @@ mod tests {
             rules: vec![crate::config::HookRule {
                 event: HookEvent::PreToolUse,
                 matcher: Some("write_file".to_string()),
+                kind: "command".to_string(),
                 command:
                     "read line; case \"$line\" in *.env*) echo 'refusing .env edits'; exit 2;; esac"
                         .to_string(),
+                url: String::new(),
+                fail_closed: false,
+                headers: Default::default(),
                 timeout_secs: 5,
             }],
         };
@@ -4204,7 +4815,11 @@ mod tests {
             rules: vec![crate::config::HookRule {
                 event: HookEvent::Stop,
                 matcher: None,
+                kind: "command".to_string(),
                 command: "echo 'tests still failing'; exit 2".to_string(),
+                url: String::new(),
+                fail_closed: false,
+                headers: Default::default(),
                 timeout_secs: 5,
             }],
         };
@@ -4231,7 +4846,11 @@ mod tests {
             rules: vec![crate::config::HookRule {
                 event: HookEvent::UserPromptSubmit,
                 matcher: None,
+                kind: "command".to_string(),
                 command: "echo 'prompt blocked'; exit 2".to_string(),
+                url: String::new(),
+                fail_closed: false,
+                headers: Default::default(),
                 timeout_secs: 5,
             }],
         };

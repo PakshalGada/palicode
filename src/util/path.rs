@@ -13,6 +13,17 @@ use std::path::{Component, Path, PathBuf};
 /// * `sandbox_root` - when `Some`, the result must stay inside this directory.
 /// * `raw` - path from a tool call; `~` is expanded.
 pub fn resolve_path(cwd: &Path, sandbox_root: Option<&Path>, raw: &str) -> Result<PathBuf> {
+    resolve_path_with_roots(cwd, sandbox_root, &[], raw)
+}
+
+/// Like [`resolve_path`], but also accepts paths under configured additional
+/// roots. The caller is responsible for applying `external_directory` policy.
+pub fn resolve_path_with_roots(
+    cwd: &Path,
+    sandbox_root: Option<&Path>,
+    additional_roots: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf> {
     if raw.contains('\0') {
         bail!("path contains a NUL byte");
     }
@@ -34,7 +45,19 @@ pub fn resolve_path(cwd: &Path, sandbox_root: Option<&Path>, raw: &str) -> Resul
             .canonicalize()
             .with_context(|| format!("cannot resolve sandbox root {}", root.display()))?;
         let resolved = canonicalize_allow_missing(&normalized)?;
-        if !resolved.starts_with(&root) {
+        let mut allowed = resolved.starts_with(&root);
+        if !allowed {
+            for extra in additional_roots {
+                let extra = extra
+                    .canonicalize()
+                    .unwrap_or_else(|_| normalize_lexical(extra));
+                if resolved.starts_with(&extra) {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+        if !allowed {
             bail!(
                 "path {} is outside the sandbox root {}",
                 normalized.display(),

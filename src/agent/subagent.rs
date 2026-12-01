@@ -9,13 +9,13 @@ use super::worktree::Worktree;
 use crate::config::{Config, HookEvent};
 use crate::event::{Event, EventBus, SubagentState};
 use crate::provider::{Message, Provider};
-use crate::tools::task::{SubagentOutput, SubagentRequest, SubagentRunner};
+use crate::tools::task::{Delivery, SubagentInfo, SubagentOutput, SubagentRequest, SubagentRunner};
 use crate::tools::{ToolContext, ToolRegistry};
 use crate::util::text::one_line;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,74 @@ struct Shared {
     sequence: AtomicU64,
     notifications: Mutex<Vec<String>>,
     transcripts: Mutex<HashMap<String, PathBuf>>,
+    handles: Mutex<HashMap<String, Arc<SubagentHandle>>>,
     step_clamp_warned: AtomicBool,
+}
+
+struct SubagentHandle {
+    info: Mutex<SubagentInfo>,
+    pending: Mutex<VecDeque<(String, Delivery)>>,
+    interrupt: Arc<AtomicBool>,
+    done: tokio::sync::Notify,
+    result: Mutex<Option<SubagentOutput>>,
+    error: Mutex<Option<String>>,
+}
+
+impl SubagentHandle {
+    fn new(info: SubagentInfo) -> Self {
+        Self {
+            info: Mutex::new(info),
+            pending: Mutex::new(VecDeque::new()),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            done: tokio::sync::Notify::new(),
+            result: Mutex::new(None),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn set_status(&self, status: &str, summary: Option<String>) {
+        if let Ok(mut info) = self.info.lock() {
+            info.status = status.to_string();
+            if summary.is_some() {
+                info.summary = summary;
+            }
+        }
+    }
+
+    fn push(&self, message: String, delivery: Delivery) {
+        if delivery == Delivery::Interject {
+            self.interrupt.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push_back((message, delivery));
+        }
+    }
+
+    fn take_pending(&self) -> Option<String> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.pop_front())
+            .map(|(message, _)| message)
+    }
+
+    fn finish(&self, result: Result<SubagentOutput>) {
+        match &result {
+            Ok(output) => {
+                self.set_status("finished", Some(output.summary.clone()));
+                if let Ok(mut slot) = self.result.lock() {
+                    *slot = Some(output.clone());
+                }
+            }
+            Err(err) => {
+                self.set_status("failed", Some(format!("{err:#}")));
+                if let Ok(mut slot) = self.error.lock() {
+                    *slot = Some(format!("{err:#}"));
+                }
+            }
+        }
+        self.done.notify_waiters();
+    }
 }
 
 pub struct SessionSubagentRunner {
@@ -95,6 +162,43 @@ impl SessionSubagentRunner {
             parent_write_allow,
             shared: Arc::new(Shared::default()),
         }
+    }
+
+    fn register_handle(
+        &self,
+        id: &str,
+        description: &str,
+        agent: Option<&str>,
+        model: &str,
+        worktree: Option<&Path>,
+    ) -> Arc<SubagentHandle> {
+        if let Ok(handles) = self.shared.handles.lock()
+            && let Some(handle) = handles.get(id)
+        {
+            return Arc::clone(handle);
+        }
+        let handle = Arc::new(SubagentHandle::new(SubagentInfo {
+            id: id.to_string(),
+            description: description.to_string(),
+            agent: agent.map(str::to_string),
+            model: model.to_string(),
+            status: "running".to_string(),
+            summary: None,
+            transcript_path: None,
+            worktree: worktree.map(|path| path.display().to_string()),
+        }));
+        if let Ok(mut handles) = self.shared.handles.lock() {
+            handles.insert(id.to_string(), Arc::clone(&handle));
+        }
+        handle
+    }
+
+    fn handle(&self, id: &str) -> Option<Arc<SubagentHandle>> {
+        self.shared
+            .handles
+            .lock()
+            .ok()
+            .and_then(|handles| handles.get(id).cloned())
     }
 
     fn next_id(&self) -> String {
@@ -167,10 +271,20 @@ impl SessionSubagentRunner {
         };
         // A definition can explicitly deny tools even when the allowlist (or
         // the default subagent set) would otherwise include them.
-        if let Some(definition) = &definition
-            && !definition.deny.is_empty()
-        {
-            tools = tools.without(&definition.deny);
+        if let Some(definition) = &definition {
+            if !definition.deny.is_empty() {
+                tools = tools.without(&definition.deny);
+            }
+            let capability = self
+                .config
+                .agents
+                .get(&definition.name)
+                .and_then(|policy| policy.capability.as_deref())
+                .and_then(crate::agents::AgentCapability::parse)
+                .unwrap_or(definition.capability);
+            if capability != crate::agents::AgentCapability::All {
+                tools = tools.subset_names(super::capability_tools(capability));
+            }
         }
         if tools.names().is_empty() {
             bail!(
@@ -188,6 +302,13 @@ impl SessionSubagentRunner {
         if let Some(worktree) = &_worktree {
             ctx = ctx.relocate(worktree.path())?;
         }
+        let handle = self.register_handle(
+            &id,
+            &description,
+            request.agent.as_deref(),
+            &model,
+            _worktree.as_ref().map(Worktree::path),
+        );
         let hooks = crate::agent::build_hook_engine(&self.config, &ctx.cwd, &ctx.shell);
         let start = hooks
             .run(
@@ -274,6 +395,9 @@ impl SessionSubagentRunner {
         );
         session.set_session_id(&id);
         session.set_effort(self.effort.clone());
+        if let Some(definition) = &definition {
+            session.apply_agent_policy(&definition.name);
+        }
         if let Some(prompt) = &request.system_prompt {
             // A caller-provided prompt is a full override, but it still gets
             // project context (and no agents index).
@@ -301,8 +425,22 @@ impl SessionSubagentRunner {
             session.import_messages(messages.clone());
         }
 
+        session.set_interrupt_token(Arc::clone(&handle.interrupt));
         let mut sink = |_event| {};
-        let result = session.run_turn(&request.prompt, &mut sink).await;
+        let mut result = session.run_turn(&request.prompt, &mut sink).await;
+        loop {
+            let interrupted = handle.interrupt.load(Ordering::SeqCst);
+            let can_continue = result.is_ok() || interrupted;
+            if !can_continue {
+                break;
+            }
+            let Some(message) = handle.take_pending() else {
+                break;
+            };
+            handle.interrupt.store(false, Ordering::SeqCst);
+            session.set_interrupt_token(Arc::clone(&handle.interrupt));
+            result = session.run_turn(&message, &mut sink).await;
+        }
         let messages = session.export_messages();
         let transcript = save_transcript(
             &self.session_id,
@@ -321,6 +459,9 @@ impl SessionSubagentRunner {
             .as_ref()
             .ok()
             .map(|path| path.display().to_string());
+        if let Ok(mut info) = handle.info.lock() {
+            info.transcript_path = transcript_path.clone();
+        }
 
         let _ = hooks
             .run(
@@ -356,14 +497,16 @@ impl SessionSubagentRunner {
                     state: SubagentState::Finished,
                     message: Some(one_line(&summary, 240)),
                 });
-                Ok(SubagentOutput {
+                let output = SubagentOutput {
                     summary,
                     steps: turn.steps,
                     tool_calls: turn.tool_calls,
                     id,
                     background: false,
                     transcript_path,
-                })
+                };
+                handle.finish(Ok(output.clone()));
+                Ok(output)
             }
             Err(err) => {
                 self.bus.publish(Event::Subagent {
@@ -372,12 +515,22 @@ impl SessionSubagentRunner {
                     state: SubagentState::Failed,
                     message: Some(one_line(&format!("{err:#}"), 240)),
                 });
+                handle.finish(Err(anyhow::anyhow!("{err:#}")));
                 Err(err)
             }
         }
     }
 
     fn spawn_background(&self, request: SubagentRequest, id: String) {
+        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
+        let handle = self.register_handle(
+            &id,
+            &request.description,
+            request.agent.as_deref(),
+            &model,
+            None,
+        );
+        handle.set_status("queued", None);
         let runner = self.clone();
         let shared = Arc::clone(&self.shared);
         let description = request.description.clone();
@@ -455,6 +608,67 @@ impl SubagentRunner for SessionSubagentRunner {
         load_transcript(&self.session_id, id)
             .ok()
             .map(|file| lines_for(&file.messages))
+    }
+
+    fn list(&self) -> Vec<SubagentInfo> {
+        let mut infos: Vec<SubagentInfo> = self
+            .shared
+            .handles
+            .lock()
+            .map(|handles| {
+                handles
+                    .values()
+                    .filter_map(|handle| handle.info.lock().ok().map(|info| info.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        infos.sort_by(|left, right| left.id.cmp(&right.id));
+        infos
+    }
+
+    fn send(&self, id: &str, message: &str, delivery: Delivery) -> Result<()> {
+        let handle = self
+            .handle(id)
+            .with_context(|| format!("unknown subagent '{id}'"))?;
+        handle.push(message.to_string(), delivery);
+        Ok(())
+    }
+
+    fn stop(&self, id: &str) -> Result<()> {
+        let handle = self
+            .handle(id)
+            .with_context(|| format!("unknown subagent '{id}'"))?;
+        handle.interrupt.store(true, Ordering::SeqCst);
+        handle.set_status("stopping", None);
+        Ok(())
+    }
+
+    async fn wait(&self, id: &str, timeout: std::time::Duration) -> Result<SubagentOutput> {
+        let handle = self
+            .handle(id)
+            .with_context(|| format!("unknown subagent '{id}'"))?;
+        if let Ok(result) = handle.result.lock()
+            && let Some(output) = result.clone()
+        {
+            return Ok(output);
+        }
+        if let Ok(error) = handle.error.lock()
+            && let Some(error) = error.clone()
+        {
+            bail!("{error}");
+        }
+        let _ = tokio::time::timeout(timeout, handle.done.notified()).await;
+        if let Ok(result) = handle.result.lock()
+            && let Some(output) = result.clone()
+        {
+            return Ok(output);
+        }
+        if let Ok(error) = handle.error.lock()
+            && let Some(error) = error.clone()
+        {
+            bail!("{error}");
+        }
+        bail!("subagent '{id}' is still running")
     }
 }
 

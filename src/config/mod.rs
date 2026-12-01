@@ -35,6 +35,8 @@ pub struct Config {
     pub semantic: SemanticConfig,
     pub retrieval: RetrievalConfig,
     pub notifications: NotificationsConfig,
+    /// Per-agent policy and capability overrides, keyed by agent name.
+    pub agents: std::collections::BTreeMap<String, AgentPolicyConfig>,
     /// False when `.palicode/` exists but the workspace has not been trusted.
     /// Project config, rules, and imports are ignored while this is false.
     #[serde(skip)]
@@ -61,9 +63,21 @@ impl Default for Config {
             semantic: SemanticConfig::default(),
             retrieval: RetrievalConfig::default(),
             notifications: NotificationsConfig::default(),
+            agents: std::collections::BTreeMap::new(),
             project_trusted: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentPolicyConfig {
+    /// read-only | read-write | execute | all
+    pub capability: Option<String>,
+    pub policy: Vec<PolicyRule>,
+    pub background: Option<bool>,
+    pub max_depth: Option<usize>,
+    pub max_steps: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +192,9 @@ pub enum ApprovalMode {
     Suggest,
     #[serde(alias = "auto_edit", alias = "autoedit")]
     AutoEdit,
+    /// Classifier/heuristic review: read-only and routine actions run, risky
+    /// actions ask (or deny in non-interactive runs).
+    Auto,
     #[serde(alias = "full_auto", alias = "fullauto", alias = "yolo")]
     FullAuto,
     /// Read-only analysis: every mutation, including shell commands that write,
@@ -208,6 +225,7 @@ impl ApprovalMode {
         match self {
             ApprovalMode::Suggest => "suggest",
             ApprovalMode::AutoEdit => "auto-edit",
+            ApprovalMode::Auto => "auto",
             ApprovalMode::FullAuto => "full-auto",
             ApprovalMode::Plan => "plan",
             ApprovalMode::DontAsk => "dont-ask",
@@ -224,6 +242,7 @@ impl ApprovalMode {
         {
             "suggest" | "default" | "ask" => Some(ApprovalMode::Suggest),
             "auto-edit" | "autoedit" | "edit" | "accept-edits" => Some(ApprovalMode::AutoEdit),
+            "auto" | "auto-review" | "autoreview" => Some(ApprovalMode::Auto),
             "full-auto" | "fullauto" | "yolo" => Some(ApprovalMode::FullAuto),
             "plan" | "read-only" | "readonly" => Some(ApprovalMode::Plan),
             "dont-ask" | "dontask" | "deny" => Some(ApprovalMode::DontAsk),
@@ -241,7 +260,7 @@ impl std::str::FromStr for ApprovalMode {
     fn from_str(value: &str) -> Result<Self> {
         Self::parse(value).with_context(|| {
             format!(
-                "invalid approval mode '{value}' (expected suggest, auto-edit, full-auto, plan, dont-ask, or bypass-permissions)"
+                "invalid approval mode '{value}' (expected suggest, auto-edit, auto, full-auto, plan, dont-ask, or bypass-permissions)"
             )
         })
     }
@@ -366,11 +385,49 @@ pub struct ToolOverride {
 #[serde(default)]
 pub struct PermissionsConfig {
     pub rules: Vec<PermissionRule>,
+    /// Ordered v2 policy rules (`action` + `resource` + `effect`). Last match
+    /// wins within a scope; deny wins across scopes.
+    pub policy: Vec<PolicyRule>,
     /// Claude-style shorthand lists. Each entry is a `Tool(specifier)` or a
     /// bare tool name.
     pub allow: Vec<String>,
     pub ask: Vec<String>,
     pub deny: Vec<String>,
+    /// Extra roots the agent may touch, subject to `external_directory` policy.
+    pub additional_directories: Vec<PathBuf>,
+    /// Headless/CI helper: turn every would-be prompt into a denial.
+    pub deny_instead_of_prompting: bool,
+    pub auto_review: AutoReviewConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyRule {
+    /// shell | read | edit | webfetch | mcp | subagent | skill |
+    /// external_directory | process | plugin | *
+    pub action: String,
+    /// Glob matched against the action's resource (command, path, URL, ...).
+    pub resource: String,
+    pub effect: PermissionAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoReviewConfig {
+    pub enabled: bool,
+    /// Optional classifier model. Empty means heuristics only.
+    pub model: String,
+    /// Read-only shell commands can run without a prompt in auto mode.
+    pub allow_read_only_shell: bool,
+}
+
+impl Default for AutoReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: String::new(),
+            allow_read_only_shell: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,14 +766,32 @@ pub enum HookEvent {
     PreToolUse,
     #[serde(rename = "PostToolUse")]
     PostToolUse,
+    #[serde(rename = "PostToolUseFailure")]
+    PostToolUseFailure,
+    #[serde(rename = "PermissionDenied")]
+    PermissionDenied,
     #[serde(rename = "PreCompact")]
     PreCompact,
+    #[serde(rename = "PostCompact")]
+    PostCompact,
     #[serde(rename = "Stop")]
     Stop,
+    #[serde(rename = "StopFailure")]
+    StopFailure,
+    #[serde(rename = "StopCancelled")]
+    StopCancelled,
     #[serde(rename = "SubagentStart")]
     SubagentStart,
     #[serde(rename = "SubagentStop")]
     SubagentStop,
+    #[serde(rename = "WorktreeCreate")]
+    WorktreeCreate,
+    #[serde(rename = "WorktreeRemove")]
+    WorktreeRemove,
+    #[serde(rename = "FileChanged")]
+    FileChanged,
+    #[serde(rename = "PreSkillShellCommand")]
+    PreSkillShellCommand,
     #[serde(rename = "Notification")]
     Notification,
 }
@@ -729,10 +804,19 @@ impl HookEvent {
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
             HookEvent::PreToolUse => "PreToolUse",
             HookEvent::PostToolUse => "PostToolUse",
+            HookEvent::PostToolUseFailure => "PostToolUseFailure",
+            HookEvent::PermissionDenied => "PermissionDenied",
             HookEvent::PreCompact => "PreCompact",
+            HookEvent::PostCompact => "PostCompact",
             HookEvent::Stop => "Stop",
+            HookEvent::StopFailure => "StopFailure",
+            HookEvent::StopCancelled => "StopCancelled",
             HookEvent::SubagentStart => "SubagentStart",
             HookEvent::SubagentStop => "SubagentStop",
+            HookEvent::WorktreeCreate => "WorktreeCreate",
+            HookEvent::WorktreeRemove => "WorktreeRemove",
+            HookEvent::FileChanged => "FileChanged",
+            HookEvent::PreSkillShellCommand => "PreSkillShellCommand",
             HookEvent::Notification => "Notification",
         }
     }
@@ -745,9 +829,26 @@ pub struct HookRule {
     /// event-specific subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
+    /// `command` (default) or `http`.
+    #[serde(rename = "type", default = "default_hook_type")]
+    pub kind: String,
+    #[serde(default)]
     pub command: String,
+    /// HTTP endpoint for `type = "http"`.
+    #[serde(default)]
+    pub url: String,
+    /// Treat a timeout or transport failure as a block.
+    #[serde(default)]
+    pub fail_closed: bool,
+    /// HTTP headers for `type = "http"`.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_hook_timeout")]
     pub timeout_secs: u64,
+}
+
+fn default_hook_type() -> String {
+    "command".to_string()
 }
 
 fn default_hook_timeout() -> u64 {
@@ -759,8 +860,13 @@ fn default_hook_timeout() -> u64 {
 pub struct OutputConfig {
     /// `default`, `concise`, or `verbose`. Appended to the system prompt.
     pub style: String,
-    /// Optional command whose stdout is shown as the TUI status line.
+    /// Optional command whose stdout is shown as the TUI status line. The
+    /// structured JSON payload is written to stdin.
     pub status_line_command: Option<String>,
+    /// Built-in status segments used when no command is configured.
+    pub status_line_segments: Vec<String>,
+    /// Minimum time between status-line refreshes, in milliseconds.
+    pub status_line_refresh_ms: u64,
 }
 
 impl Default for OutputConfig {
@@ -768,6 +874,14 @@ impl Default for OutputConfig {
         Self {
             style: "default".to_string(),
             status_line_command: None,
+            status_line_segments: vec![
+                "mode".to_string(),
+                "model".to_string(),
+                "git".to_string(),
+                "context".to_string(),
+                "cost".to_string(),
+            ],
+            status_line_refresh_ms: 1_000,
         }
     }
 }

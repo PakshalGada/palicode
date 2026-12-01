@@ -138,6 +138,13 @@ impl StreamWriter {
             AgentEvent::TurnStopped { reason } => {
                 json!({"type":"turn_stopped","reason":reason.label()})
             }
+            AgentEvent::PlanSubmitted { path, content } => json!({
+                "type":"plan_submitted","path":path,
+                "content":crate::util::text::truncate_middle(&content, 20_000)
+            }),
+            AgentEvent::PlanStateChanged { state } => {
+                json!({"type":"plan_state","state":state.as_str()})
+            }
         };
         if value.get("type").is_some() {
             self.emit(value);
@@ -195,6 +202,9 @@ pub async fn repl(
     session.set_asker(Arc::new(PromptAsker::new(input.clone())));
     let mut printer = Printer::new(Mode::Repl);
     let store = crate::state::StateStore::open().ok();
+    if let Some(store) = &store {
+        session.set_telemetry_store(store.clone());
+    }
     print_banner(&session, &ctx);
 
     let mut line = String::new();
@@ -358,6 +368,9 @@ pub async fn run_once(
     }
     session.set_approver(Arc::new(NonInteractiveApprover::default()));
     session.set_max_budget(options.max_budget_usd);
+    if let Ok(store) = crate::state::StateStore::open() {
+        session.set_telemetry_store(store);
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
 
     let schema_spec = options

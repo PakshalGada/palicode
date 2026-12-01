@@ -19,6 +19,14 @@ pub struct HookOutcome {
     pub reason: Option<String>,
     pub messages: Vec<String>,
     pub timed_out: Vec<String>,
+    /// PreToolUse: replacement arguments for the tool call.
+    pub updated_input: Option<Value>,
+    /// Extra model-facing context injected after the event.
+    pub additional_context: Option<String>,
+    /// PostToolUse: replacement text for the model-visible result.
+    pub replace_output: Option<String>,
+    /// A timeout or transport failure should block the operation.
+    pub fail_closed: bool,
 }
 
 impl HookOutcome {
@@ -110,6 +118,16 @@ impl HookEngine {
                     }
                     outcome.blocked |= result.blocked;
                     outcome.messages.extend(result.messages);
+                    if outcome.updated_input.is_none() {
+                        outcome.updated_input = result.updated_input;
+                    }
+                    if outcome.additional_context.is_none() {
+                        outcome.additional_context = result.additional_context;
+                    }
+                    if outcome.replace_output.is_none() {
+                        outcome.replace_output = result.replace_output;
+                    }
+                    outcome.fail_closed |= result.fail_closed;
                 }
                 Err(err) => {
                     let message = format!(
@@ -117,7 +135,9 @@ impl HookEngine {
                         rule.command,
                         event.as_str()
                     );
-                    if matches!(event, HookEvent::PreToolUse | HookEvent::UserPromptSubmit) {
+                    if rule.fail_closed
+                        || matches!(event, HookEvent::PreToolUse | HookEvent::UserPromptSubmit)
+                    {
                         outcome.blocked = true;
                         if outcome.reason.is_none() {
                             outcome.reason = Some(message.clone());
@@ -131,6 +151,9 @@ impl HookEngine {
     }
 
     async fn run_one(&self, rule: &HookRule, payload: &Value) -> Result<HookOutcome> {
+        if rule.kind.eq_ignore_ascii_case("http") {
+            return self.run_http(rule, payload).await;
+        }
         let mut child = Command::new(&self.shell)
             .args(crate::tools::shell_state::shell_args(
                 &self.shell,
@@ -161,6 +184,9 @@ impl HookEngine {
                     rule.command
                 );
                 outcome.messages.push(message.clone());
+                outcome.fail_closed = rule.fail_closed;
+                // A hung hook is always a failure; fail_closed only controls
+                // whether transport errors also block.
                 outcome.blocked = true;
                 outcome.reason = Some(message);
                 return Ok(outcome);
@@ -171,17 +197,7 @@ impl HookEngine {
         let mut outcome = HookOutcome::default();
         let mut text = stdout.clone();
         if let Ok(json) = serde_json::from_str::<Value>(&stdout) {
-            if json.get("decision").and_then(Value::as_str) == Some("block")
-                || json.get("continue").and_then(Value::as_bool) == Some(false)
-            {
-                outcome.blocked = true;
-            }
-            if let Some(reason) = json.get("reason").and_then(Value::as_str) {
-                outcome.reason = Some(reason.to_string());
-            }
-            if let Some(message) = json.get("systemMessage").and_then(Value::as_str) {
-                outcome.messages.push(message.to_string());
-            }
+            apply_json(&mut outcome, &json, rule.fail_closed);
             text.clear();
         }
         if output.status.code() == Some(2) {
@@ -205,6 +221,84 @@ impl HookEngine {
         }
         Ok(outcome)
     }
+
+    async fn run_http(&self, rule: &HookRule, payload: &Value) -> Result<HookOutcome> {
+        if rule.url.trim().is_empty() {
+            anyhow::bail!("http hook has no url");
+        }
+        let client = reqwest::Client::new();
+        let mut request = client
+            .post(rule.url.trim())
+            .timeout(Duration::from_secs(rule.timeout_secs.clamp(1, 600)))
+            .json(payload);
+        for (key, value) in &rule.headers {
+            request = request.header(key, value);
+        }
+        let response = request.send().await.context("http hook request failed")?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let mut outcome = HookOutcome::default();
+        if let Ok(json) = serde_json::from_str::<Value>(&body) {
+            apply_json(&mut outcome, &json, rule.fail_closed);
+        }
+        if !status.is_success() {
+            let message = format!("http hook {} returned {}", rule.url, status.as_u16());
+            outcome.messages.push(message.clone());
+            outcome.fail_closed = rule.fail_closed;
+            if rule.fail_closed {
+                outcome.blocked = true;
+                outcome.reason = Some(message);
+            }
+        } else if outcome.messages.is_empty() && !body.trim().is_empty() && outcome.reason.is_none()
+        {
+            outcome.messages.push(body.trim().to_string());
+        }
+        Ok(outcome)
+    }
+}
+
+fn apply_json(outcome: &mut HookOutcome, json: &Value, fail_closed: bool) {
+    let decision = json.get("decision").and_then(Value::as_str);
+    if matches!(decision, Some("block" | "deny"))
+        || json.get("continue").and_then(Value::as_bool) == Some(false)
+    {
+        outcome.blocked = true;
+    }
+    if decision == Some("ask") {
+        outcome.blocked = true;
+        outcome.reason = Some(
+            json.get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("hook requested approval")
+                .to_string(),
+        );
+    }
+    if let Some(reason) = json.get("reason").and_then(Value::as_str) {
+        outcome.reason = Some(reason.to_string());
+    }
+    if let Some(message) = json.get("systemMessage").and_then(Value::as_str) {
+        outcome.messages.push(message.to_string());
+    }
+    outcome.updated_input = json
+        .get("updated_input")
+        .or_else(|| json.get("updatedInput"))
+        .cloned();
+    outcome.additional_context = json
+        .get("additional_context")
+        .or_else(|| json.get("additionalContext"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    outcome.replace_output = json
+        .get("replace_output")
+        .or_else(|| json.get("replaceOutput"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    outcome.fail_closed = fail_closed
+        || json
+            .get("fail_closed")
+            .or_else(|| json.get("failClosed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 }
 
 fn glob_matches(pattern: &str, value: &str) -> bool {
@@ -231,7 +325,11 @@ mod tests {
             rules: vec![HookRule {
                 event,
                 matcher: matcher.map(str::to_string),
+                kind: "command".to_string(),
                 command: command.to_string(),
+                url: String::new(),
+                fail_closed: false,
+                headers: Default::default(),
                 timeout_secs: 5,
             }],
         };
@@ -277,6 +375,27 @@ mod tests {
         assert_eq!(outcome.reason.as_deref(), Some("tests are failing"));
     }
 
+    #[test]
+    fn json_hook_output_can_rewrite_and_extend() {
+        let mut outcome = HookOutcome::default();
+        apply_json(
+            &mut outcome,
+            &json!({
+                "decision": "allow",
+                "updated_input": {"path": "safe.rs"},
+                "additional_context": "remember this",
+                "replace_output": "redacted",
+                "fail_closed": true
+            }),
+            false,
+        );
+        assert!(!outcome.blocked);
+        assert_eq!(outcome.updated_input.unwrap()["path"], "safe.rs");
+        assert_eq!(outcome.additional_context.as_deref(), Some("remember this"));
+        assert_eq!(outcome.replace_output.as_deref(), Some("redacted"));
+        assert!(outcome.fail_closed);
+    }
+
     #[tokio::test]
     async fn timeouts_kill_hung_hooks() {
         let dir = tempdir().unwrap();
@@ -285,7 +404,11 @@ mod tests {
             rules: vec![HookRule {
                 event: HookEvent::PreToolUse,
                 matcher: None,
+                kind: "command".to_string(),
                 command: "sleep 10".to_string(),
+                url: String::new(),
+                fail_closed: false,
+                headers: Default::default(),
                 timeout_secs: 1,
             }],
         };

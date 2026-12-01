@@ -6,6 +6,8 @@
 //! `*.local.md` override file. Files are loaded from the workspace root down to
 //! the current directory, so nearer files are more specific.
 
+pub mod v2;
+
 use crate::config::MemoryConfig;
 use anyhow::{Context, Result, bail};
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};

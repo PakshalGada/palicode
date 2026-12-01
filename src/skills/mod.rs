@@ -117,17 +117,23 @@ impl Skill {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSource {
-    Project,
-    Plugin,
+    /// Claude Code / Grok / Cursor user-level skill.
+    UserCompat,
     User,
+    Plugin,
+    /// Claude Code / Grok / Cursor project-level skill.
+    ProjectCompat,
+    Project,
 }
 
 impl SkillSource {
     fn priority(self) -> u8 {
         match self {
-            SkillSource::User => 0,
-            SkillSource::Plugin => 1,
-            SkillSource::Project => 2,
+            SkillSource::UserCompat => 0,
+            SkillSource::User => 1,
+            SkillSource::Plugin => 2,
+            SkillSource::ProjectCompat => 3,
+            SkillSource::Project => 4,
         }
     }
 }
@@ -141,10 +147,18 @@ pub struct SkillRegistry {
 impl SkillRegistry {
     pub fn load(cwd: &Path, trusted: bool) -> Self {
         let mut registry = Self::default();
+        // Compatibility content is loaded first; native palicode content at the
+        // same scope wins because it has a higher source priority.
+        for dir in crate::compat::user_dirs("skills") {
+            registry.load_dir(&dir, SkillSource::UserCompat);
+        }
         if let Some(user) = user_skills_dir() {
             registry.load_dir(&user, SkillSource::User);
         }
         if trusted {
+            for dir in crate::compat::project_dirs(cwd, "skills") {
+                registry.load_dir(&dir, SkillSource::ProjectCompat);
+            }
             let plugins = crate::plugins::PluginRegistry::load(cwd, true);
             for path in plugins.skill_paths() {
                 registry.load_path(&path, SkillSource::Plugin);
@@ -230,8 +244,10 @@ impl SkillRegistry {
         for skill in self.skills.values() {
             let source = match skill.source {
                 SkillSource::Project => "project",
+                SkillSource::ProjectCompat => "project-compat",
                 SkillSource::Plugin => "plugin",
                 SkillSource::User => "user",
+                SkillSource::UserCompat => "user-compat",
             };
             let context = match skill.context {
                 SkillContext::Inline => "inline",
@@ -694,6 +710,23 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn loads_claude_project_skills_after_trust() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(".claude/skills/review/SKILL.md"),
+            "---\ndescription: Review a diff\n---\nReview the current diff.",
+        );
+        let registry = SkillRegistry::load(dir.path(), true);
+        let skill = registry.get("review").unwrap();
+        assert_eq!(skill.source, SkillSource::ProjectCompat);
+        assert!(
+            SkillRegistry::load(dir.path(), false)
+                .get("review")
+                .is_none()
+        );
     }
 
     #[test]

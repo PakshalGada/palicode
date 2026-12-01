@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Plan review:** `submit_plan` stops the turn and opens a review overlay;
+  approve to switch to Build or request changes. Plan state/path/revision
+  persist in SQLite and survive compaction/resume.
+- **Permissions v2:** ordered `[[permissions.policy]]` rules
+  (`action`/`resource`/`effect`), per-agent capability and policy, external
+  directories, saved project grants, and a heuristic `auto` mode. Legacy rules
+  keep working; built-in denies and `.git`/`.palicode` protection still win.
+- **Subagents v2:** addressable handles, `list_subagents`,
+  `send_subagent_message` (`steer`/`queue`/`interject`), `wait_subagent`,
+  `kill_subagent`, live status, and per-agent capabilities.
+- **Local analytics:** `usage_events`, `tool_events`, `permission_events`, and
+  `plan_events`; `palicode stats` reports cost, tokens, cache, per-model usage,
+  and tool error rate/p50. Status-line commands receive a stable JSON payload.
+- **Compatibility:** trusted projects load `.claude`, `.grok`, `.agents`, and
+  `.cursor` skills, commands, and agents. Nested commands are supported.
+- **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
+  `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
+  `additional_context`, `replace_output`, and `fail_closed`.
+- **Batch reads:** `batch` runs up to 20 read-only tool calls in one turn.
+- **Memory v2:** inspectable Markdown observations/topics under global and
+  workspace roots; `/remember`, `/dream`, `/flush`, and
+  `palicode memory remember|dream|observations`.
+- **Formatter presets:** built-in rustfmt/gofmt/ruff/prettier/biome/shfmt/
+  clang-format/etc. with first-success behavior.
 - **OpenCode-style Plan/Build agents:** `PLAN` and `BUILD` are now plain
   primary agents. The plan agent keeps the full toolset (including shell) and
   only denies file edits, except for `.palicode/PLAN.md`; other tools follow the

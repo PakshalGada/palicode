@@ -54,6 +54,10 @@ pub enum AgentCommand {
     Shutdown,
     Compact(Option<String>),
     AddNote(String),
+    Remember(String),
+    Dream,
+    ApprovePlan,
+    RequestPlanChanges(String),
     Rewind(usize),
     Undo(usize),
     Redo,
@@ -159,11 +163,17 @@ pub fn spawn(
     ui: mpsc::UnboundedSender<UiMessage>,
 ) -> tokio::task::JoinHandle<()> {
     session.set_session_id(&initial_session);
-    if let Some(store) = &store
-        && let Ok(Some(agent)) = store.session_agent(&initial_session)
-        && session.active_agent() != Some(agent.as_str())
-    {
-        let _ = session.set_primary_agent_by_name(&agent);
+    if let Some(store) = &store {
+        if let Ok(Some((state, path, revision))) = store.plan_state(&initial_session)
+            && let Some(state) = crate::agent::PlanState::parse(&state)
+        {
+            session.restore_plan_state(state, path, revision);
+        }
+        if let Ok(Some(agent)) = store.session_agent(&initial_session)
+            && session.active_agent() != Some(agent.as_str())
+        {
+            let _ = session.set_primary_agent_by_name(&agent);
+        }
     }
     let session_id = Arc::new(Mutex::new(initial_session.clone()));
     let mut checkpoints = None;
@@ -174,6 +184,7 @@ pub fn spawn(
             writer: Arc::clone(&writer),
             session_id: Arc::clone(&session_id),
         }));
+        session.set_telemetry_store(store.clone());
         checkpoints = Some(writer);
     }
     session.set_approver(Arc::new(TuiApprover { tx: ui.clone() }));
@@ -519,19 +530,28 @@ async fn run(
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::RefreshStatusLine => {
+                let payload = session.status_line_payload();
                 let line = if let Some(command) = &config.output.status_line_command {
-                    crate::tools::shell_state::run_capture(
+                    let input = serde_json::to_string(&payload).unwrap_or_default();
+                    crate::tools::shell_state::run_capture_with_input(
                         &session.context().shell,
                         command,
                         &session.context().cwd,
                         std::time::Duration::from_secs(5),
+                        Some(&input),
                     )
                     .await
                     .ok()
                     .map(|(stdout, _, _)| stdout.lines().next().unwrap_or("").trim().to_string())
                     .filter(|line| !line.is_empty())
-                } else {
+                } else if config.output.status_line_segments.is_empty() {
                     None
+                } else {
+                    Some(crate::status_line::render(
+                        &payload,
+                        &config.output.status_line_segments,
+                    ))
+                    .filter(|line| !line.is_empty())
                 };
                 let _ = ui.send(UiMessage::StatusLine(line));
             }
@@ -616,6 +636,63 @@ async fn run(
                         }
                     }
                 }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Remember(note) => {
+                let cwd = session.context().cwd.clone();
+                match crate::memory::v2::remember(&cwd, crate::memory::v2::Scope::Workspace, &note)
+                {
+                    Ok(path) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Remembered in {}.",
+                            path.display()
+                        ))));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::Dream => {
+                let cwd = session.context().cwd.clone();
+                match crate::memory::v2::dream(&cwd, crate::memory::v2::Scope::Workspace) {
+                    Ok(report) => {
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(format!(
+                            "Consolidated {} observation(s); archived {}.",
+                            report.processed, report.archived
+                        ))));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::ApprovePlan => {
+                match session.approve_plan() {
+                    Ok(()) => {
+                        let active = session.active_agent().unwrap_or("build").to_string();
+                        let _ = ui.send(UiMessage::AgentChanged {
+                            name: active,
+                            model: session.model().to_string(),
+                            mode: session.approval_mode(),
+                        });
+                        let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                            "Plan approved. Implement the plan and verify the result.".to_string(),
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = ui.send(UiMessage::Error(format!("{err:#}")));
+                    }
+                }
+                let _ = ui.send(UiMessage::TurnFinished);
+            }
+            AgentCommand::RequestPlanChanges(comments) => {
+                session.request_plan_changes(&comments);
+                let _ = ui.send(UiMessage::Agent(AgentEvent::Status(
+                    "Plan changes requested. Send a message to revise the plan.".to_string(),
+                )));
                 let _ = ui.send(UiMessage::TurnFinished);
             }
             AgentCommand::Rewind(count) => {

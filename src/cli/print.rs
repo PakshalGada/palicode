@@ -143,6 +143,13 @@ impl Printer {
                 let line = format!("stopped early: {}", reason.label());
                 self.meta(&self.paint(YELLOW, &line));
             }
+            AgentEvent::PlanSubmitted { path, .. } => {
+                let line = format!("plan ready for review: {path}");
+                self.meta(&self.paint(YELLOW, &line));
+            }
+            AgentEvent::PlanStateChanged { state } => {
+                self.meta(&self.paint(DIM, &format!("plan: {}", state.as_str())));
+            }
         }
     }
 
