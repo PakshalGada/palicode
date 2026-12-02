@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +24,14 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginManifest {
+    /// 1 = legacy content/tool plugin, 2 = packaged plugin with host API.
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
     pub plugin: PluginMeta,
+}
+
+fn default_api_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,6 +39,16 @@ pub struct PluginMeta {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Package version. Required for `api_version = 2`.
+    #[serde(default)]
+    pub version: String,
+    /// Host capability grants: `fs:read`, `fs:write`, `http:fetch`,
+    /// `process:run`, `store`, `session:read`.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Minimal compatibility constraints, e.g. `palicode = ">=0.7"`.
+    #[serde(default)]
+    pub engines: BTreeMap<String, String>,
     /// JSON-RPC tool server command. Optional for content-only plugins.
     #[serde(default)]
     pub command: String,
@@ -102,6 +120,15 @@ impl PluginRegistry {
         if !trusted {
             return Self::default();
         }
+        let disabled: HashSet<String> = read_lock(cwd)
+            .map(|lock| {
+                lock.plugins
+                    .into_iter()
+                    .filter(|(_, record)| !record.enabled)
+                    .map(|(name, _)| name)
+                    .collect()
+            })
+            .unwrap_or_default();
         let directory = cwd.join(".palicode").join("plugins");
         let mut plugins = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&directory) {
@@ -126,6 +153,7 @@ impl PluginRegistry {
                     continue;
                 };
                 match load_manifest(&manifest_path) {
+                    Ok(manifest) if disabled.contains(&manifest.plugin.name) => {}
                     Ok(manifest) => plugins.push(LoadedPlugin {
                         path: manifest_path,
                         manifest,
@@ -275,12 +303,52 @@ fn load_manifest(path: &Path) -> Result<PluginManifest> {
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let manifest: PluginManifest = toml::from_str(&text)
         .with_context(|| format!("invalid plugin manifest {}", path.display()))?;
+    if !matches!(manifest.api_version, 1 | 2) {
+        bail!(
+            "unsupported plugin api_version {} (expected 1 or 2)",
+            manifest.api_version
+        );
+    }
     if manifest.plugin.name.trim().is_empty() {
         bail!("plugin.name must not be empty");
     }
+    if manifest.api_version >= 2 && manifest.plugin.version.trim().is_empty() {
+        bail!("api_version = 2 plugins must declare plugin.version");
+    }
+    if let Some(requirement) = manifest.plugin.engines.get("palicode")
+        && !engine_allows(requirement)
+    {
+        bail!(
+            "plugin requires palicode {requirement}, but this build is {}",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    let known_permissions = [
+        "fs:read",
+        "fs:write",
+        "http:fetch",
+        "process:run",
+        "store",
+        "session:read",
+        "*",
+    ];
+    for permission in &manifest.plugin.permissions {
+        if !known_permissions.contains(&permission.as_str()) {
+            bail!("unknown plugin permission '{permission}'");
+        }
+    }
+    let mut tool_names = HashSet::new();
     for tool in &manifest.plugin.tools {
         if tool.name.trim().is_empty() {
             bail!("plugin tool name must not be empty");
+        }
+        if !tool_names.insert(tool.name.clone()) {
+            bail!("duplicate plugin tool '{}'", tool.name);
+        }
+        if let Some(schema) = &tool.input_schema
+            && schema.get("type").and_then(Value::as_str) != Some("object")
+        {
+            bail!("plugin tool '{}' schema must be an object type", tool.name);
         }
     }
     if !manifest.plugin.tools.is_empty() && manifest.plugin.command.trim().is_empty() {
@@ -297,6 +365,71 @@ fn load_manifest(path: &Path) -> Result<PluginManifest> {
         bail!("plugin declares no tools, commands, skills, agents, or hooks");
     }
     Ok(manifest)
+}
+
+fn engine_allows(requirement: &str) -> bool {
+    let requirement = requirement.trim();
+    let (operator, version) = [
+        (">=", requirement.strip_prefix(">=")),
+        ("<=", requirement.strip_prefix("<=")),
+        (">", requirement.strip_prefix('>')),
+        ("<", requirement.strip_prefix('<')),
+        ("=", requirement.strip_prefix('=')),
+        ("^", requirement.strip_prefix('^')),
+        ("~", requirement.strip_prefix('~')),
+    ]
+    .into_iter()
+    .find_map(|(operator, value)| value.map(|value| (operator, value.trim())))
+    .unwrap_or(("=", requirement));
+    let Some(current) = parse_semver(env!("CARGO_PKG_VERSION")) else {
+        return false;
+    };
+    let Some(target) = parse_semver(version) else {
+        return false;
+    };
+    match operator {
+        ">=" => current >= target,
+        ">" => current > target,
+        "<=" => current <= target,
+        "<" => current < target,
+        "^" => current >= target && current.0 == target.0,
+        "~" => current >= target && current.0 == target.0 && current.1 == target.1,
+        _ => current == target,
+    }
+}
+
+fn parse_semver(value: &str) -> Option<(u64, u64, u64)> {
+    let value = value.trim().trim_start_matches('v');
+    let mut parts = value.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next().unwrap_or("0").parse().ok()?,
+        parts
+            .next()
+            .unwrap_or("0")
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .ok()?,
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct HostContext {
+    pub cwd: PathBuf,
+    pub data_dir: PathBuf,
+    pub permissions: Vec<String>,
+    pub session_id: String,
+    pub model: String,
+}
+
+impl HostContext {
+    fn allows(&self, permission: &str) -> bool {
+        self.permissions
+            .iter()
+            .any(|granted| granted == permission || granted == "*")
+    }
 }
 
 pub struct PluginRuntime {
@@ -322,13 +455,29 @@ impl PluginRuntime {
         &self.manifest.tools
     }
 
-    async fn call(&self, tool: &str, arguments: Value) -> Result<String> {
+    fn host_context(&self, ctx: &ToolContext) -> HostContext {
+        let base = dirs::data_local_dir()
+            .unwrap_or_else(|| self.cwd.join(".palicode"))
+            .join(crate::config::APP_NAME)
+            .join("plugin-data")
+            .join(&self.manifest.name);
+        let _ = std::fs::create_dir_all(&base);
+        HostContext {
+            cwd: self.cwd.clone(),
+            data_dir: base,
+            permissions: self.manifest.permissions.clone(),
+            session_id: ctx.session_id.clone(),
+            model: ctx.model.clone(),
+        }
+    }
+
+    async fn call(&self, tool: &str, arguments: Value, host: &HostContext) -> Result<String> {
         let mut guard = self.process.lock().await;
         if guard.is_none() {
-            *guard = Some(PluginProcess::start(&self.manifest, &self.cwd).await?);
+            *guard = Some(PluginProcess::start(&self.manifest, &self.cwd, host).await?);
         }
         let process = guard.as_mut().context("plugin process disappeared")?;
-        let result = process.call(tool, arguments).await;
+        let result = process.call(tool, arguments, host).await;
         if result.is_err() {
             *guard = None;
         }
@@ -345,11 +494,13 @@ struct PluginProcess {
 }
 
 impl PluginProcess {
-    async fn start(manifest: &PluginMeta, cwd: &Path) -> Result<Self> {
+    async fn start(manifest: &PluginMeta, cwd: &Path, host: &HostContext) -> Result<Self> {
         let mut command = Command::new(&manifest.command);
         command
             .args(&manifest.args)
             .envs(&manifest.env)
+            .env("PALICODE_PLUGIN_ROOT", cwd)
+            .env("PALICODE_PLUGIN_DATA", &host.data_dir)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -376,7 +527,11 @@ impl PluginProcess {
                 json!({
                     "client": "palicode",
                     "version": env!("CARGO_PKG_VERSION"),
+                    "api_version": 2,
+                    "permissions": manifest.permissions,
+                    "plugin_data": host.data_dir.display().to_string(),
                 }),
+                host,
             )
             .await
             .with_context(|| format!("plugin '{}' failed to initialize", manifest.name))?;
@@ -393,7 +548,7 @@ impl PluginProcess {
         Ok(())
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn request(&mut self, method: &str, params: Value, host: &HostContext) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({
@@ -413,6 +568,21 @@ impl PluginProcess {
                 .await
                 .with_context(|| format!("plugin timed out during {method}"))??
                 .with_context(|| format!("plugin closed during {method}"))?;
+            if let Some(request_method) = message.get("method").and_then(Value::as_str)
+                && let Some(request_id) = message.get("id").cloned()
+            {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                let response = match handle_host_request(host, request_method, params).await {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": request_id, "result": result}),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32603, "message": format!("{err:#}")}
+                    }),
+                };
+                self.send(&response).await?;
+                continue;
+            }
             if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
@@ -427,12 +597,197 @@ impl PluginProcess {
         }
     }
 
-    async fn call(&mut self, tool: &str, arguments: Value) -> Result<String> {
+    async fn call(&mut self, tool: &str, arguments: Value, host: &HostContext) -> Result<String> {
         let result = self
-            .request("tools/call", json!({"name": tool, "arguments": arguments}))
+            .request(
+                "tools/call",
+                json!({"name": tool, "arguments": arguments}),
+                host,
+            )
             .await?;
         Ok(render_result(&result))
     }
+}
+
+async fn handle_host_request(host: &HostContext, method: &str, params: Value) -> Result<Value> {
+    match method {
+        "fs/read" => {
+            require_permission(host, "fs:read")?;
+            let path = host_path(host, &params)?;
+            let bytes =
+                std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            let body = String::from_utf8_lossy(&bytes[..bytes.len().min(1_048_576)]).to_string();
+            Ok(json!({"path": path.display().to_string(), "content": body, "bytes": bytes.len()}))
+        }
+        "fs/write" => {
+            require_permission(host, "fs:write")?;
+            let path = host_path(host, &params)?;
+            let content = params
+                .get("content")
+                .and_then(Value::as_str)
+                .context("fs/write requires `content`")?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, content)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            Ok(json!({"path": path.display().to_string(), "bytes": content.len()}))
+        }
+        "fs/list" => {
+            require_permission(host, "fs:read")?;
+            let path = host_path(host, &params)?;
+            let mut entries: Vec<Value> = Vec::new();
+            for entry in std::fs::read_dir(&path)? {
+                let entry = entry?;
+                entries.push(json!({
+                    "name": entry.file_name().to_string_lossy(),
+                    "is_dir": entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false),
+                }));
+            }
+            entries.sort_by_key(|entry| entry["name"].as_str().unwrap_or("").to_string());
+            Ok(json!({"path": path.display().to_string(), "entries": entries}))
+        }
+        "fs/stat" => {
+            require_permission(host, "fs:read")?;
+            let path = host_path(host, &params)?;
+            let metadata = std::fs::metadata(&path)?;
+            Ok(json!({
+                "path": path.display().to_string(),
+                "is_dir": metadata.is_dir(),
+                "is_file": metadata.is_file(),
+                "len": metadata.len(),
+                "modified_ms": metadata.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|duration| duration.as_millis() as u64),
+            }))
+        }
+        "http/fetch" => {
+            require_permission(host, "http:fetch")?;
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .context("http/fetch requires `url`")?;
+            let method = params
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let client = reqwest::Client::new();
+            let mut request = client.request(reqwest::Method::from_bytes(method.as_bytes())?, url);
+            if let Some(headers) = params.get("headers").and_then(Value::as_object) {
+                for (key, value) in headers {
+                    if let Some(value) = value.as_str() {
+                        request = request.header(key, value);
+                    }
+                }
+            }
+            if let Some(body) = params.get("body").and_then(Value::as_str) {
+                request = request.body(body.to_string());
+            }
+            let response = request.timeout(Duration::from_secs(30)).send().await?;
+            let status = response.status().as_u16();
+            let body = response.text().await?;
+            Ok(json!({
+                "status": status,
+                "body": crate::util::text::truncate_middle(&body, 1_048_576),
+            }))
+        }
+        "process/run" => {
+            require_permission(host, "process:run")?;
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .context("process/run requires `command`")?;
+            let cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(|cwd| host_path(host, &json!({"path": cwd})))
+                .transpose()?
+                .unwrap_or_else(|| host.cwd.clone());
+            let mut process = tokio::process::Command::new(command);
+            if let Some(args) = params.get("args").and_then(Value::as_array) {
+                process.args(args.iter().filter_map(Value::as_str));
+            }
+            process
+                .current_dir(cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let timeout = params
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000)
+                .clamp(100, 600_000);
+            let output = tokio::time::timeout(Duration::from_millis(timeout), process.output())
+                .await
+                .context("process/run timed out")??;
+            Ok(json!({
+                "status": output.status.code(),
+                "stdout": crate::util::text::truncate_middle(&String::from_utf8_lossy(&output.stdout), 1_048_576),
+                "stderr": crate::util::text::truncate_middle(&String::from_utf8_lossy(&output.stderr), 1_048_576),
+            }))
+        }
+        "store/get" | "store/set" | "store/delete" => {
+            require_permission(host, "store")?;
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .context("store methods require `key`")?;
+            let path = host.data_dir.join("store.json");
+            let mut store = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            match method {
+                "store/get" => Ok(store.get(key).cloned().unwrap_or(Value::Null)),
+                "store/set" => {
+                    store.insert(
+                        key.to_string(),
+                        params.get("value").cloned().unwrap_or(Value::Null),
+                    );
+                    std::fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
+                    Ok(json!({"ok": true}))
+                }
+                _ => {
+                    store.remove(key);
+                    std::fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
+                    Ok(json!({"ok": true}))
+                }
+            }
+        }
+        "session/info" => {
+            require_permission(host, "session:read")?;
+            Ok(json!({
+                "session_id": host.session_id,
+                "cwd": host.cwd.display().to_string(),
+                "model": host.model,
+                "plugin_data": host.data_dir.display().to_string(),
+            }))
+        }
+        "session/messages" => {
+            require_permission(host, "session:read")?;
+            Ok(json!({"messages": []}))
+        }
+        other => bail!("unsupported host method '{other}'"),
+    }
+}
+
+fn require_permission(host: &HostContext, permission: &str) -> Result<()> {
+    if host.allows(permission) {
+        Ok(())
+    } else {
+        bail!("plugin did not request the '{permission}' capability")
+    }
+}
+
+fn host_path(host: &HostContext, params: &Value) -> Result<PathBuf> {
+    let raw = params.get("path").and_then(Value::as_str).unwrap_or(".");
+    crate::util::path::resolve_path_with_roots(
+        &host.cwd,
+        Some(&host.cwd),
+        std::slice::from_ref(&host.data_dir),
+        raw,
+    )
 }
 
 fn render_result(result: &Value) -> String {
@@ -523,14 +878,15 @@ impl Tool for PluginTool {
         self.spec.read_only
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let timeout = Duration::from_secs(
             self.spec
                 .timeout_secs
                 .unwrap_or(self.runtime.manifest.timeout_secs)
                 .clamp(1, 600),
         );
-        let output = tokio::time::timeout(timeout, self.runtime.call(&self.spec.name, args))
+        let host = self.runtime.host_context(ctx);
+        let output = tokio::time::timeout(timeout, self.runtime.call(&self.spec.name, args, &host))
             .await
             .with_context(|| {
                 format!(
@@ -559,6 +915,20 @@ pub struct InstallRecord {
     pub source: String,
     pub target: String,
     pub installed_at: i64,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub checksum: String,
+    #[serde(default)]
+    pub api_version: u32,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -654,6 +1024,7 @@ pub fn install(cwd: &Path, source: &str, name: Option<&str>) -> Result<PathBuf> 
     };
 
     let manifest = load_manifest(&manifest_path)?;
+    let checksum = manifest_checksum(&manifest_path)?;
     let mut lock = read_lock(cwd)?;
     lock.plugins.insert(
         manifest.plugin.name.clone(),
@@ -662,10 +1033,100 @@ pub fn install(cwd: &Path, source: &str, name: Option<&str>) -> Result<PathBuf> 
             source: source_record,
             target: target.display().to_string(),
             installed_at: now_epoch(),
+            version: manifest.plugin.version.clone(),
+            checksum,
+            api_version: manifest.api_version,
+            permissions: manifest.plugin.permissions.clone(),
+            enabled: true,
         },
     );
     write_lock(cwd, &lock)?;
     Ok(target)
+}
+
+fn manifest_checksum(path: &Path) -> Result<String> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("cannot checksum {}", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(format!("sha256:{digest:x}"))
+}
+
+/// Enable or disable a palicode-managed plugin without uninstalling it.
+pub fn set_enabled(cwd: &Path, name: &str, enabled: bool) -> Result<()> {
+    let name = validate_name(name)?;
+    let mut lock = read_lock(cwd)?;
+    let record = lock
+        .plugins
+        .get_mut(name)
+        .with_context(|| format!("plugin '{name}' was not installed by palicode"))?;
+    record.enabled = enabled;
+    write_lock(cwd, &lock)?;
+    Ok(())
+}
+
+/// Validate one manifest or plugin directory. Returns human-readable warnings
+/// for optional issues and an error for fatal ones.
+pub fn validate_path(path: &Path) -> Result<Vec<String>> {
+    let manifest_path = if path.is_dir() {
+        path.join("plugin.toml")
+    } else {
+        path.to_path_buf()
+    };
+    let manifest = load_manifest(&manifest_path)?;
+    let mut warnings = Vec::new();
+    if manifest.api_version == 1 {
+        warnings.push("legacy plugin: set api_version = 2 to use the host API".to_string());
+    }
+    if manifest.plugin.version.trim().is_empty() {
+        warnings.push("plugin.version is empty".to_string());
+    }
+    if manifest
+        .plugin
+        .permissions
+        .iter()
+        .any(|p| p == "process:run")
+    {
+        warnings.push("process:run lets the plugin execute commands in the workspace".to_string());
+    }
+    if manifest.plugin.permissions.iter().any(|p| p == "fs:write") {
+        warnings.push("fs:write lets the plugin modify workspace files".to_string());
+    }
+    Ok(warnings)
+}
+
+/// Start a plugin and complete the initialize handshake without calling a tool.
+pub async fn test_plugin(cwd: &Path, name: &str) -> Result<()> {
+    let name = validate_name(name)?;
+    let record = read_lock(cwd)?
+        .plugins
+        .get(name)
+        .cloned()
+        .with_context(|| format!("plugin '{name}' was not installed by palicode"))?;
+    let target = PathBuf::from(&record.target);
+    let manifest_path = if target.is_dir() {
+        target.join("plugin.toml")
+    } else {
+        target.clone()
+    };
+    let manifest = load_manifest(&manifest_path)?;
+    if manifest.plugin.command.trim().is_empty() {
+        return Ok(());
+    }
+    let data_dir = dirs::data_local_dir()
+        .unwrap_or_else(|| cwd.join(".palicode"))
+        .join(crate::config::APP_NAME)
+        .join("plugin-data")
+        .join(&manifest.plugin.name);
+    std::fs::create_dir_all(&data_dir)?;
+    let host = HostContext {
+        cwd: cwd.to_path_buf(),
+        data_dir,
+        permissions: manifest.plugin.permissions.clone(),
+        session_id: "plugin-test".to_string(),
+        model: "test".to_string(),
+    };
+    let _ = PluginProcess::start(&manifest.plugin, cwd, &host).await?;
+    Ok(())
 }
 
 /// Install a plugin from the configured marketplace by name.
@@ -1108,6 +1569,181 @@ source = "{}"
         let target = install_from_marketplace(project.path(), "kit", None).unwrap();
         assert!(target.join("commands/build.md").is_file());
         assert_eq!(installed(project.path())[0].name, "kit");
+    }
+
+    const HOST_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    body = json.dumps(obj).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.decode().strip()
+        if not line:
+            break
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1])
+    return json.loads(sys.stdin.buffer.read(length))
+
+while True:
+    message = read()
+    if message is None:
+        break
+    method = message.get("method")
+    mid = message.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"name": "host-plugin"}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": 9001, "method": "fs/read", "params": {"path": "note.txt"}})
+        response = read()
+        if response and "result" in response:
+            content = response["result"].get("content", "")
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "host read failed"}})
+    else:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "not found"}})
+"#;
+
+    #[test]
+    fn validates_v2_manifest_and_permissions() {
+        let dir = tempdir().unwrap();
+        let manifest = dir.path().join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            r#"
+api_version = 2
+[plugin]
+name = "v2"
+version = "1.0.0"
+permissions = ["fs:read", "store"]
+commands = ["commands"]
+"#,
+        )
+        .unwrap();
+        let parsed = load_manifest(&manifest).unwrap();
+        assert_eq!(parsed.api_version, 2);
+        assert_eq!(parsed.plugin.version, "1.0.0");
+        assert!(
+            !validate_path(&manifest)
+                .unwrap()
+                .iter()
+                .any(|w| w.contains("legacy"))
+        );
+
+        std::fs::write(
+            &manifest,
+            r#"
+api_version = 2
+[plugin]
+name = "bad"
+version = "1.0.0"
+permissions = ["root"]
+commands = ["commands"]
+"#,
+        )
+        .unwrap();
+        assert!(load_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn install_tracks_version_checksum_and_enabled_state() {
+        let project = tempdir().unwrap();
+        let source = tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("commands")).unwrap();
+        std::fs::write(
+            source.path().join("plugin.toml"),
+            r#"
+api_version = 2
+[plugin]
+name = "kit"
+version = "1.2.3"
+permissions = ["fs:read"]
+commands = ["commands"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.path().join("commands/build.md"),
+            "---\ndescription: Build\n---\nbuild",
+        )
+        .unwrap();
+
+        install(project.path(), source.path().to_str().unwrap(), Some("kit")).unwrap();
+        let record = installed(project.path()).remove(0);
+        assert_eq!(record.version, "1.2.3");
+        assert!(record.checksum.starts_with("sha256:"));
+        assert_eq!(record.api_version, 2);
+        assert!(record.enabled);
+        assert_eq!(
+            PluginRegistry::load(project.path(), true).plugins().len(),
+            1
+        );
+
+        set_enabled(project.path(), "kit", false).unwrap();
+        assert!(
+            PluginRegistry::load(project.path(), true)
+                .plugins()
+                .is_empty()
+        );
+        set_enabled(project.path(), "kit", true).unwrap();
+        assert_eq!(
+            PluginRegistry::load(project.path(), true).plugins().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_can_call_the_host_file_api() {
+        if !python_available() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "host says hello").unwrap();
+        let script = dir.path().join("host_plugin.py");
+        std::fs::write(&script, HOST_PLUGIN).unwrap();
+        let plugins = dir.path().join(".palicode/plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(
+            plugins.join("host.toml"),
+            format!(
+                r#"
+api_version = 2
+[plugin]
+name = "host"
+version = "1.0.0"
+command = "python3"
+args = ["-u", "{}"]
+permissions = ["fs:read"]
+timeout_secs = 5
+[[plugin.tools]]
+name = "read_note"
+description = "Read a note through the host"
+read_only = true
+[plugin.tools.input_schema]
+type = "object"
+"#,
+                script.display()
+            ),
+        )
+        .unwrap();
+        let config = Config {
+            project_trusted: true,
+            ..Config::default()
+        };
+        let registry = ToolRegistry::for_config_at(&config, dir.path());
+        let tool = registry.get("plugin__host__read_note").unwrap();
+        let ctx =
+            crate::tools::ToolContext::from_config(dir.path(), &ToolsConfig::default()).unwrap();
+        let output = tool.execute(json!({}), &ctx).await.unwrap();
+        assert_eq!(output.content, "host says hello");
     }
 
     #[tokio::test]

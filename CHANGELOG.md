@@ -21,6 +21,10 @@
 - **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
   `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
   `additional_context`, `replace_output`, and `fail_closed`.
+- **Plugin API v2:** `api_version = 2` manifests with version/engines/
+  permissions, checksum and enabled state in install records,
+  `plugin validate|test|enable|disable`, and a bidirectional host dispatcher for
+  fs/http/process/store/session methods.
 - **Batch reads:** `batch` runs up to 20 read-only tool calls in one turn.
 - **Memory v2:** inspectable Markdown observations/topics under global and
   workspace roots; `/remember`, `/dream`, `/flush`, and

@@ -699,6 +699,26 @@ enum PluginAction {
         #[arg(long)]
         json: bool,
     },
+    /// Validate a plugin manifest or directory
+    Validate {
+        /// Manifest or plugin directory
+        path: PathBuf,
+    },
+    /// Start a plugin and complete the initialize handshake
+    Test {
+        /// Installed plugin name
+        name: String,
+    },
+    /// Enable a palicode-managed plugin
+    Enable {
+        /// Plugin name
+        name: String,
+    },
+    /// Disable a palicode-managed plugin
+    Disable {
+        /// Plugin name
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1069,7 +1089,7 @@ pub async fn run() -> Result<i32> {
             0
         }
         Command::Plugin { action } => {
-            plugin_command(&cwd, &config, action)?;
+            plugin_command(&cwd, &config, action).await?;
             0
         }
         Command::Memory { action } => {
@@ -1800,7 +1820,7 @@ fn print_permissions(config: &Config, cwd: &Path, json: bool) {
     }
 }
 
-fn plugin_command(cwd: &Path, config: &Config, action: PluginAction) -> Result<()> {
+async fn plugin_command(cwd: &Path, config: &Config, action: PluginAction) -> Result<()> {
     match action {
         PluginAction::List { json } => {
             let plugins = crate::plugins::list(cwd);
@@ -1810,6 +1830,9 @@ fn plugin_command(cwd: &Path, config: &Config, action: PluginAction) -> Result<(
                     .map(|plugin| {
                         serde_json::json!({
                             "name": plugin.manifest.plugin.name,
+                            "version": plugin.manifest.plugin.version,
+                            "api_version": plugin.manifest.api_version,
+                            "permissions": plugin.manifest.plugin.permissions,
                             "description": plugin.manifest.plugin.description,
                             "command": plugin.manifest.plugin.command,
                             "args": plugin.manifest.plugin.args,
@@ -1875,7 +1898,21 @@ fn plugin_command(cwd: &Path, config: &Config, action: PluginAction) -> Result<(
             } else {
                 println!("installed:");
                 for record in installed {
-                    println!("  {:<18} {}", record.name, record.source);
+                    println!(
+                        "  {:<18} v{:<8} {:<8} {}",
+                        record.name,
+                        if record.version.is_empty() {
+                            "-"
+                        } else {
+                            &record.version
+                        },
+                        if record.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        record.source
+                    );
                 }
             }
             if !config.project_trusted {
@@ -1923,6 +1960,25 @@ fn plugin_command(cwd: &Path, config: &Config, action: PluginAction) -> Result<(
                     );
                 }
             }
+        }
+        PluginAction::Validate { path } => {
+            let warnings = crate::plugins::validate_path(&path)?;
+            println!("valid plugin: {}", path.display());
+            for warning in warnings {
+                println!("warning: {warning}");
+            }
+        }
+        PluginAction::Test { name } => {
+            crate::plugins::test_plugin(cwd, &name).await?;
+            println!("plugin '{name}' initialized successfully");
+        }
+        PluginAction::Enable { name } => {
+            crate::plugins::set_enabled(cwd, &name, true)?;
+            println!("enabled plugin '{name}'");
+        }
+        PluginAction::Disable { name } => {
+            crate::plugins::set_enabled(cwd, &name, false)?;
+            println!("disabled plugin '{name}'");
         }
     }
     Ok(())
