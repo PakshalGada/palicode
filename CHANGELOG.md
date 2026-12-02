@@ -21,6 +21,10 @@
 - **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
   `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
   `additional_context`, `replace_output`, and `fail_closed`.
+- **OpenTelemetry:** opt-in OTLP/HTTP JSON metrics and logs with
+  session/model/tool/permission attributes and content gates for user prompts,
+  tool details, and tool output. Disabled by default; collector failures never
+  block a turn.
 - **Workflows:** `agent_budget`, `max_parallel`, phase-ordered steps, budget
   exhaustion handling, persisted `workflow_runs`, phase summaries, non-zero
   exit on incomplete runs, and a TUI `/workflows` run report view.

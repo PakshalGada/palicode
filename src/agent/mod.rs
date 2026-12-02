@@ -354,6 +354,8 @@ pub struct AgentSession {
     active_capability: crate::agents::AgentCapability,
     /// Optional durable analytics sink (usage, tool, and permission events).
     telemetry_store: Option<crate::state::StateStore>,
+    /// Opt-in OTLP exporter.
+    otel: Option<crate::otel::OtelExporter>,
     /// Monotonic turn counter used by analytics rows.
     turn_index: u64,
     /// Current plan-mode state and plan file.
@@ -503,6 +505,7 @@ impl AgentSession {
         let hooks = build_hook_engine(&config, &ctx.cwd, &ctx.shell);
         let commands = CommandRegistry::load(&ctx.cwd, config.project_trusted);
         let effort = config.general.reasoning_effort.clone();
+        let otel = crate::otel::OtelExporter::from_config(&config.telemetry);
         let mut session = Self {
             provider,
             model,
@@ -577,10 +580,18 @@ impl AgentSession {
             plan_revision: 1,
             plan_submitted_turn: false,
             telemetry_store: None,
+            otel,
             turn_index: 0,
             created_at: Instant::now(),
             turn_started_at: None,
         };
+        if let Some(otel) = &session.otel {
+            otel.record_log(
+                9,
+                "session.start",
+                session.otel_attributes(vec![("agent", "build".to_string())]),
+            );
+        }
         session.active_capability = session
             .config
             .agents
@@ -1893,10 +1904,21 @@ impl AgentSession {
         }
     }
 
+    fn otel_attributes(&self, extra: Vec<(&str, String)>) -> Vec<(String, String)> {
+        let mut attributes = vec![
+            ("session.id".to_string(), self.ctx.session_id.clone()),
+            ("model".to_string(), self.model.clone()),
+            ("provider".to_string(), self.provider.name().to_string()),
+        ];
+        attributes.extend(
+            extra
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value)),
+        );
+        attributes
+    }
+
     fn record_usage_event(&self, usage: Usage, kind: &str, duration_ms: u128, tool_calls: usize) {
-        let Some(store) = &self.telemetry_store else {
-            return;
-        };
         let cost = crate::model_catalog::estimate_cost_for(
             Some(self.provider.name()),
             &self.model,
@@ -1909,6 +1931,48 @@ impl AgentSession {
             self.config.general.input_cost_per_mtok,
             self.config.general.output_cost_per_mtok,
         );
+        if let Some(otel) = &self.otel {
+            let attributes = self.otel_attributes(vec![("kind", kind.to_string())]);
+            otel.record_metric(
+                "palicode.tokens.input",
+                crate::otel::MetricValue::Int(usage.prompt_tokens as i64),
+                "1",
+                attributes.clone(),
+            );
+            otel.record_metric(
+                "palicode.tokens.output",
+                crate::otel::MetricValue::Int(usage.completion_tokens as i64),
+                "1",
+                attributes.clone(),
+            );
+            otel.record_metric(
+                "palicode.tokens.cache_read",
+                crate::otel::MetricValue::Int(usage.cache_read_tokens as i64),
+                "1",
+                attributes.clone(),
+            );
+            otel.record_metric(
+                "palicode.tokens.cache_write",
+                crate::otel::MetricValue::Int(usage.cache_write_tokens as i64),
+                "1",
+                attributes.clone(),
+            );
+            otel.record_metric(
+                "palicode.cost.usd",
+                crate::otel::MetricValue::Double(cost),
+                "USD",
+                attributes.clone(),
+            );
+            otel.record_metric(
+                "palicode.turn.duration",
+                crate::otel::MetricValue::Int(i64::try_from(duration_ms).unwrap_or(i64::MAX)),
+                "ms",
+                attributes,
+            );
+        }
+        let Some(store) = &self.telemetry_store else {
+            return;
+        };
         let event = crate::state::UsageEvent {
             session_id: self.ctx.session_id.clone(),
             turn: self.turn_index,
@@ -1936,13 +2000,41 @@ impl AgentSession {
         duration_ms: u128,
         error: Option<&str>,
     ) {
-        let Some(store) = &self.telemetry_store else {
-            return;
-        };
         let error_class = if success {
             None
         } else {
             Some(classify_tool_error(error.unwrap_or_default()))
+        };
+        if let Some(otel) = &self.otel {
+            let attributes = self.otel_attributes(vec![
+                ("tool", call.name.clone()),
+                ("success", success.to_string()),
+            ]);
+            otel.record_metric(
+                "palicode.tool.calls",
+                crate::otel::MetricValue::Int(1),
+                "1",
+                attributes.clone(),
+            );
+            otel.record_metric(
+                "palicode.tool.duration",
+                crate::otel::MetricValue::Int(i64::try_from(duration_ms).unwrap_or(i64::MAX)),
+                "ms",
+                attributes.clone(),
+            );
+            if !success {
+                let mut failure_attributes = attributes;
+                if let Some(class) = &error_class {
+                    failure_attributes.push(("error.class".to_string(), class.clone()));
+                }
+                if let Some(detail) = error.and_then(|error| otel.tool_detail(error)) {
+                    failure_attributes.push(("error.detail".to_string(), detail));
+                }
+                otel.record_log(17, "tool.failed", failure_attributes);
+            }
+        }
+        let Some(store) = &self.telemetry_store else {
+            return;
         };
         let event = crate::state::ToolEvent {
             session_id: self.ctx.session_id.clone(),
@@ -1959,9 +2051,6 @@ impl AgentSession {
     }
 
     fn record_permission_event(&self, tool: &str, args: &Value, decision: &Decision) {
-        let Some(store) = &self.telemetry_store else {
-            return;
-        };
         let (decision, source) = match decision {
             Decision::Allow => ("allow", "engine"),
             Decision::Ask(_) => ("ask", "engine"),
@@ -1970,6 +2059,22 @@ impl AgentSession {
             }
             Decision::Deny(reason) if reason.starts_with("built-in safety") => ("deny", "builtin"),
             Decision::Deny(_) => ("deny", "mode"),
+        };
+        if let Some(otel) = &self.otel {
+            otel.record_metric(
+                "palicode.permission.decisions",
+                crate::otel::MetricValue::Int(1),
+                "1",
+                self.otel_attributes(vec![
+                    ("tool", tool.to_string()),
+                    ("decision", decision.to_string()),
+                    ("source", source.to_string()),
+                    ("mode", self.approval_mode().to_string()),
+                ]),
+            );
+        }
+        let Some(store) = &self.telemetry_store else {
+            return;
         };
         let event = crate::state::PermissionEvent {
             session_id: self.ctx.session_id.clone(),
@@ -2114,6 +2219,16 @@ impl AgentSession {
         self.budget_exceeded = false;
         self.turn_index = self.turn_index.saturating_add(1);
         self.turn_started_at = Some(Instant::now());
+        if let Some(otel) = &self.otel {
+            let mut attributes = self.otel_attributes(vec![
+                ("turn", self.turn_index.to_string()),
+                ("agent", self.active_agent().unwrap_or("build").to_string()),
+            ]);
+            if let Some(prompt) = otel.user_prompt(input) {
+                attributes.push(("user.prompt".to_string(), prompt));
+            }
+            otel.record_log(9, "turn.start", attributes);
+        }
         self.progress = TurnProgress::default();
         self.truncation_continuations = 0;
         self.length_retries = 0;
@@ -3527,6 +3642,15 @@ impl AgentSession {
             duration_ms,
             error_text.as_deref(),
         );
+        if let Some(otel) = &self.otel
+            && let Some(detail) = otel.tool_content(&content)
+        {
+            otel.record_log(
+                9,
+                "tool.result",
+                self.otel_attributes(vec![("tool", call.name.clone()), ("content", detail)]),
+            );
+        }
         debug!(
             tool = %call.name,
             ms = duration_ms,

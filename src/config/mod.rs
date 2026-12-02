@@ -35,6 +35,7 @@ pub struct Config {
     pub semantic: SemanticConfig,
     pub retrieval: RetrievalConfig,
     pub notifications: NotificationsConfig,
+    pub telemetry: TelemetryConfig,
     /// Per-agent policy and capability overrides, keyed by agent name.
     pub agents: std::collections::BTreeMap<String, AgentPolicyConfig>,
     /// False when `.palicode/` exists but the workspace has not been trusted.
@@ -63,8 +64,39 @@ impl Default for Config {
             semantic: SemanticConfig::default(),
             retrieval: RetrievalConfig::default(),
             notifications: NotificationsConfig::default(),
+            telemetry: TelemetryConfig::default(),
             agents: std::collections::BTreeMap::new(),
             project_trusted: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Export OTLP/HTTP metrics and logs. Off by default.
+    pub enabled: bool,
+    /// OTLP/HTTP base endpoint, e.g. `http://localhost:4318`.
+    pub endpoint: String,
+    pub service_name: String,
+    /// Extra HTTP headers for the collector.
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Content gates. All default off.
+    pub log_user_prompts: bool,
+    pub log_tool_details: bool,
+    pub log_tool_content: bool,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "http://localhost:4318".to_string(),
+            service_name: "palicode".to_string(),
+            headers: std::collections::BTreeMap::new(),
+            log_user_prompts: false,
+            log_tool_details: false,
+            log_tool_content: false,
         }
     }
 }

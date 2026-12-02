@@ -275,6 +275,17 @@ style = "default"
 status_line_segments = ["mode", "model", "git", "context", "cost"]
 status_line_refresh_ms = 1000
 
+[telemetry]
+# Opt-in OTLP/HTTP export. Off by default; no content leaves the machine unless
+# one of the gates below is enabled.
+enabled = false
+endpoint = "http://localhost:4318"
+service_name = "palicode"
+# headers = { Authorization = "Bearer ..." }
+log_user_prompts = false
+log_tool_details = false
+log_tool_content = false
+
 [hooks]
 enabled = true
 # [[hooks.rules]]

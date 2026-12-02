@@ -21,6 +21,7 @@ pub mod memory;
 pub mod model_catalog;
 pub mod notify;
 pub mod oauth;
+pub mod otel;
 pub mod plugins;
 pub mod provider;
 pub mod redact;
