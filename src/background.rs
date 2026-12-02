@@ -647,15 +647,46 @@ async fn run_session(
                             cost_usd: session.cost_usd(),
                         });
 
-                        // A goal is a sequence of normal turns. When the model
-                        // reports completion, stop; when the round cap is hit,
-                        // mark it exhausted; otherwise queue the next round.
+                        // A goal is a sequence of normal turns. A completion
+                        // claim is not trusted until the configured verify
+                        // command passes.
+                        let goal_active = shared
+                            .goal
+                            .read()
+                            .await
+                            .as_ref()
+                            .is_some_and(|goal| goal.status == GoalStatus::Active);
+                        let claims_complete = turn.text.trim_start().starts_with("GOAL_COMPLETE");
+                        let mut verified = true;
+                        let mut verify_failure = None;
+                        if goal_active
+                            && claims_complete
+                            && let Some(result) = session.run_verify().await
+                        {
+                            match result {
+                                Ok(outcome) => {
+                                    verified = outcome.success;
+                                    if !outcome.success {
+                                        verify_failure = Some(outcome.detail.clone());
+                                    }
+                                    *shared.last_activity.write().await = format!(
+                                        "goal verification: {}",
+                                        if outcome.success { "passed" } else { "FAILED" }
+                                    );
+                                }
+                                Err(err) => {
+                                    verified = false;
+                                    verify_failure = Some(format!("{err:#}"));
+                                }
+                            }
+                        }
+
                         let mut goal_guard = shared.goal.write().await;
                         if let Some(goal) = goal_guard.as_mut()
                             && goal.status == GoalStatus::Active
                         {
                             goal.rounds += 1;
-                            if turn.text.trim_start().starts_with("GOAL_COMPLETE") {
+                            if claims_complete && verified {
                                 goal.status = GoalStatus::Complete;
                                 *shared.last_activity.write().await = "goal complete".to_string();
                             } else if goal.rounds >= goal.max_rounds {
@@ -666,12 +697,21 @@ async fn run_session(
                                 let objective = goal.objective.clone();
                                 let round = goal.rounds + 1;
                                 let max = goal.max_rounds;
+                                let evidence = verify_failure
+                                    .as_deref()
+                                    .map(|detail| {
+                                        format!(
+                                            "\n\nThe verify command failed; fix it before claiming completion:\n{}",
+                                            crate::util::text::truncate_middle(detail, 2_000)
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 next_prompt = Some(format!(
                                     "Continue toward the goal: {objective}\n\n\
                                      This is round {round}/{max}. Take the next verifiable step, \
-                                     run the relevant verification, and keep going. When the goal \
-                                     is complete and verified, reply with GOAL_COMPLETE on its own \
-                                     line and summarize the evidence."
+                                     run the relevant verification, and keep going.{evidence}\n\
+                                     When the goal is complete and verified, reply with GOAL_COMPLETE \
+                                     on its own line and summarize the evidence."
                                 ));
                             }
                         }
@@ -939,6 +979,38 @@ mod tests {
         let snapshot = wait_for_goal(&manager, &session.id, GoalStatus::Complete).await;
         assert_eq!(snapshot.turns, 1);
         assert_eq!(snapshot.goal.as_ref().unwrap().rounds, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn goal_completion_claim_is_rejected_when_verification_fails() {
+        let dir = tempdir().unwrap();
+        let config = Config {
+            general: crate::config::GeneralConfig {
+                approval_mode: ApprovalMode::FullAuto,
+                verify_command: Some("false".to_string()),
+                ..crate::config::GeneralConfig::default()
+            },
+            ..Config::default()
+        };
+        let ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
+        let manager = SessionManager::new(
+            config,
+            ctx,
+            Arc::new(CompleteProvider),
+            "complete".to_string(),
+            None,
+        );
+        let session = manager
+            .create_session(NewSessionOptions {
+                cwd: Some(dir.path().to_path_buf()),
+                ..NewSessionOptions::default()
+            })
+            .await
+            .unwrap();
+        manager.set_goal(&session.id, "finish", 2).await.unwrap();
+        let snapshot = wait_for_goal(&manager, &session.id, GoalStatus::Exhausted).await;
+        assert_eq!(snapshot.goal.as_ref().unwrap().rounds, 2);
     }
 
     struct FailProvider;
