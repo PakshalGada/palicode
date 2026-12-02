@@ -21,6 +21,9 @@
 - **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
   `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
   `additional_context`, `replace_output`, and `fail_closed`.
+- **Code Mode (feature-gated):** `--features code-mode` adds a Rhai `execute`
+  tool with read-only host functions, sandboxed paths, 200k operation/5s/64 KB
+  limits, and no default-build dependency cost.
 - **OpenTelemetry:** opt-in OTLP/HTTP JSON metrics and logs with
   session/model/tool/permission attributes and content gates for user prompts,
   tool details, and tool output. Disabled by default; collector failures never

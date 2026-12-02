@@ -6,6 +6,8 @@
 pub mod ask;
 pub mod background;
 pub mod batch;
+#[cfg(feature = "code-mode")]
+pub mod code_mode;
 pub mod edit_match;
 pub mod file_history;
 pub mod file_state;
@@ -707,6 +709,8 @@ impl ToolRegistry {
     pub fn for_config_at(config: &crate::config::Config, cwd: &std::path::Path) -> Self {
         let mut registry = Self::default();
         registry.register(batch::BatchTool);
+        #[cfg(feature = "code-mode")]
+        registry.register(code_mode::ExecuteTool);
         registry.register(fs::ReadFile);
         registry.register(fs::WriteFile);
         registry.register(fs::EditFile);

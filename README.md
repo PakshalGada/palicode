@@ -33,6 +33,9 @@ binary.
   bash-language-server, yaml-language-server, or vscode-json-language-server.
 - **Worktree apply**: kept subagent worktrees can be inspected, applied with
   `git apply --3way`, or removed from the CLI.
+- **Optional Code Mode**: `cargo build --features code-mode` adds a bounded Rhai
+  `execute` tool with read-only host functions (`read_file`, `list_dir`, `grep`,
+  `git_status`, `git_diff`); 200k operations, 5s, and 64 KB limits.
 - **Optional OTel**: opt-in OTLP/HTTP metrics and logs with
   session/model/tool attributes and off-by-default content gates.
 - **Workflow budgets/phases**: `agent_budget`, `max_parallel`, per-step
