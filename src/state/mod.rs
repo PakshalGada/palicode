@@ -46,6 +46,18 @@ pub struct SessionFlags {
     pub archived: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkflowRunRecord {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub agents_started: usize,
+    pub agent_budget: usize,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub report_json: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageSearchHit {
     pub session_id: String,
@@ -348,6 +360,53 @@ impl StateStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn save_workflow_run(&self, run: &WorkflowRunRecord) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO workflow_runs
+                (id, name, status, agents_started, agent_budget, started_at, updated_at, report_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                status=excluded.status,
+                agents_started=excluded.agents_started,
+                updated_at=excluded.updated_at,
+                report_json=excluded.report_json",
+            params![
+                run.id,
+                run.name,
+                run.status,
+                run.agents_started as i64,
+                run.agent_budget as i64,
+                run.started_at,
+                run.updated_at,
+                run.report_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_workflow_runs(&self, limit: usize) -> Result<Vec<WorkflowRunRecord>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, name, status, agents_started, agent_budget, started_at, updated_at, report_json
+             FROM workflow_runs ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok(WorkflowRunRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                status: row.get(2)?,
+                agents_started: row.get::<_, i64>(3)? as usize,
+                agent_budget: row.get::<_, i64>(4)? as usize,
+                started_at: row.get(5)?,
+                updated_at: row.get(6)?,
+                report_json: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("workflow runs")
     }
 
     pub fn session_flags(&self, id: &str) -> Result<SessionFlags> {
@@ -1441,6 +1500,25 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         )?;
         debug!(version = 11, "applied state database migration");
     }
+    if version < 12 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                agents_started INTEGER NOT NULL DEFAULT 0,
+                agent_budget INTEGER NOT NULL DEFAULT 128,
+                started_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                report_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_updated ON workflow_runs(updated_at);
+            PRAGMA user_version = 12;
+            "#,
+        )?;
+        debug!(version = 12, "applied state database migration");
+    }
     Ok(())
 }
 
@@ -1658,6 +1736,32 @@ mod tests {
         );
         let two = store.list_sessions_for_cwd("/project/two").unwrap();
         assert_eq!(two[0].status, SESSION_ACTIVE);
+    }
+
+    #[test]
+    fn workflow_runs_round_trip() {
+        let (store, _dir) = store();
+        let run = WorkflowRunRecord {
+            id: "run-1".to_string(),
+            name: "review".to_string(),
+            status: "running".to_string(),
+            agents_started: 1,
+            agent_budget: 8,
+            started_at: now_epoch(),
+            updated_at: now_epoch(),
+            report_json: "{}".to_string(),
+        };
+        store.save_workflow_run(&run).unwrap();
+        let runs = store.list_workflow_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].name, "review");
+        let mut updated = run.clone();
+        updated.status = "completed".to_string();
+        updated.agents_started = 3;
+        store.save_workflow_run(&updated).unwrap();
+        let runs = store.list_workflow_runs(10).unwrap();
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].agents_started, 3);
     }
 
     #[test]

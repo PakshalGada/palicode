@@ -376,6 +376,16 @@ enum Overlay {
         commenting: bool,
         scroll: u16,
     },
+    WorkflowRuns {
+        runs: Vec<crate::state::WorkflowRunRecord>,
+        selected: usize,
+        scroll: u16,
+    },
+    WorkflowReport {
+        title: String,
+        report: String,
+        scroll: u16,
+    },
 }
 
 struct Toast {
@@ -821,10 +831,15 @@ impl App {
             Some(Overlay::Mentions(state)) => state.matches.len(),
             _ => 0,
         };
+        let workflow_len = match &self.overlay {
+            Some(Overlay::WorkflowRuns { runs, .. }) => runs.len(),
+            _ => 0,
+        };
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         match overlay {
+            Overlay::WorkflowRuns { selected, .. } => step(selected, workflow_len, delta),
             Overlay::Tools(state) => step(&mut state.selected, tools_len, delta),
             Overlay::Models(picker) => step(&mut picker.selected, models_len, delta),
             Overlay::Sessions(state) => step(&mut state.selected, sessions_len, delta),
@@ -838,7 +853,9 @@ impl App {
                     scroll.saturating_add(1)
                 };
             }
-            Overlay::Help { scroll } | Overlay::PlanReview { scroll, .. } => {
+            Overlay::Help { scroll }
+            | Overlay::PlanReview { scroll, .. }
+            | Overlay::WorkflowReport { scroll, .. } => {
                 *scroll = if delta < 0 {
                     scroll.saturating_sub(1)
                 } else {
@@ -967,7 +984,9 @@ impl App {
             | Some(Overlay::Mentions(_))
             | Some(Overlay::Commands(_))
             | Some(Overlay::Rail(_))
-            | Some(Overlay::PlanReview { .. }) => {}
+            | Some(Overlay::PlanReview { .. })
+            | Some(Overlay::WorkflowRuns { .. })
+            | Some(Overlay::WorkflowReport { .. }) => {}
             None => {
                 if self.focus == Focus::Chat && self.chat_insert {
                     if text.contains('\n') || text.len() > 500 {
@@ -1757,6 +1776,7 @@ impl App {
         let mut approve_plan = false;
         let mut request_plan_changes = false;
         let mut plan_comments = String::new();
+        let mut workflow_report: Option<(String, String)> = None;
 
         match &mut overlay {
             Overlay::Help { scroll } => match key.code {
@@ -2054,6 +2074,44 @@ impl App {
                     }
                 }
             }
+            Overlay::WorkflowRuns {
+                runs,
+                selected,
+                scroll,
+            } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !runs.is_empty() {
+                        *selected = (*selected + 1).min(runs.len() - 1);
+                        *scroll = (*selected as u16).saturating_sub(8);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                    *scroll = (*selected as u16).saturating_sub(8);
+                }
+                KeyCode::Enter => {
+                    if let Some(run) = runs.get(*selected) {
+                        let report = serde_json::from_str::<serde_json::Value>(&run.report_json)
+                            .ok()
+                            .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                            .unwrap_or_else(|| run.report_json.clone());
+                        workflow_report = Some((run.name.clone(), report));
+                        close = true;
+                    }
+                }
+                KeyCode::Char('q') | KeyCode::Esc => close = true,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                _ => {}
+            },
+            Overlay::WorkflowReport { scroll, .. } => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => close = true,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                _ => {}
+            },
             Overlay::Models(picker) => {
                 let models = filtered_models(picker);
                 match key.code {
@@ -2216,6 +2274,13 @@ impl App {
             };
             self.send(AgentCommand::RequestPlanChanges(comments));
             self.notify("Requested plan changes", self.theme.palette.warning);
+        }
+        if let Some((title, report)) = workflow_report {
+            self.overlay = Some(Overlay::WorkflowReport {
+                title,
+                report,
+                scroll: 0,
+            });
         }
         if let Some(action) = action {
             self.perform_action(action);
@@ -2476,6 +2541,10 @@ impl App {
         }
         if value == "/help" || value == "/?" {
             self.overlay = Some(Overlay::Help { scroll: 0 });
+            return;
+        }
+        if value == "/workflows" || value == "/runs" {
+            self.open_workflow_runs();
             return;
         }
         if value == "/clear" {
@@ -3055,6 +3124,26 @@ impl App {
         match next {
             Some(name) => self.send(AgentCommand::SetAgent(name)),
             None => self.notify("No primary agents", self.theme.palette.warning),
+        }
+    }
+
+    fn open_workflow_runs(&mut self) {
+        let Some(store) = &self.store else {
+            self.notify(
+                "Workflow runs require durable state",
+                self.theme.palette.warning,
+            );
+            return;
+        };
+        match store.list_workflow_runs(50) {
+            Ok(runs) => {
+                self.overlay = Some(Overlay::WorkflowRuns {
+                    runs,
+                    selected: 0,
+                    scroll: 0,
+                });
+            }
+            Err(err) => self.notify(format!("{err:#}"), self.theme.palette.error),
         }
     }
 
@@ -4352,6 +4441,16 @@ impl App {
                     *commenting,
                     *scroll,
                 ),
+                Overlay::WorkflowRuns {
+                    runs,
+                    selected,
+                    scroll,
+                } => self.render_workflow_runs(frame, runs, *selected, *scroll),
+                Overlay::WorkflowReport {
+                    title,
+                    report,
+                    scroll,
+                } => self.render_info(frame, title, report, *scroll),
             }
         }
         self.overlay = overlay;
@@ -5668,6 +5767,40 @@ impl App {
         frame.render_widget(paragraph, inner);
     }
 
+    fn render_workflow_runs(
+        &self,
+        frame: &mut Frame,
+        runs: &[crate::state::WorkflowRunRecord],
+        selected: usize,
+        scroll: u16,
+    ) {
+        let popup = popup_rect(frame.area(), 80, 80);
+        let inner = popup_block(frame, popup, "Workflow runs", &self.theme);
+        if runs.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No workflow runs yet. Use `palicode workflow <file>`.")
+                    .style(self.theme.dim()),
+                inner,
+            );
+            return;
+        }
+        let mut text = String::new();
+        for (index, run) in runs.iter().enumerate() {
+            let marker = if index == selected { "▶" } else { " " };
+            text.push_str(&format!(
+                "{marker} {:<24} {:<14} agents {}/{}\n",
+                run.name, run.status, run.agents_started, run.agent_budget
+            ));
+        }
+        text.push_str("\nEnter open report · j/k select · q close");
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(self.theme.text())
+                .scroll((scroll, 0)),
+            inner,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_plan_review(
         &self,
@@ -6755,6 +6888,54 @@ mod tests {
         // Existing pane tests exercise the classic three-column layout.
         app.config.tui.layout = crate::config::LayoutMode::Panes;
         (app, command_rx)
+    }
+
+    #[test]
+    fn workflow_run_view_lists_persisted_runs() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let store = StateStore::open_at(&dir.path().join("state.db")).unwrap();
+        store
+            .save_workflow_run(&crate::state::WorkflowRunRecord {
+                id: "run-1".to_string(),
+                name: "release-check".to_string(),
+                status: "completed".to_string(),
+                agents_started: 2,
+                agent_budget: 8,
+                started_at: now_epoch(),
+                updated_at: now_epoch(),
+                report_json: "{}".to_string(),
+            })
+            .unwrap();
+        app.store = Some(store);
+        app.open_workflow_runs();
+        assert!(matches!(app.overlay, Some(Overlay::WorkflowRuns { .. })));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                if let Some(overlay) = app.overlay.take() {
+                    if let Overlay::WorkflowRuns {
+                        runs,
+                        selected,
+                        scroll,
+                    } = &overlay
+                    {
+                        app.render_workflow_runs(frame, runs, *selected, *scroll);
+                    }
+                    app.overlay = Some(overlay);
+                }
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("release-check"));
+        assert!(text.contains("completed"));
+        assert!(text.contains("agents 2/8"));
     }
 
     #[test]

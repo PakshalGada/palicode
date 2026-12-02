@@ -1048,9 +1048,11 @@ pub async fn run() -> Result<i32> {
             if check {
                 let workflow = crate::workflows::load(&file)?;
                 println!(
-                    "workflow '{}' is valid ({} steps)",
+                    "workflow '{}' is valid ({} steps, agent budget {}, parallel {})",
                     workflow.name,
-                    workflow.steps.len()
+                    workflow.steps.len(),
+                    workflow.agent_budget,
+                    workflow.max_parallel
                 );
                 return Ok(0);
             }
@@ -1070,7 +1072,7 @@ pub async fn run() -> Result<i32> {
             } else {
                 print!("{}", report.render());
             }
-            0
+            if report.is_success() { 0 } else { 1 }
         }
         Command::Models { refresh } => {
             list_models(&config, refresh).await;

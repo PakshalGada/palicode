@@ -33,6 +33,9 @@ binary.
   bash-language-server, yaml-language-server, or vscode-json-language-server.
 - **Worktree apply**: kept subagent worktrees can be inspected, applied with
   `git apply --3way`, or removed from the CLI.
+- **Workflow budgets/phases**: `agent_budget`, `max_parallel`, per-step
+  `phase`; phase-ordered execution, budget enforcement, persisted run reports,
+  and a TUI `/workflows` run view.
 - **Dashboard actions**: pin (`p`), rename (`r`), archive (`a`), show archived
   (`v`), and a task/detail pane (`t`); state persists in SQLite and is exposed
   through the HTTP API for remote dashboards.

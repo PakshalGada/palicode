@@ -21,6 +21,9 @@
 - **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
   `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
   `additional_context`, `replace_output`, and `fail_closed`.
+- **Workflows:** `agent_budget`, `max_parallel`, phase-ordered steps, budget
+  exhaustion handling, persisted `workflow_runs`, phase summaries, non-zero
+  exit on incomplete runs, and a TUI `/workflows` run report view.
 - **Dashboard/session UX:** pin, rename, archive, archived filter, persisted
   session flags, task/detail pane, and remote HTTP endpoints for all three
   actions.
