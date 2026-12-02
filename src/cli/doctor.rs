@@ -62,6 +62,37 @@ pub async fn run(config: &Config, config_path: &Path, cwd: &Path, offline: bool)
             "project config/rules/commands/skills are ignored".to_string(),
         );
     }
+    if config.managed.active {
+        if let Some(error) = &config.managed.error {
+            check(Level::Fail, "managed policy", error.clone());
+        } else {
+            check(
+                Level::Pass,
+                "managed policy",
+                format!(
+                    "{} (bypass={} persistent-approvals={})",
+                    config
+                        .managed
+                        .path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "(unknown path)".to_string()),
+                    if config.managed.disable_bypass_permissions {
+                        "disabled"
+                    } else {
+                        "allowed"
+                    },
+                    if config.managed.disable_always_approve {
+                        "disabled"
+                    } else {
+                        "allowed"
+                    }
+                ),
+            );
+        }
+    } else {
+        check(Level::Pass, "managed policy", "inactive".to_string());
+    }
 
     match crate::state::StateStore::open() {
         Ok(store) => check(Level::Pass, "state", format!("{}", store.path().display())),

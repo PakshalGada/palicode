@@ -1,0 +1,28 @@
+# Enterprise managed policy. Deploy to an OS-standard path:
+#   Linux:   /etc/palicode/managed.toml
+#   macOS:   /Library/Application Support/palicode/managed.toml
+#   Windows: %ProgramData%\palicode\managed.toml
+#
+# Managed rules are deny/ask-only. Allow rules are ignored.
+
+disable_bypass_permissions = true
+disable_always_approve = true
+
+[permissions]
+deny = ["Bash(git push *)", "Bash(curl *)"]
+deny_instead_of_prompting = true
+
+[[permissions.policy]]
+action = "shell"
+resource = "git push *"
+effect = "deny"
+
+[[permissions.policy]]
+action = "webfetch"
+resource = "*"
+effect = "ask"
+
+[[permissions.rules]]
+tool = "run_shell"
+pattern = "rm -rf *"
+action = "deny"

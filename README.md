@@ -33,6 +33,9 @@ binary.
   bash-language-server, yaml-language-server, or vscode-json-language-server.
 - **Worktree apply**: kept subagent worktrees can be inspected, applied with
   `git apply --3way`, or removed from the CLI.
+- **Enterprise managed policy**: deny/ask-only config discovery on Linux, macOS,
+  and Windows; `disable_bypass_permissions` / `disable_always_approve` locks;
+  `palicode policy check` and `doctor` reporting.
 - **Optional Code Mode**: `cargo build --features code-mode` adds a bounded Rhai
   `execute` tool with read-only host functions (`read_file`, `list_dir`, `grep`,
   `git_status`, `git_diff`); 200k operations, 5s, and 64 KB limits.

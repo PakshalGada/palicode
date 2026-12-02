@@ -12,6 +12,7 @@ mod init;
 mod input;
 mod maintenance;
 mod perf;
+mod policy;
 mod print;
 mod record;
 pub(crate) mod release;
@@ -298,6 +299,11 @@ enum Command {
         /// Print as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Check enterprise managed policy and locks
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
     },
     /// Trust this workspace so `.palicode/` config, rules, and imports load
     Trust {
@@ -738,6 +744,16 @@ pub(crate) enum WorktreeAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum PolicyAction {
+    /// Print managed-policy status and locks
+    Check {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AuthCommand {
     /// Store an API key (reads stdin when --key is omitted)
     Set {
@@ -817,6 +833,7 @@ pub async fn run() -> Result<i32> {
     } else if let Some(mode) = cli.mode {
         config.general.approval_mode = mode;
     }
+    config.enforce_managed_locks()?;
     if let Some(effort) = cli.effort {
         config.general.reasoning_effort = Some(effort);
     }
@@ -1082,6 +1099,12 @@ pub async fn run() -> Result<i32> {
             print_permissions(&config, &cwd, json);
             0
         }
+        Command::Policy { action } => match action {
+            PolicyAction::Check { json } => {
+                policy::check(&config, json)?;
+                0
+            }
+        },
         Command::Trust { revoke } => {
             handle_trust(&cwd, revoke)?;
             0
@@ -1357,7 +1380,7 @@ pub async fn run() -> Result<i32> {
 }
 
 fn print_completions(shell: &str) -> Result<()> {
-    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions trust auth plugin memory tools stats worktree completions man doctor purge cleanup update config help";
+    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions policy trust auth plugin memory tools stats worktree completions man doctor purge cleanup update config help";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => println!(
             r#"_palicode() {{

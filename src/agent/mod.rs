@@ -1704,6 +1704,14 @@ impl AgentSession {
     }
 
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        if mode == ApprovalMode::BypassPermissions && self.config.managed.disable_bypass_permissions
+        {
+            self.pending_reminders.push(
+                "Bypass permissions is disabled by enterprise managed policy; keeping the current mode."
+                    .to_string(),
+            );
+            return;
+        }
         let previous = self.permissions.mode();
         self.permissions.set_mode(mode);
         if previous != mode {
@@ -3135,10 +3143,24 @@ impl AgentSession {
                 match self.approver.approve(&request).await {
                     Ok(ApprovalResponse::Allow) => Ok(()),
                     Ok(ApprovalResponse::AllowAlways) => {
-                        self.permissions.allow_tool_for_session(name);
+                        if self.config.managed.disable_always_approve {
+                            self.pending_reminders.push(
+                                "Persistent approvals are disabled by enterprise managed policy; this approval is one-time."
+                                    .to_string(),
+                            );
+                        } else {
+                            self.permissions.allow_tool_for_session(name);
+                        }
                         Ok(())
                     }
                     Ok(ApprovalResponse::AllowProject) => {
+                        if self.config.managed.disable_always_approve {
+                            self.pending_reminders.push(
+                                "Project rules are disabled by enterprise managed policy; this approval is one-time."
+                                    .to_string(),
+                            );
+                            return Ok(());
+                        }
                         let rules = crate::approval::suggested_rules(name, args);
                         let mut saved = None;
                         for rule in rules {
@@ -3166,6 +3188,13 @@ impl AgentSession {
                         Ok(())
                     }
                     Ok(ApprovalResponse::AllowSaved) => {
+                        if self.config.managed.disable_always_approve {
+                            self.pending_reminders.push(
+                                "Saved grants are disabled by enterprise managed policy; this approval is one-time."
+                                    .to_string(),
+                            );
+                            return Ok(());
+                        }
                         let policy = crate::approval::suggested_policy(name, args);
                         if policy.is_empty() {
                             self.permissions.allow_tool_for_session(name);

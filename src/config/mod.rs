@@ -38,6 +38,9 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     /// Per-agent policy and capability overrides, keyed by agent name.
     pub agents: std::collections::BTreeMap<String, AgentPolicyConfig>,
+    /// Enterprise managed policy, loaded from an OS-standard path.
+    #[serde(skip)]
+    pub managed: ManagedPolicy,
     /// False when `.palicode/` exists but the workspace has not been trusted.
     /// Project config, rules, and imports are ignored while this is false.
     #[serde(skip)]
@@ -66,6 +69,7 @@ impl Default for Config {
             notifications: NotificationsConfig::default(),
             telemetry: TelemetryConfig::default(),
             agents: std::collections::BTreeMap::new(),
+            managed: ManagedPolicy::default(),
             project_trusted: true,
         }
     }
@@ -99,6 +103,19 @@ impl Default for TelemetryConfig {
             log_tool_content: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManagedPolicy {
+    pub active: bool,
+    pub path: Option<PathBuf>,
+    pub disable_bypass_permissions: bool,
+    pub disable_always_approve: bool,
+    pub deny_rules: usize,
+    pub ask_rules: usize,
+    /// Non-fatal parse/read error for `policy check` and `doctor`.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1595,11 +1612,21 @@ impl Config {
         }
 
         let mut config: Config = value.try_into().context("invalid merged configuration")?;
-        apply_managed_policy(&mut config.permissions);
+        apply_managed_policy(&mut config);
         config.project_trusted = trusted || !has_project;
         config.apply_env();
         config.validate()?;
         Ok(config)
+    }
+
+    /// Refuse modes disabled by enterprise managed policy.
+    pub fn enforce_managed_locks(&self) -> Result<()> {
+        if self.managed.disable_bypass_permissions
+            && self.general.approval_mode == ApprovalMode::BypassPermissions
+        {
+            bail!("bypass-permissions is disabled by enterprise managed policy");
+        }
+        Ok(())
     }
 
     /// Insert a rule into the project config, creating `.palicode/config.toml`
@@ -1689,6 +1716,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.enforce_managed_locks()?;
         if self.general.max_subagent_steps < 2 {
             bail!("general.max_subagent_steps must be at least 2");
         }
@@ -1863,56 +1891,108 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 /// Managed policy is deny/ask-only. It is loaded last and can never grant
 /// access or override a built-in safety denial.
-fn apply_managed_policy(permissions: &mut PermissionsConfig) {
+fn apply_managed_policy(config: &mut Config) {
     let Some(path) = managed_config_path() else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+    apply_managed_file(config, &path);
+}
+
+fn apply_managed_file(config: &mut Config, path: &Path) {
+    config.managed.active = true;
+    config.managed.path = Some(path.to_path_buf());
+    let managed = match load_managed_file(path) {
+        Ok(managed) => managed,
+        Err(err) => {
+            let message = format!("{err:#}");
+            tracing::warn!(path = %path.display(), error = %message, "ignoring invalid managed policy");
+            config.managed.error = Some(message);
+            return;
+        }
     };
-    #[derive(Deserialize)]
-    struct Managed {
-        #[serde(default)]
-        permissions: PermissionsConfig,
-    }
-    let Ok(managed) = toml::from_str::<Managed>(&text) else {
-        tracing::warn!(path = %path.display(), "ignoring invalid managed policy");
-        return;
-    };
-    permissions.policy.extend(
-        managed
-            .permissions
-            .policy
-            .into_iter()
-            .filter(|rule| rule.effect != PermissionAction::Allow),
-    );
-    permissions.rules.extend(
-        managed
-            .permissions
-            .rules
-            .into_iter()
-            .filter(|rule| rule.action != PermissionAction::Allow),
-    );
-    permissions.deny.extend(managed.permissions.deny);
-    permissions.deny_instead_of_prompting |= managed.permissions.deny_instead_of_prompting;
+    config.managed.disable_bypass_permissions = managed.disable_bypass_permissions;
+    config.managed.disable_always_approve = managed.disable_always_approve;
+    let policy: Vec<PolicyRule> = managed
+        .permissions
+        .policy
+        .into_iter()
+        .filter(|rule| rule.effect != PermissionAction::Allow)
+        .collect();
+    let rules: Vec<PermissionRule> = managed
+        .permissions
+        .rules
+        .into_iter()
+        .filter(|rule| rule.action != PermissionAction::Allow)
+        .collect();
+    config.managed.deny_rules = policy
+        .iter()
+        .filter(|rule| rule.effect == PermissionAction::Deny)
+        .count()
+        + rules
+            .iter()
+            .filter(|rule| rule.action == PermissionAction::Deny)
+            .count()
+        + managed.permissions.deny.len();
+    config.managed.ask_rules = policy
+        .iter()
+        .filter(|rule| rule.effect == PermissionAction::Ask)
+        .count()
+        + rules
+            .iter()
+            .filter(|rule| rule.action == PermissionAction::Ask)
+            .count()
+        + managed.permissions.ask.len();
+    config.permissions.policy.extend(policy);
+    config.permissions.rules.extend(rules);
+    config.permissions.deny.extend(managed.permissions.deny);
+    config.permissions.ask.extend(managed.permissions.ask);
+    config.permissions.deny_instead_of_prompting |= managed.permissions.deny_instead_of_prompting;
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ManagedFile {
+    disable_bypass_permissions: bool,
+    disable_always_approve: bool,
+    permissions: PermissionsConfig,
+}
+
+fn load_managed_file(path: &Path) -> Result<ManagedFile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read managed policy {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("invalid managed policy {}", path.display()))
 }
 
 fn managed_config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PALICODE_MANAGED_CONFIG") {
         let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
+        if !path.as_os_str().is_empty() {
+            return Some(path);
+        }
     }
-    #[cfg(unix)]
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
     {
-        let path = PathBuf::from("/etc/palicode/managed.toml");
-        path.is_file().then_some(path)
+        candidates.push(PathBuf::from(
+            "/Library/Application Support/palicode/managed.toml",
+        ));
+        candidates.push(PathBuf::from("/Library/Preferences/palicode/managed.toml"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        candidates.push(PathBuf::from("/etc/palicode/managed.toml"));
+        candidates.push(PathBuf::from("/etc/xdg/palicode/managed.toml"));
     }
     #[cfg(windows)]
     {
-        let base = std::env::var_os("ProgramData")?;
-        let path = PathBuf::from(base).join("palicode").join("managed.toml");
-        path.is_file().then_some(path)
+        if let Some(base) = std::env::var_os("ProgramData") {
+            candidates.push(PathBuf::from(base).join("palicode").join("managed.toml"));
+        }
+        if let Some(base) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(base).join("palicode").join("managed.toml"));
+        }
     }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn merge_values(base: &mut toml::Value, overlay: toml::Value, prefix: &str) {
@@ -2023,6 +2103,58 @@ mod tests {
         assert_eq!(parse_effort(" LOW ").unwrap(), "low");
         assert_eq!(parse_effort("extra-high").unwrap(), "xhigh");
         assert!(parse_effort("turbo").is_err());
+    }
+
+    #[test]
+    fn managed_policy_is_deny_only_and_sets_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed.toml");
+        std::fs::write(
+            &path,
+            r#"
+disable_bypass_permissions = true
+disable_always_approve = true
+
+[permissions]
+deny = ["Bash(curl *)"]
+
+[[permissions.policy]]
+action = "shell"
+resource = "git push *"
+effect = "deny"
+
+[[permissions.policy]]
+action = "read"
+resource = "*"
+effect = "allow"
+
+[[permissions.rules]]
+tool = "run_shell"
+pattern = "rm *"
+action = "deny"
+
+[[permissions.rules]]
+tool = "run_shell"
+pattern = "npm *"
+action = "allow"
+"#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        apply_managed_file(&mut config, &path);
+        assert!(config.managed.active);
+        assert!(config.managed.disable_bypass_permissions);
+        assert!(config.managed.disable_always_approve);
+        assert_eq!(config.managed.deny_rules, 3);
+        assert_eq!(config.managed.ask_rules, 0);
+        assert_eq!(config.permissions.policy.len(), 1);
+        assert_eq!(config.permissions.policy[0].effect, PermissionAction::Deny);
+        assert_eq!(config.permissions.rules.len(), 1);
+        assert_eq!(config.permissions.rules[0].action, PermissionAction::Deny);
+        assert_eq!(config.permissions.deny.len(), 1);
+
+        config.general.approval_mode = ApprovalMode::BypassPermissions;
+        assert!(config.validate().is_err());
     }
 
     #[test]

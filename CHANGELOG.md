@@ -21,6 +21,9 @@
 - **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
   `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
   `additional_context`, `replace_output`, and `fail_closed`.
+- **Enterprise managed policy:** OS-standard managed TOML discovery, deny/ask-only
+  enforcement, bypass and persistent-approval locks, and `palicode policy check`
+  plus `doctor` reporting.
 - **Code Mode (feature-gated):** `--features code-mode` adds a Rhai `execute`
   tool with read-only host functions, sandboxed paths, 200k operation/5s/64 KB
   limits, and no default-build dependency cost.
