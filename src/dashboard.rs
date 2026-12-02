@@ -26,6 +26,18 @@ pub trait DashboardBackend: Send + Sync {
     async fn remove(&self, id: &str) -> Result<()>;
     async fn set_goal(&self, id: &str, objective: &str, max_rounds: usize) -> Result<()>;
     async fn clear_goal(&self, id: &str) -> Result<()>;
+
+    async fn set_pinned(&self, _id: &str, _pinned: bool) -> Result<()> {
+        anyhow::bail!("this dashboard backend does not support pinning")
+    }
+
+    async fn set_archived(&self, _id: &str, _archived: bool) -> Result<()> {
+        anyhow::bail!("this dashboard backend does not support archiving")
+    }
+
+    async fn rename(&self, _id: &str, _title: &str) -> Result<()> {
+        anyhow::bail!("this dashboard backend does not support renaming")
+    }
 }
 
 #[async_trait]
@@ -56,6 +68,18 @@ impl DashboardBackend for SessionManager {
 
     async fn clear_goal(&self, id: &str) -> Result<()> {
         self.clear_goal(id).await
+    }
+
+    async fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        SessionManager::set_pinned(self, id, pinned).await
+    }
+
+    async fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        SessionManager::set_archived(self, id, archived).await
+    }
+
+    async fn rename(&self, id: &str, title: &str) -> Result<()> {
+        SessionManager::rename(self, id, title).await
     }
 }
 
@@ -88,6 +112,20 @@ impl DashboardBackend for RemoteClient {
     async fn clear_goal(&self, id: &str) -> Result<()> {
         self.clear_goal(id).await.map(|_| ())
     }
+
+    async fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        RemoteClient::set_pinned(self, id, pinned).await.map(|_| ())
+    }
+
+    async fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        RemoteClient::set_archived(self, id, archived)
+            .await
+            .map(|_| ())
+    }
+
+    async fn rename(&self, id: &str, title: &str) -> Result<()> {
+        RemoteClient::rename(self, id, title).await.map(|_| ())
+    }
 }
 
 pub struct DashboardApp {
@@ -96,6 +134,9 @@ pub struct DashboardApp {
     input: TextInput,
     editing: bool,
     goal_editing: bool,
+    renaming: bool,
+    show_archived: bool,
+    show_tasks: bool,
     status: String,
 }
 
@@ -107,7 +148,10 @@ impl Default for DashboardApp {
             input: TextInput::new(),
             editing: false,
             goal_editing: false,
-            status: "j/k select · enter/i prompt · g goal · c clear goal · n new · x interrupt · d remove · q quit"
+            renaming: false,
+            show_archived: false,
+            show_tasks: true,
+            status: "j/k select · enter/i prompt · p pin · r rename · a archive · v archived · t tasks · g goal · n new · x interrupt · d remove · q quit"
                 .to_string(),
         }
     }
@@ -121,7 +165,16 @@ impl DashboardApp {
     pub async fn refresh(&mut self, backend: &dyn DashboardBackend) {
         let selected_id = self.selected_id();
         match backend.list().await {
-            Ok(sessions) => self.sessions = sessions,
+            Ok(mut sessions) => {
+                sessions.retain(|session| self.show_archived || !session.archived);
+                sessions.sort_by(|left, right| {
+                    right
+                        .pinned
+                        .cmp(&left.pinned)
+                        .then(left.created_at.cmp(&right.created_at))
+                });
+                self.sessions = sessions;
+            }
             Err(err) => {
                 self.status = format!("refresh failed: {err:#}");
                 return;
@@ -158,6 +211,7 @@ impl DashboardApp {
                 KeyCode::Esc => {
                     self.editing = false;
                     self.goal_editing = false;
+                    self.renaming = false;
                     self.input.clear();
                 }
                 KeyCode::Enter => {
@@ -165,24 +219,32 @@ impl DashboardApp {
                     if !prompt.trim().is_empty()
                         && let Some(id) = self.selected_id()
                     {
-                        let result = if self.goal_editing {
+                        let result = if self.renaming {
+                            backend.rename(&id, &prompt).await
+                        } else if self.goal_editing {
                             backend.set_goal(&id, &prompt, 8).await
                         } else {
                             backend.enqueue(&id, &prompt).await
                         };
                         match result {
                             Ok(()) => {
-                                self.status = if self.goal_editing {
+                                self.status = if self.renaming {
+                                    "session renamed".to_string()
+                                } else if self.goal_editing {
                                     "goal started".to_string()
                                 } else {
                                     "prompt queued".to_string()
                                 };
+                                if self.renaming {
+                                    self.refresh(backend).await;
+                                }
                             }
                             Err(err) => self.status = format!("{err:#}"),
                         }
                     }
                     self.editing = false;
                     self.goal_editing = false;
+                    self.renaming = false;
                 }
                 KeyCode::Backspace => self.input.backspace(),
                 KeyCode::Char(ch)
@@ -262,7 +324,64 @@ impl DashboardApp {
                     }
                 }
             }
+            KeyCode::Char('p') => {
+                if let Some(id) = self.selected_id()
+                    && let Some(session) = self.sessions.iter().find(|session| session.id == id)
+                {
+                    let pinned = !session.pinned;
+                    match backend.set_pinned(&id, pinned).await {
+                        Ok(()) => {
+                            self.status = if pinned {
+                                "session pinned".to_string()
+                            } else {
+                                "session unpinned".to_string()
+                            };
+                            self.refresh(backend).await;
+                        }
+                        Err(err) => self.status = format!("{err:#}"),
+                    }
+                }
+            }
             KeyCode::Char('r') => {
+                if let Some(session) = self.sessions.get(self.selected) {
+                    self.input = TextInput::with_value(session.title.clone());
+                    self.renaming = true;
+                    self.editing = true;
+                    self.goal_editing = false;
+                    self.status = "rename session (enter to save)".to_string();
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(id) = self.selected_id()
+                    && let Some(session) = self.sessions.iter().find(|session| session.id == id)
+                {
+                    let archived = !session.archived;
+                    match backend.set_archived(&id, archived).await {
+                        Ok(()) => {
+                            self.status = if archived {
+                                "session archived".to_string()
+                            } else {
+                                "session unarchived".to_string()
+                            };
+                            self.refresh(backend).await;
+                        }
+                        Err(err) => self.status = format!("{err:#}"),
+                    }
+                }
+            }
+            KeyCode::Char('v') => {
+                self.show_archived = !self.show_archived;
+                self.refresh(backend).await;
+                self.status = if self.show_archived {
+                    "showing archived sessions".to_string()
+                } else {
+                    "hiding archived sessions".to_string()
+                };
+            }
+            KeyCode::Char('t') => {
+                self.show_tasks = !self.show_tasks;
+            }
+            KeyCode::Char('R') => {
                 self.refresh(backend).await;
                 self.status = "refreshed".to_string();
             }
@@ -273,13 +392,14 @@ impl DashboardApp {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        let mut constraints = vec![Constraint::Length(1), Constraint::Min(3)];
+        if self.show_tasks {
+            constraints.push(Constraint::Length(5));
+        }
+        constraints.push(Constraint::Length(4));
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(3),
-                Constraint::Length(4),
-            ])
+            .constraints(constraints)
             .split(area);
 
         let running = self
@@ -329,7 +449,12 @@ impl DashboardApp {
             };
             Row::new(vec![
                 Cell::from(session.status.to_string()).style(Style::default().fg(color)),
-                Cell::from(session.title.clone()),
+                Cell::from(format!(
+                    "{}{}{}",
+                    if session.pinned { "★ " } else { "" },
+                    if session.archived { "▣ " } else { "" },
+                    session.title
+                )),
                 Cell::from(session.queue.to_string()),
                 Cell::from(session.turns.to_string()),
                 Cell::from(
@@ -378,6 +503,44 @@ impl DashboardApp {
         }
         frame.render_stateful_widget(table, chunks[1], &mut state);
 
+        if self.show_tasks {
+            let details = self.sessions.get(self.selected).map(|session| {
+                let goal = session
+                    .goal
+                    .as_ref()
+                    .map(|goal| format!("{} {}/{}", goal.status, goal.rounds, goal.max_rounds))
+                    .unwrap_or_else(|| "none".to_string());
+                let turn = session
+                    .last_turn
+                    .as_ref()
+                    .map(|turn| {
+                        format!(
+                            "{} steps · {} tools · ${:.3} · {}",
+                            turn.steps,
+                            turn.tool_calls,
+                            turn.cost_usd,
+                            crate::util::text::one_line(&turn.text, 80)
+                        )
+                    })
+                    .unwrap_or_else(|| "no completed turn".to_string());
+                format!(
+                    "agent {} · model {} · queue {} · turns {}\n\
+                     goal: {goal}\n\
+                     last turn: {turn}\n\
+                     cwd: {}",
+                    session.agent, session.model, session.queue, session.turns, session.cwd
+                )
+            });
+            let text = details.unwrap_or_else(|| "no session selected".to_string());
+            frame.render_widget(
+                Paragraph::new(text)
+                    .style(Style::default().fg(Color::Gray))
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::ALL).title(" task ")),
+                chunks[2],
+            );
+        }
+
         let prompt = if self.editing {
             format!("› {}", self.input.value())
         } else {
@@ -393,7 +556,7 @@ impl DashboardApp {
                 .style(style)
                 .wrap(Wrap { trim: false })
                 .block(Block::default().borders(Borders::TOP)),
-            chunks[2],
+            chunks.last().copied().unwrap_or(area),
         );
     }
 }
@@ -453,7 +616,117 @@ mod tests {
             created_at: 1,
             goal: None,
             last_turn: None,
+            pinned: false,
+            archived: false,
         }
+    }
+
+    struct FakeBackend {
+        sessions: std::sync::Mutex<Vec<SessionSnapshot>>,
+    }
+
+    #[async_trait]
+    impl DashboardBackend for FakeBackend {
+        async fn list(&self) -> Result<Vec<SessionSnapshot>> {
+            Ok(self.sessions.lock().unwrap().clone())
+        }
+        async fn create(&self) -> Result<SessionSnapshot> {
+            Ok(snapshot(SessionStatus::Idle))
+        }
+        async fn enqueue(&self, _id: &str, _prompt: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn interrupt(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_goal(&self, _id: &str, _objective: &str, _max_rounds: usize) -> Result<()> {
+            Ok(())
+        }
+        async fn clear_goal(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+            if let Some(session) = self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|session| session.id == id)
+            {
+                session.pinned = pinned;
+            }
+            Ok(())
+        }
+        async fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+            if let Some(session) = self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|session| session.id == id)
+            {
+                session.archived = archived;
+            }
+            Ok(())
+        }
+        async fn rename(&self, id: &str, title: &str) -> Result<()> {
+            if let Some(session) = self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|session| session.id == id)
+            {
+                session.title = title.to_string();
+            }
+            Ok(())
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn dashboard_pins_renames_and_archives_sessions() {
+        let backend = FakeBackend {
+            sessions: std::sync::Mutex::new(vec![snapshot(SessionStatus::Idle)]),
+        };
+        let mut app = DashboardApp::new();
+        app.refresh(&backend).await;
+
+        app.handle_key(key(KeyCode::Char('p')), &backend)
+            .await
+            .unwrap();
+        assert!(app.sessions[0].pinned);
+
+        app.handle_key(key(KeyCode::Char('r')), &backend)
+            .await
+            .unwrap();
+        app.handle_key(key(KeyCode::Char('N')), &backend)
+            .await
+            .unwrap();
+        app.handle_key(key(KeyCode::Char('e')), &backend)
+            .await
+            .unwrap();
+        app.handle_key(key(KeyCode::Char('w')), &backend)
+            .await
+            .unwrap();
+        app.handle_key(key(KeyCode::Enter), &backend).await.unwrap();
+        assert!(app.sessions[0].title.ends_with("New"));
+
+        app.handle_key(key(KeyCode::Char('a')), &backend)
+            .await
+            .unwrap();
+        assert!(app.sessions.is_empty());
+        app.handle_key(key(KeyCode::Char('v')), &backend)
+            .await
+            .unwrap();
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].archived);
     }
 
     #[test]

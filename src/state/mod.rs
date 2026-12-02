@@ -40,6 +40,12 @@ impl SessionRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SessionFlags {
+    pub pinned: bool,
+    pub archived: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageSearchHit {
     pub session_id: String,
@@ -340,6 +346,53 @@ impl StateStore {
                 event.mode,
                 now_epoch(),
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_flags(&self, id: &str) -> Result<SessionFlags> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT pinned, archived FROM session_flags WHERE session_id=?1",
+                params![id],
+                |row| {
+                    Ok(SessionFlags {
+                        pinned: row.get::<_, i64>(0)? != 0,
+                        archived: row.get::<_, i64>(1)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map(|flags| flags.unwrap_or_default())
+            .context("session flags")
+    }
+
+    pub fn set_session_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO session_flags (session_id, pinned) VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET pinned=excluded.pinned",
+            params![id, pinned as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_archived(&self, id: &str, archived: bool) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO session_flags (session_id, archived) VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET archived=excluded.archived",
+            params![id, archived as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_title(&self, id: &str, title: &str) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE sessions SET title=?2, updated_at=?3 WHERE id=?1",
+            params![id, title, now_epoch()],
         )?;
         Ok(())
     }
@@ -1375,6 +1428,19 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         )?;
         debug!(version = 10, "applied state database migration");
     }
+    if version < 11 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS session_flags (
+                session_id TEXT PRIMARY KEY,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 11;
+            "#,
+        )?;
+        debug!(version = 11, "applied state database migration");
+    }
     Ok(())
 }
 
@@ -1592,6 +1658,22 @@ mod tests {
         );
         let two = store.list_sessions_for_cwd("/project/two").unwrap();
         assert_eq!(two[0].status, SESSION_ACTIVE);
+    }
+
+    #[test]
+    fn session_flags_pin_archive_and_title_round_trip() {
+        let (store, _dir) = store();
+        store
+            .insert_session(&session_record("a", SESSION_IDLE))
+            .unwrap();
+        assert!(!store.session_flags("a").unwrap().pinned);
+        store.set_session_pinned("a", true).unwrap();
+        store.set_session_archived("a", true).unwrap();
+        store.set_session_title("a", "Renamed").unwrap();
+        let flags = store.session_flags("a").unwrap();
+        assert!(flags.pinned);
+        assert!(flags.archived);
+        assert_eq!(store.get_session("a").unwrap().unwrap().title, "Renamed");
     }
 
     #[test]

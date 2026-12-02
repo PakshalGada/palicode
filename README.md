@@ -33,6 +33,9 @@ binary.
   bash-language-server, yaml-language-server, or vscode-json-language-server.
 - **Worktree apply**: kept subagent worktrees can be inspected, applied with
   `git apply --3way`, or removed from the CLI.
+- **Dashboard actions**: pin (`p`), rename (`r`), archive (`a`), show archived
+  (`v`), and a task/detail pane (`t`); state persists in SQLite and is exposed
+  through the HTTP API for remote dashboards.
 - **Plugin API v2**: manifests carry `api_version`, `version`, `engines`, and
   capability permissions; install records track checksums and enabled state;
   `plugin validate/test/enable/disable` are available; sidecars can call host

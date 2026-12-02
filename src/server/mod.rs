@@ -10,6 +10,9 @@
 //! - `POST /v1/sessions/:id/interrupt`
 //! - `POST /v1/sessions/:id/goal`              `{objective, max_rounds?}`
 //! - `DELETE /v1/sessions/:id/goal`
+//! - `POST /v1/sessions/:id/pin`               `{pinned}`
+//! - `POST /v1/sessions/:id/archive`           `{archived}`
+//! - `POST /v1/sessions/:id/rename`            `{title}`
 //! - `GET  /v1/sessions/:id/events`            Server-Sent Events
 //! - `GET  /v1/events`                         all-session Server-Sent Events
 //! - `DELETE /v1/sessions/:id`
@@ -122,6 +125,9 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/v1/sessions/{id}/interrupt", post(interrupt_session))
         .route("/v1/sessions/{id}/agent", post(set_agent))
         .route("/v1/sessions/{id}/goal", post(set_goal).delete(clear_goal))
+        .route("/v1/sessions/{id}/pin", post(set_pinned))
+        .route("/v1/sessions/{id}/archive", post(set_archived))
+        .route("/v1/sessions/{id}/rename", post(rename_session))
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/events", get(all_events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
@@ -402,6 +408,75 @@ async fn clear_goal(
     state
         .manager
         .clear_goal(&id)
+        .await
+        .map_err(ApiError::from)?;
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+#[derive(Debug, Deserialize)]
+struct PinRequest {
+    pinned: bool,
+}
+
+async fn set_pinned(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<PinRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .manager
+        .set_pinned(&id, body.pinned)
+        .await
+        .map_err(ApiError::from)?;
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveRequest {
+    archived: bool,
+}
+
+async fn set_archived(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ArchiveRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .manager
+        .set_archived(&id, body.archived)
+        .await
+        .map_err(ApiError::from)?;
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameRequest {
+    title: String,
+}
+
+async fn rename_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .manager
+        .rename(&id, &body.title)
         .await
         .map_err(ApiError::from)?;
     let snapshot = state

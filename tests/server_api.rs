@@ -177,6 +177,42 @@ async fn multi_session_queue_goals_and_browser_dashboard() {
     let listed = wait_for_sessions(&base, &client, &ids).await;
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
 
+    let pinned = client
+        .post(format!("{base}/v1/sessions/{}/pin", ids[0]))
+        .bearer_auth("test-token")
+        .json(&json!({"pinned": true}))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(pinned["pinned"], true);
+
+    let archived = client
+        .post(format!("{base}/v1/sessions/{}/archive", ids[1]))
+        .bearer_auth("test-token")
+        .json(&json!({"archived": true}))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(archived["archived"], true);
+
+    let renamed = client
+        .post(format!("{base}/v1/sessions/{}/rename", ids[0]))
+        .bearer_auth("test-token")
+        .json(&json!({"title": "Renamed session"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(renamed["title"], "Renamed session");
+
     let goal = client
         .post(format!("{base}/v1/sessions/{}/goal", ids[0]))
         .bearer_auth("test-token")

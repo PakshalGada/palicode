@@ -133,6 +133,36 @@ impl RemoteClient {
         decode(response).await
     }
 
+    pub async fn set_pinned(&self, id: &str, pinned: bool) -> Result<Value> {
+        let response = self
+            .request(reqwest::Method::POST, &format!("/v1/sessions/{id}/pin"))
+            .json(&serde_json::json!({ "pinned": pinned }))
+            .send()
+            .await
+            .context("remote pin request failed")?;
+        decode(response).await
+    }
+
+    pub async fn set_archived(&self, id: &str, archived: bool) -> Result<Value> {
+        let response = self
+            .request(reqwest::Method::POST, &format!("/v1/sessions/{id}/archive"))
+            .json(&serde_json::json!({ "archived": archived }))
+            .send()
+            .await
+            .context("remote archive request failed")?;
+        decode(response).await
+    }
+
+    pub async fn rename(&self, id: &str, title: &str) -> Result<Value> {
+        let response = self
+            .request(reqwest::Method::POST, &format!("/v1/sessions/{id}/rename"))
+            .json(&serde_json::json!({ "title": title }))
+            .send()
+            .await
+            .context("remote rename request failed")?;
+        decode(response).await
+    }
+
     pub async fn delete(&self, id: &str) -> Result<Value> {
         let response = self
             .request(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"))

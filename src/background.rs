@@ -113,6 +113,10 @@ pub struct SessionSnapshot {
     pub created_at: i64,
     pub goal: Option<GoalSnapshot>,
     pub last_turn: Option<TurnSnapshot>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -152,10 +156,16 @@ pub struct ManagedSession {
     shared: Arc<SessionShared>,
     interrupt: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<SessionCommand>,
+    store: Option<StateStore>,
 }
 
 impl ManagedSession {
     async fn snapshot(&self) -> SessionSnapshot {
+        let flags = self
+            .store
+            .as_ref()
+            .and_then(|store| store.session_flags(&self.id).ok())
+            .unwrap_or_default();
         SessionSnapshot {
             id: self.id.clone(),
             title: self.shared.title.read().await.clone(),
@@ -176,6 +186,8 @@ impl ManagedSession {
                 .as_ref()
                 .map(GoalState::snapshot),
             last_turn: self.shared.last_turn.read().await.clone(),
+            pinned: flags.pinned,
+            archived: flags.archived,
         }
     }
 }
@@ -245,7 +257,12 @@ impl SessionManager {
         for session in sessions.values() {
             snapshots.push(session.snapshot().await);
         }
-        snapshots.sort_by_key(|session| session.created_at);
+        snapshots.sort_by(|left, right| {
+            right
+                .pinned
+                .cmp(&left.pinned)
+                .then(left.created_at.cmp(&right.created_at))
+        });
         snapshots
     }
 
@@ -396,6 +413,7 @@ impl SessionManager {
             shared: Arc::clone(&shared),
             interrupt: Arc::clone(&interrupt),
             tx,
+            store: self.store.clone(),
         });
         self.sessions
             .write()
@@ -511,6 +529,47 @@ impl SessionManager {
              GOAL_COMPLETE on its own line and summarize the evidence."
         );
         self.enqueue(id, prompt).await
+    }
+
+    pub async fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let store = self
+            .store
+            .as_ref()
+            .context("durable state is unavailable")?;
+        store.set_session_pinned(id, pinned)?;
+        let _ = self.events.send(SessionEvent::Changed(id.to_string()));
+        Ok(())
+    }
+
+    pub async fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        let store = self
+            .store
+            .as_ref()
+            .context("durable state is unavailable")?;
+        store.set_session_archived(id, archived)?;
+        let _ = self.events.send(SessionEvent::Changed(id.to_string()));
+        Ok(())
+    }
+
+    pub async fn rename(&self, id: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            bail!("session title must not be empty");
+        }
+        let session = self
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .with_context(|| format!("unknown session '{id}'"))?;
+        *session.shared.title.write().await = title.to_string();
+        if let Some(store) = &self.store {
+            let turns = session.shared.turns.load(Ordering::Relaxed);
+            store.update_session_meta(id, title, turns)?;
+        }
+        let _ = self.events.send(SessionEvent::Changed(id.to_string()));
+        Ok(())
     }
 
     pub async fn clear_goal(&self, id: &str) -> Result<()> {

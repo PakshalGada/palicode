@@ -21,6 +21,9 @@
 - **Hooks v2:** command and HTTP hooks, `PostToolUseFailure`,
   `PermissionDenied`, `PostCompact`, worktree/file events, `updated_input`,
   `additional_context`, `replace_output`, and `fail_closed`.
+- **Dashboard/session UX:** pin, rename, archive, archived filter, persisted
+  session flags, task/detail pane, and remote HTTP endpoints for all three
+  actions.
 - **Plugin API v2:** `api_version = 2` manifests with version/engines/
   permissions, checksum and enabled state in install records,
   `plugin validate|test|enable|disable`, and a bidirectional host dispatcher for
