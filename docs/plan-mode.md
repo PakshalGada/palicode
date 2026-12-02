@@ -8,7 +8,8 @@ files. It may only write `.palicode/PLAN.md`.
 1. Switch to Plan with `Shift+Tab`, `Ctrl+P`, `/mode plan`, or `--agent plan`.
 2. Ask for a plan. The agent writes `.palicode/PLAN.md`.
 3. The agent calls `submit_plan`. The turn stops and the review overlay opens.
-4. Press `a` to approve or `r` to request changes. `↑`/`↓` scroll, `q` closes.
+4. Press `a` to approve or `r` to request changes. Press `c` to add a line
+   comment before requesting changes. `↑`/`↓` scroll, `q` closes.
 5. Approval switches to the build agent, keeps the conversation, and adds an
    implementation instruction to the next turn.
 

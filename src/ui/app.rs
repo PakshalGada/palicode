@@ -371,6 +371,9 @@ enum Overlay {
     PlanReview {
         path: String,
         content: String,
+        comments: Vec<String>,
+        input: TextInput,
+        commenting: bool,
         scroll: u16,
     },
 }
@@ -1753,6 +1756,7 @@ impl App {
         let mut delete_target: Option<String> = None;
         let mut approve_plan = false;
         let mut request_plan_changes = false;
+        let mut plan_comments = String::new();
 
         match &mut overlay {
             Overlay::Help { scroll } => match key.code {
@@ -1991,25 +1995,65 @@ impl App {
                     _ => {}
                 }
             }
-            Overlay::PlanReview { scroll, .. } => match key.code {
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    approve_plan = true;
-                    close = true;
+            Overlay::PlanReview {
+                scroll,
+                comments,
+                input,
+                commenting,
+                ..
+            } => {
+                if *commenting {
+                    match key.code {
+                        KeyCode::Enter => {
+                            let comment = input.value().trim().to_string();
+                            if !comment.is_empty() {
+                                comments.push(comment);
+                            }
+                            input.clear();
+                            *commenting = false;
+                        }
+                        KeyCode::Esc => {
+                            input.clear();
+                            *commenting = false;
+                        }
+                        KeyCode::Backspace => input.backspace(),
+                        KeyCode::Delete => input.delete(),
+                        KeyCode::Left => input.left(),
+                        KeyCode::Right => input.right(),
+                        KeyCode::Home => input.home(),
+                        KeyCode::End => input.end(),
+                        KeyCode::Char(ch)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            input.insert(ch);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Char('a') | KeyCode::Char('A') => {
+                            approve_plan = true;
+                            close = true;
+                        }
+                        KeyCode::Char('r')
+                        | KeyCode::Char('R')
+                        | KeyCode::Char('s')
+                        | KeyCode::Char('S') => {
+                            request_plan_changes = true;
+                            plan_comments = comments.join("\n");
+                            close = true;
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') => *commenting = true,
+                        KeyCode::Char('q') | KeyCode::Esc => close = true,
+                        KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                        KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                        KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                        _ => {}
+                    }
                 }
-                KeyCode::Char('r')
-                | KeyCode::Char('R')
-                | KeyCode::Char('s')
-                | KeyCode::Char('S') => {
-                    request_plan_changes = true;
-                    close = true;
-                }
-                KeyCode::Char('q') | KeyCode::Esc => close = true,
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
-                _ => {}
-            },
+            }
             Overlay::Models(picker) => {
                 let models = filtered_models(picker);
                 match key.code {
@@ -2165,9 +2209,12 @@ impl App {
             );
         }
         if request_plan_changes {
-            self.send(AgentCommand::RequestPlanChanges(
-                "Please revise the plan and resubmit it for review.".to_string(),
-            ));
+            let comments = if plan_comments.trim().is_empty() {
+                "Please revise the plan and resubmit it for review.".to_string()
+            } else {
+                plan_comments
+            };
+            self.send(AgentCommand::RequestPlanChanges(comments));
             self.notify("Requested plan changes", self.theme.palette.warning);
         }
         if let Some(action) = action {
@@ -4013,6 +4060,9 @@ impl App {
                 self.overlay = Some(Overlay::PlanReview {
                     path,
                     content,
+                    comments: Vec::new(),
+                    input: TextInput::default(),
+                    commenting: false,
                     scroll: 0,
                 });
                 self.status_text = "plan review".to_string();
@@ -4289,8 +4339,19 @@ impl App {
                 Overlay::PlanReview {
                     path,
                     content,
+                    comments,
+                    input,
+                    commenting,
                     scroll,
-                } => self.render_plan_review(frame, path, content, *scroll),
+                } => self.render_plan_review(
+                    frame,
+                    path,
+                    content,
+                    comments,
+                    input,
+                    *commenting,
+                    *scroll,
+                ),
             }
         }
         self.overlay = overlay;
@@ -5607,16 +5668,35 @@ impl App {
         frame.render_widget(paragraph, inner);
     }
 
-    fn render_plan_review(&self, frame: &mut Frame, path: &str, content: &str, scroll: u16) {
+    #[allow(clippy::too_many_arguments)]
+    fn render_plan_review(
+        &self,
+        frame: &mut Frame,
+        path: &str,
+        content: &str,
+        comments: &[String],
+        input: &TextInput,
+        commenting: bool,
+        scroll: u16,
+    ) {
         let popup = popup_rect(frame.area(), 85, 85);
         let inner = popup_block(frame, popup, "Plan review", &self.theme);
         let mut text = String::new();
         text.push_str(&format!("{path}\n\n"));
         text.push_str(content.trim());
+        if !comments.is_empty() {
+            text.push_str("\n\nComments:\n");
+            for (index, comment) in comments.iter().enumerate() {
+                text.push_str(&format!("  {}. {}\n", index + 1, comment));
+            }
+        }
         text.push_str(
             "\n\n────────────────────────────────────────────────────────────\n\
-             a approve · r request changes · ↑/↓ scroll · q close\n",
+             a approve · r request changes · c comment · ↑/↓ scroll · q close\n",
         );
+        if commenting {
+            text.push_str(&format!("\nComment: {}", input.value()));
+        }
         let paragraph = Paragraph::new(text)
             .style(self.theme.text())
             .scroll((scroll, 0))
