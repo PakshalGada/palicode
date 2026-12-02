@@ -27,6 +27,18 @@ pub trait DashboardBackend: Send + Sync {
     async fn set_goal(&self, id: &str, objective: &str, max_rounds: usize) -> Result<()>;
     async fn clear_goal(&self, id: &str) -> Result<()>;
 
+    async fn pause_goal(&self, _id: &str) -> Result<()> {
+        anyhow::bail!("this dashboard backend does not support pausing goals")
+    }
+
+    async fn resume_goal(&self, _id: &str) -> Result<()> {
+        anyhow::bail!("this dashboard backend does not support resuming goals")
+    }
+
+    async fn stop_goal(&self, _id: &str) -> Result<()> {
+        anyhow::bail!("this dashboard backend does not support stopping goals")
+    }
+
     async fn set_pinned(&self, _id: &str, _pinned: bool) -> Result<()> {
         anyhow::bail!("this dashboard backend does not support pinning")
     }
@@ -68,6 +80,18 @@ impl DashboardBackend for SessionManager {
 
     async fn clear_goal(&self, id: &str) -> Result<()> {
         self.clear_goal(id).await
+    }
+
+    async fn pause_goal(&self, id: &str) -> Result<()> {
+        SessionManager::pause_goal(self, id).await
+    }
+
+    async fn resume_goal(&self, id: &str) -> Result<()> {
+        SessionManager::resume_goal(self, id).await
+    }
+
+    async fn stop_goal(&self, id: &str) -> Result<()> {
+        SessionManager::stop_goal(self, id).await
     }
 
     async fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
@@ -113,6 +137,18 @@ impl DashboardBackend for RemoteClient {
         self.clear_goal(id).await.map(|_| ())
     }
 
+    async fn pause_goal(&self, id: &str) -> Result<()> {
+        RemoteClient::pause_goal(self, id).await.map(|_| ())
+    }
+
+    async fn resume_goal(&self, id: &str) -> Result<()> {
+        RemoteClient::resume_goal(self, id).await.map(|_| ())
+    }
+
+    async fn stop_goal(&self, id: &str) -> Result<()> {
+        RemoteClient::stop_goal(self, id).await.map(|_| ())
+    }
+
     async fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
         RemoteClient::set_pinned(self, id, pinned).await.map(|_| ())
     }
@@ -151,7 +187,7 @@ impl Default for DashboardApp {
             renaming: false,
             show_archived: false,
             show_tasks: true,
-            status: "j/k select · enter/i prompt · p pin · r rename · a archive · v archived · t tasks · g goal · n new · x interrupt · d remove · q quit"
+            status: "j/k select · enter/i prompt · p pin · r rename · a archive · v archived · t tasks · g goal · z pause · u resume · s stop · n new · x interrupt · d remove · q quit"
                 .to_string(),
         }
     }
@@ -281,6 +317,30 @@ impl DashboardApp {
                 if let Some(id) = self.selected_id() {
                     match backend.clear_goal(&id).await {
                         Ok(()) => self.status = "goal cleared".to_string(),
+                        Err(err) => self.status = format!("{err:#}"),
+                    }
+                }
+            }
+            KeyCode::Char('z') => {
+                if let Some(id) = self.selected_id() {
+                    match backend.pause_goal(&id).await {
+                        Ok(()) => self.status = "goal paused".to_string(),
+                        Err(err) => self.status = format!("{err:#}"),
+                    }
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(id) = self.selected_id() {
+                    match backend.resume_goal(&id).await {
+                        Ok(()) => self.status = "goal resumed".to_string(),
+                        Err(err) => self.status = format!("{err:#}"),
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(id) = self.selected_id() {
+                    match backend.stop_goal(&id).await {
+                        Ok(()) => self.status = "goal stopped".to_string(),
                         Err(err) => self.status = format!("{err:#}"),
                     }
                 }

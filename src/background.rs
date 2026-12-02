@@ -572,6 +572,65 @@ impl SessionManager {
         Ok(())
     }
 
+    pub async fn pause_goal(&self, id: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .with_context(|| format!("unknown session '{id}'"))?;
+        if let Some(goal) = session.shared.goal.write().await.as_mut()
+            && goal.status == GoalStatus::Active
+        {
+            goal.status = GoalStatus::Paused;
+            *session.shared.last_activity.write().await = "goal paused".to_string();
+        }
+        let _ = self.events.send(SessionEvent::Changed(id.to_string()));
+        Ok(())
+    }
+
+    pub async fn resume_goal(&self, id: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .with_context(|| format!("unknown session '{id}'"))?;
+        let objective = {
+            let mut guard = session.shared.goal.write().await;
+            let goal = guard.as_mut().context("session has no goal")?;
+            if goal.status != GoalStatus::Paused {
+                bail!("goal is not paused");
+            }
+            goal.status = GoalStatus::Active;
+            goal.objective.clone()
+        };
+        self.enqueue(
+            id,
+            format!(
+                "Resume the goal: {objective}\n\nTake the next verifiable step and report evidence."
+            ),
+        )
+        .await
+    }
+
+    pub async fn stop_goal(&self, id: &str) -> Result<()> {
+        let _ = self.interrupt(id).await;
+        let session = self
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .with_context(|| format!("unknown session '{id}'"))?;
+        *session.shared.goal.write().await = None;
+        *session.shared.last_activity.write().await = "goal stopped".to_string();
+        let _ = self.events.send(SessionEvent::Changed(id.to_string()));
+        Ok(())
+    }
+
     pub async fn clear_goal(&self, id: &str) -> Result<()> {
         let session = self
             .sessions
@@ -1038,6 +1097,89 @@ mod tests {
         let snapshot = wait_for_goal(&manager, &session.id, GoalStatus::Complete).await;
         assert_eq!(snapshot.turns, 1);
         assert_eq!(snapshot.goal.as_ref().unwrap().rounds, 1);
+    }
+
+    struct SlowEchoProvider;
+
+    #[async_trait]
+    impl Provider for SlowEchoProvider {
+        fn name(&self) -> &str {
+            "slow-echo"
+        }
+        fn base_url(&self) -> &str {
+            "http://localhost"
+        }
+        async fn chat_stream(&self, request: ChatRequest) -> Result<ProviderStream> {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let prompt = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == crate::provider::types::Role::User)
+                .and_then(|message| message.content.as_deref())
+                .unwrap_or("");
+            let response = ChatResponse {
+                content: format!("reply: {prompt}"),
+                ..ChatResponse::default()
+            };
+            let (tx, stream) = ProviderStream::channel(4);
+            tx.send(Ok(StreamEvent::Finished(response))).await.unwrap();
+            drop(tx);
+            Ok(stream)
+        }
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(vec!["slow-echo".to_string()])
+        }
+    }
+
+    #[tokio::test]
+    async fn goals_can_be_paused_resumed_and_stopped() {
+        let dir = tempdir().unwrap();
+        let config = Config {
+            general: crate::config::GeneralConfig {
+                approval_mode: ApprovalMode::FullAuto,
+                ..crate::config::GeneralConfig::default()
+            },
+            ..Config::default()
+        };
+        let ctx = ToolContext::from_config(dir.path(), &config.tools).unwrap();
+        let manager = SessionManager::new(
+            config,
+            ctx,
+            Arc::new(SlowEchoProvider),
+            "slow-echo".to_string(),
+            None,
+        );
+        let session = manager
+            .create_session(NewSessionOptions {
+                cwd: Some(dir.path().to_path_buf()),
+                ..NewSessionOptions::default()
+            })
+            .await
+            .unwrap();
+        manager
+            .set_goal(&session.id, "keep going", 100)
+            .await
+            .unwrap();
+        manager
+            .wait_for_turn(&session.id, 0, Duration::from_secs(2))
+            .await
+            .unwrap();
+        manager.pause_goal(&session.id).await.unwrap();
+        let paused = manager.get(&session.id).await.unwrap();
+        assert_eq!(
+            paused.goal.as_ref().map(|goal| goal.status),
+            Some(GoalStatus::Paused)
+        );
+        manager.resume_goal(&session.id).await.unwrap();
+        let resumed = manager.get(&session.id).await.unwrap();
+        assert_eq!(
+            resumed.goal.as_ref().map(|goal| goal.status),
+            Some(GoalStatus::Active)
+        );
+        manager.stop_goal(&session.id).await.unwrap();
+        let stopped = manager.get(&session.id).await.unwrap();
+        assert!(stopped.goal.is_none());
     }
 
     #[cfg(unix)]

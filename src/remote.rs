@@ -124,6 +124,42 @@ impl RemoteClient {
         decode(response).await
     }
 
+    pub async fn pause_goal(&self, id: &str) -> Result<Value> {
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{id}/goal/pause"),
+            )
+            .send()
+            .await
+            .context("remote pause goal request failed")?;
+        decode(response).await
+    }
+
+    pub async fn resume_goal(&self, id: &str) -> Result<Value> {
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{id}/goal/resume"),
+            )
+            .send()
+            .await
+            .context("remote resume goal request failed")?;
+        decode(response).await
+    }
+
+    pub async fn stop_goal(&self, id: &str) -> Result<Value> {
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{id}/goal/stop"),
+            )
+            .send()
+            .await
+            .context("remote stop goal request failed")?;
+        decode(response).await
+    }
+
     pub async fn clear_goal(&self, id: &str) -> Result<Value> {
         let response = self
             .request(reqwest::Method::DELETE, &format!("/v1/sessions/{id}/goal"))

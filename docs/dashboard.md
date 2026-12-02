@@ -10,6 +10,9 @@
 | `j`/`k` | select |
 | `Enter`/`i` | queue a prompt |
 | `g` | start a goal |
+| `z` | pause the goal |
+| `u` | resume the goal |
+| `s` | stop the goal |
 | `c` | clear the goal |
 | `p` | pin/unpin |
 | `r` | rename (prefilled; Enter saves) |
@@ -25,6 +28,13 @@
 Pinned sessions sort first. Archived sessions are hidden unless `v` is active.
 The task pane shows the selected session's agent, model, queue, turns, goal,
 last turn steps/tool calls/cost, and cwd.
+
+## TUI tasks pane
+
+`/tasks` opens the grouped task pane: subagents, background processes/monitors,
+and active workflows. `p` pauses/resumes a workflow, `x` stops a workflow or
+background process, `j`/`k` select, and `q` closes. Active workflow controls are
+also available through the workflow registry API.
 
 ## Persistence
 

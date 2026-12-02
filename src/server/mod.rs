@@ -125,6 +125,9 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/v1/sessions/{id}/interrupt", post(interrupt_session))
         .route("/v1/sessions/{id}/agent", post(set_agent))
         .route("/v1/sessions/{id}/goal", post(set_goal).delete(clear_goal))
+        .route("/v1/sessions/{id}/goal/pause", post(pause_goal))
+        .route("/v1/sessions/{id}/goal/resume", post(resume_goal))
+        .route("/v1/sessions/{id}/goal/stop", post(stop_goal))
         .route("/v1/sessions/{id}/pin", post(set_pinned))
         .route("/v1/sessions/{id}/archive", post(set_archived))
         .route("/v1/sessions/{id}/rename", post(rename_session))
@@ -410,6 +413,53 @@ async fn clear_goal(
         .clear_goal(&id)
         .await
         .map_err(ApiError::from)?;
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+async fn pause_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .manager
+        .pause_goal(&id)
+        .await
+        .map_err(ApiError::from)?;
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+async fn resume_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .manager
+        .resume_goal(&id)
+        .await
+        .map_err(ApiError::from)?;
+    let snapshot = state
+        .manager
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("unknown session"))?;
+    Ok(Json(session_json(&snapshot)))
+}
+
+async fn stop_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state.manager.stop_goal(&id).await.map_err(ApiError::from)?;
     let snapshot = state
         .manager
         .get(&id)

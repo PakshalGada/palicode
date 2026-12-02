@@ -41,6 +41,9 @@ binary.
   `git_status`, `git_diff`); 200k operations, 5s, and 64 KB limits.
 - **Optional OTel**: opt-in OTLP/HTTP metrics and logs with
   session/model/tool attributes and off-by-default content gates.
+- **Workflow controls and tasks pane**: pause/resume/stop active workflows,
+  dashboard goal pause/resume/stop, and a `/tasks` pane grouping subagents,
+  background processes, monitors, and workflows.
 - **Workflow budgets/phases**: `agent_budget`, `max_parallel`, per-step
   `phase`; phase-ordered execution, budget enforcement, persisted run reports,
   and a TUI `/workflows` run view.

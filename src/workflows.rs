@@ -29,7 +29,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Workflow {
@@ -73,6 +74,89 @@ pub struct WorkflowStep {
     /// Optional phase label. Phases run in first-appearance order.
     #[serde(default)]
     pub phase: String,
+}
+
+#[derive(Debug, Default)]
+pub struct WorkflowControl {
+    paused: AtomicBool,
+    stopped: AtomicBool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWorkflow {
+    pub id: String,
+    pub name: String,
+    pub paused: bool,
+    pub stopped: bool,
+}
+
+type WorkflowRegistry = Mutex<BTreeMap<String, (String, Arc<WorkflowControl>)>>;
+
+fn active_registry() -> &'static WorkflowRegistry {
+    static REGISTRY: OnceLock<WorkflowRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn active_workflows() -> Vec<ActiveWorkflow> {
+    active_registry()
+        .lock()
+        .map(|registry| {
+            registry
+                .iter()
+                .map(|(id, (name, control))| ActiveWorkflow {
+                    id: id.clone(),
+                    name: name.clone(),
+                    paused: control.paused.load(Ordering::SeqCst),
+                    stopped: control.stopped.load(Ordering::SeqCst),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn pause_workflow(id: &str) -> bool {
+    set_paused(id, true)
+}
+
+pub fn resume_workflow(id: &str) -> bool {
+    set_paused(id, false)
+}
+
+fn set_paused(id: &str, paused: bool) -> bool {
+    active_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(id).map(|(_, control)| control.clone()))
+        .map(|control| {
+            control.paused.store(paused, Ordering::SeqCst);
+            true
+        })
+        .unwrap_or(false)
+}
+
+pub fn stop_workflow(id: &str) -> bool {
+    active_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(id).map(|(_, control)| control.clone()))
+        .map(|control| {
+            control.stopped.store(true, Ordering::SeqCst);
+            control.paused.store(false, Ordering::SeqCst);
+            true
+        })
+        .unwrap_or(false)
+}
+
+struct ControlGuard {
+    id: String,
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = active_registry().lock() {
+            registry.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -296,6 +380,14 @@ pub async fn run_with_store(
 
     let run_id = uuid::Uuid::new_v4().to_string();
     let started_at = crate::state::now_epoch();
+    let control = Arc::new(WorkflowControl::default());
+    if let Ok(mut registry) = active_registry().lock() {
+        registry.insert(
+            run_id.clone(),
+            (workflow.name.clone(), Arc::clone(&control)),
+        );
+    }
+    let _control_guard = ControlGuard { id: run_id.clone() };
     let phase_order = phase_order(&workflow);
     let step_order: BTreeMap<&str, usize> = workflow
         .steps
@@ -314,6 +406,32 @@ pub async fn run_with_store(
     let mut status = "running";
 
     loop {
+        if control.stopped.load(Ordering::SeqCst) {
+            status = "stopped";
+            skip_pending(&workflow, &mut statuses, &mut reports, "workflow stopped");
+            break;
+        }
+        if control.paused.load(Ordering::SeqCst) {
+            status = "paused";
+            let snapshot = build_report(
+                &workflow,
+                &run_id,
+                status,
+                &phase_order,
+                agents_started,
+                &reports,
+            );
+            persist_run(&store, &snapshot, started_at);
+            while control.paused.load(Ordering::SeqCst) && !control.stopped.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if control.stopped.load(Ordering::SeqCst) {
+                status = "stopped";
+                skip_pending(&workflow, &mut statuses, &mut reports, "workflow stopped");
+                break;
+            }
+            status = "running";
+        }
         let ready: Vec<WorkflowStep> = workflow
             .steps
             .iter()
@@ -515,6 +633,31 @@ pub async fn run_with_store(
     };
     persist_run(&store, &report, started_at);
     Ok(report)
+}
+
+fn skip_pending(
+    workflow: &Workflow,
+    statuses: &mut BTreeMap<String, StepStatus>,
+    reports: &mut BTreeMap<String, StepReport>,
+    reason: &str,
+) {
+    for step in &workflow.steps {
+        if statuses.get(&step.name).copied() == Some(StepStatus::Pending) {
+            statuses.insert(step.name.clone(), StepStatus::Skipped);
+            reports.insert(
+                step.name.clone(),
+                StepReport {
+                    name: step.name.clone(),
+                    phase: phase_name(step),
+                    status: StepStatus::Skipped,
+                    summary: String::new(),
+                    error: Some(reason.to_string()),
+                    steps: 0,
+                    tool_calls: 0,
+                },
+            );
+        }
+    }
 }
 
 fn build_report(
@@ -895,6 +1038,76 @@ mod tests {
             max_active.load(std::sync::atomic::Ordering::SeqCst) <= 2,
             "max concurrency exceeded: {}",
             max_active.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_can_be_paused_resumed_and_stopped() {
+        let dir = tempdir().unwrap();
+        let workflow = Workflow {
+            name: "control-test".to_string(),
+            description: String::new(),
+            agent_budget: 8,
+            max_parallel: 1,
+            steps: (1..=4)
+                .map(|index| WorkflowStep {
+                    name: format!("step-{index}"),
+                    description: String::new(),
+                    prompt: format!("work {index}"),
+                    depends_on: Vec::new(),
+                    agent: None,
+                    model: None,
+                    tools: Vec::new(),
+                    worktree: false,
+                    phase: "build".to_string(),
+                })
+                .collect(),
+        };
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handle = tokio::spawn(run(
+            workflow,
+            Arc::new(SlowProvider { active, max_active }),
+            "slow".to_string(),
+            None,
+            Config::default(),
+            ctx(dir.path()),
+        ));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let id = loop {
+            if let Some(active) = active_workflows()
+                .into_iter()
+                .find(|run| run.name == "control-test")
+            {
+                break active.id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "workflow did not register"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(pause_workflow(&id));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            active_workflows()
+                .into_iter()
+                .find(|run| run.id == id)
+                .is_some_and(|run| run.paused)
+        );
+        assert!(resume_workflow(&id));
+        assert!(stop_workflow(&id));
+        let report = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("workflow did not stop")
+            .expect("workflow task panicked")
+            .expect("workflow failed");
+        assert_eq!(report.status, "stopped");
+        assert!(
+            report
+                .steps
+                .iter()
+                .any(|step| step.status == StepStatus::Skipped)
         );
     }
 

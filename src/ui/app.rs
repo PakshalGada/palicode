@@ -386,6 +386,23 @@ enum Overlay {
         report: String,
         scroll: u16,
     },
+    Tasks {
+        selected: usize,
+        scroll: u16,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum TaskAction {
+    Process(String),
+    Workflow(String),
+}
+
+#[derive(Debug, Clone)]
+struct TaskItem {
+    group: &'static str,
+    label: String,
+    action: Option<TaskAction>,
 }
 
 struct Toast {
@@ -835,10 +852,15 @@ impl App {
             Some(Overlay::WorkflowRuns { runs, .. }) => runs.len(),
             _ => 0,
         };
+        let tasks_len = match &self.overlay {
+            Some(Overlay::Tasks { .. }) => self.task_items().len(),
+            _ => 0,
+        };
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         match overlay {
+            Overlay::Tasks { selected, .. } => step(selected, tasks_len, delta),
             Overlay::WorkflowRuns { selected, .. } => step(selected, workflow_len, delta),
             Overlay::Tools(state) => step(&mut state.selected, tools_len, delta),
             Overlay::Models(picker) => step(&mut picker.selected, models_len, delta),
@@ -986,7 +1008,8 @@ impl App {
             | Some(Overlay::Rail(_))
             | Some(Overlay::PlanReview { .. })
             | Some(Overlay::WorkflowRuns { .. })
-            | Some(Overlay::WorkflowReport { .. }) => {}
+            | Some(Overlay::WorkflowReport { .. })
+            | Some(Overlay::Tasks { .. }) => {}
             None => {
                 if self.focus == Focus::Chat && self.chat_insert {
                     if text.contains('\n') || text.len() > 500 {
@@ -1777,6 +1800,9 @@ impl App {
         let mut request_plan_changes = false;
         let mut plan_comments = String::new();
         let mut workflow_report: Option<(String, String)> = None;
+        let mut task_pause: Option<TaskAction> = None;
+        let mut task_stop: Option<TaskAction> = None;
+        let task_len = self.task_items().len();
 
         match &mut overlay {
             Overlay::Help { scroll } => match key.code {
@@ -2074,6 +2100,36 @@ impl App {
                     }
                 }
             }
+            Overlay::Tasks { selected, scroll } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if task_len > 0 {
+                        *selected = (*selected + 1).min(task_len - 1);
+                        *scroll = (*selected as u16).saturating_sub(8);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                    *scroll = (*selected as u16).saturating_sub(8);
+                }
+                KeyCode::Char('p') => {
+                    if let Some(item) = self.task_items().get(*selected)
+                        && let Some(action) = &item.action
+                    {
+                        task_pause = Some(action.clone());
+                    }
+                }
+                KeyCode::Char('x') => {
+                    if let Some(item) = self.task_items().get(*selected)
+                        && let Some(action) = &item.action
+                    {
+                        task_stop = Some(action.clone());
+                    }
+                }
+                KeyCode::Char('q') | KeyCode::Esc => close = true,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                _ => {}
+            },
             Overlay::WorkflowRuns {
                 runs,
                 selected,
@@ -2258,6 +2314,49 @@ impl App {
         }
         if let Some(id) = delete_target {
             self.delete_session(id);
+        }
+        if let Some(action) = task_pause {
+            match action {
+                TaskAction::Workflow(id) => {
+                    let paused = crate::workflows::active_workflows()
+                        .into_iter()
+                        .find(|run| run.id == id)
+                        .is_some_and(|run| run.paused);
+                    let changed = if paused {
+                        crate::workflows::resume_workflow(&id)
+                    } else {
+                        crate::workflows::pause_workflow(&id)
+                    };
+                    if changed {
+                        self.notify(
+                            if paused {
+                                "Workflow resumed"
+                            } else {
+                                "Workflow paused"
+                            },
+                            self.theme.palette.accent,
+                        );
+                    }
+                }
+                TaskAction::Process(_) => {
+                    self.notify(
+                        "Background processes can only be stopped",
+                        self.theme.palette.warning,
+                    );
+                }
+            }
+        }
+        if let Some(action) = task_stop {
+            match action {
+                TaskAction::Workflow(id) => {
+                    crate::workflows::stop_workflow(&id);
+                    self.notify("Workflow stop requested", self.theme.palette.warning);
+                }
+                TaskAction::Process(id) => match self.ctx.processes.stop(&id) {
+                    Ok(_) => self.notify("Process stopped", self.theme.palette.success),
+                    Err(err) => self.notify(format!("{err:#}"), self.theme.palette.error),
+                },
+            }
         }
         if approve_plan {
             self.send(AgentCommand::ApprovePlan);
@@ -2545,6 +2644,13 @@ impl App {
         }
         if value == "/workflows" || value == "/runs" {
             self.open_workflow_runs();
+            return;
+        }
+        if value == "/tasks" {
+            self.overlay = Some(Overlay::Tasks {
+                selected: 0,
+                scroll: 0,
+            });
             return;
         }
         if value == "/clear" {
@@ -3125,6 +3231,61 @@ impl App {
             Some(name) => self.send(AgentCommand::SetAgent(name)),
             None => self.notify("No primary agents", self.theme.palette.warning),
         }
+    }
+
+    fn task_items(&self) -> Vec<TaskItem> {
+        let mut items = Vec::new();
+        for entry in &self.agents.entries {
+            items.push(TaskItem {
+                group: "Subagents",
+                label: format!(
+                    "{:?} · {}{}",
+                    entry.state,
+                    entry.description,
+                    entry
+                        .message
+                        .as_deref()
+                        .map(|message| format!(" · {message}"))
+                        .unwrap_or_default()
+                ),
+                action: None,
+            });
+        }
+        for process in self.ctx.processes.list() {
+            items.push(TaskItem {
+                group: "Background / monitors",
+                label: format!(
+                    "{} · {}{}",
+                    process.status.label(),
+                    process.command,
+                    process
+                        .description
+                        .as_deref()
+                        .map(|description| format!(" · {description}"))
+                        .unwrap_or_default()
+                ),
+                action: Some(TaskAction::Process(process.id)),
+            });
+        }
+        for workflow in crate::workflows::active_workflows() {
+            items.push(TaskItem {
+                group: "Workflows",
+                label: format!(
+                    "{} · {}{}",
+                    workflow.name,
+                    if workflow.stopped {
+                        "stopped"
+                    } else if workflow.paused {
+                        "paused"
+                    } else {
+                        "running"
+                    },
+                    if workflow.paused { " · p resume" } else { "" }
+                ),
+                action: Some(TaskAction::Workflow(workflow.id)),
+            });
+        }
+        items
     }
 
     fn open_workflow_runs(&mut self) {
@@ -4451,6 +4612,7 @@ impl App {
                     report,
                     scroll,
                 } => self.render_info(frame, title, report, *scroll),
+                Overlay::Tasks { selected, scroll } => self.render_tasks(frame, *selected, *scroll),
             }
         }
         self.overlay = overlay;
@@ -5767,6 +5929,57 @@ impl App {
         frame.render_widget(paragraph, inner);
     }
 
+    fn render_tasks(&self, frame: &mut Frame, selected: usize, scroll: u16) {
+        let popup = popup_rect(frame.area(), 78, 78);
+        let inner = popup_block(frame, popup, "Tasks", &self.theme);
+        let items = self.task_items();
+        let mut lines = Vec::new();
+        let groups = ["Subagents", "Background / monitors", "Workflows"];
+        let mut item_index = 0usize;
+        for group in groups {
+            let group_items: Vec<(usize, &TaskItem)> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.group == group)
+                .collect();
+            lines.push(Line::from(Span::styled(
+                format!(" {group} ({})", group_items.len()),
+                Style::default()
+                    .fg(self.theme.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if group_items.is_empty() {
+                lines.push(Line::from(Span::styled("   (none)", self.theme.dim())));
+                continue;
+            }
+            for (_, item) in group_items {
+                let marker = if item_index == selected { "▶" } else { " " };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker} {}", item.label),
+                    if item_index == selected {
+                        Style::default()
+                            .bg(self.theme.palette.selection_bg)
+                            .fg(self.theme.palette.fg)
+                    } else {
+                        self.theme.text()
+                    },
+                )));
+                item_index += 1;
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " p pause/resume workflow · x stop workflow/process · j/k select · q close",
+            self.theme.faint(),
+        )));
+        frame.render_widget(
+            Paragraph::new(Text::from(lines))
+                .style(self.theme.text())
+                .scroll((scroll, 0)),
+            inner,
+        );
+    }
+
     fn render_workflow_runs(
         &self,
         frame: &mut Frame,
@@ -6888,6 +7101,29 @@ mod tests {
         // Existing pane tests exercise the classic three-column layout.
         app.config.tui.layout = crate::config::LayoutMode::Panes;
         (app, command_rx)
+    }
+
+    #[test]
+    fn tasks_pane_groups_subagents_processes_and_workflows() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.overlay = Some(Overlay::Tasks {
+            selected: 0,
+            scroll: 0,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Subagents"));
+        assert!(text.contains("Background / monitors"));
+        assert!(text.contains("Workflows"));
+        assert!(text.contains("pause/resume workflow"));
     }
 
     #[test]

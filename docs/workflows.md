@@ -36,6 +36,14 @@ depends_on = ["fix"]
 - Failed steps skip their dependents; independent branches continue.
 - A workflow exits non-zero unless every step completed.
 
+## Controls
+
+Active runs are registered in a process-local registry. `pause` stops launching
+new steps at the next boundary, `resume` continues, and `stop` marks remaining
+steps skipped with `workflow stopped`. The TUI `/tasks` pane exposes these as
+`p` and `x`; the persisted run status reflects `paused`, `stopped`, or
+`completed`.
+
 ## Run state
 
 Each run is stored in `workflow_runs` with status, agents started/budget, phase
