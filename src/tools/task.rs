@@ -127,12 +127,15 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Delegate a self-contained task to a subagent. By default the subagent is a read-only \
-         research agent that can read, search and inspect git but cannot modify the workspace. \
-         Pass `agent` to select a named definition from .palicode/agents with its own tools and \
-         policy, or set `worktree` to run a mutating agent in a throwaway git worktree. The \
-         subagent cannot see this conversation, so include every path, constraint and expected \
-         report format in `prompt`."
+        "Delegate a self-contained task to a subagent. Built-in agents: `explore` \
+         (read-only research; reports path:line findings) and `general` (full toolset; \
+         implements and verifies a task — delegating it counts as a mutating action). \
+         By default (no `agent`) the subagent is a read-only research agent that can \
+         read, search and inspect git but cannot modify the workspace. Pass `agent` to \
+         select a named definition from .palicode/agents with its own tools and policy, \
+         or set `worktree` to run a mutating agent in a throwaway git worktree. The \
+         subagent cannot see this conversation, so include every path, constraint and \
+         expected report format in `prompt`."
     }
 
     fn schema(&self) -> Value {

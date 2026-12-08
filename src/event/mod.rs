@@ -35,6 +35,14 @@ pub enum Event {
         lines: Vec<String>,
         path: Option<String>,
     },
+    /// One live progress line from a running subagent (tool call, tool
+    /// result, or status). Published while the child runs so a rail can show
+    /// current activity without waiting for the final transcript.
+    SubagentActivity {
+        id: Option<String>,
+        description: String,
+        line: String,
+    },
     Status(String),
     Error(String),
 }

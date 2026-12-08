@@ -33,6 +33,9 @@ pub struct OpenAiCompatible {
     /// OpenCode Go endpoint to retry when a Console/Zen key is rejected with
     /// "OpenCode Go covers only requests to the OpenCode Go provider".
     go_url: Option<String>,
+    /// Set after a Go retry succeeds so later requests skip the Console
+    /// endpoint that already rejected this key.
+    prefer_go: std::sync::atomic::AtomicBool,
     client: reqwest::Client,
 }
 
@@ -50,6 +53,7 @@ impl OpenAiCompatible {
             models_url: config.models_url(),
             stream_usage: config.stream_usage,
             session_id: format!("ses_{}", uuid::Uuid::new_v4().simple()),
+            prefer_go: std::sync::atomic::AtomicBool::new(false),
             client,
         })
     }
@@ -71,6 +75,17 @@ impl OpenAiCompatible {
         let mut attempt = 0usize;
         let mut target = url.to_string();
         let mut tried_fallback = false;
+
+        // After one successful Console -> Go retry, keep using the Go gateway
+        // for the rest of this provider instance.
+        if self.prefer_go.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(fallback) = fallback_url
+            && let Some(suffix) = url.strip_prefix(&self.base_url)
+        {
+            target = format!("{fallback}{suffix}");
+            tried_fallback = true;
+        }
+
         loop {
             let response = build(&target)
                 .send()
@@ -78,6 +93,10 @@ impl OpenAiCompatible {
                 .with_context(|| format!("cannot reach provider '{}'", self.name))?;
             let status = response.status();
             if status.is_success() {
+                if tried_fallback {
+                    self.prefer_go
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Ok(response);
             }
 
@@ -96,14 +115,14 @@ impl OpenAiCompatible {
             if status == reqwest::StatusCode::PAYMENT_REQUIRED
                 && !tried_fallback
                 && let Some(fallback) = fallback_url
+                && let Some(suffix) = url.strip_prefix(&self.base_url)
                 && opencode_go_only(&body)
             {
                 debug!(
                     provider = %self.name,
                     fallback,
-                    "console endpoint has no credits; retrying against OpenCode Go"
+                    "console endpoint rejected the Go key; retrying against OpenCode Go"
                 );
-                let suffix = url.strip_prefix(&self.base_url).unwrap_or("");
                 target = format!("{fallback}{suffix}");
                 tried_fallback = true;
                 continue;
@@ -125,10 +144,13 @@ impl OpenAiCompatible {
             let hint = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 "\nhint: provider rate limit or quota reached. Wait and retry, switch model/provider, \
                  or check OpenCode Console credits. Free models are throttled more aggressively."
+            } else if status == reqwest::StatusCode::PAYMENT_REQUIRED && tried_fallback {
+                "\nhint: OpenCode Go also rejected this model. Pick a Go model (m), switch provider \
+                 with `/provider opencode-go`, or top up Console credits."
             } else if status == reqwest::StatusCode::PAYMENT_REQUIRED {
-                "\nhint: the OpenCode Console gateway bills pay-as-you-go credits. An OpenCode Go \
-                 subscription only covers provider 'opencode-go' (TUI: `/provider opencode-go`); \
-                 switch to it or top up Console credits."
+                "\nhint: the OpenCode Console gateway bills pay-as-you-go credits. With an OpenCode \
+                 Go subscription palicode retries the Go gateway automatically; if this persists, \
+                 pick a Go model (m) or switch to provider 'opencode-go' with `/provider opencode-go`."
             } else {
                 ""
             };
@@ -169,7 +191,10 @@ fn opencode_go_endpoint(base_url: &str) -> Option<String> {
 /// True when a 402 body is OpenCode telling us to use the Go gateway.
 fn opencode_go_only(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
-    body.contains("opencode go covers only") || body.contains("subscribe to opencode go")
+    body.contains("opencode go covers only")
+        || body.contains("subscribe to opencode go")
+        || body.contains("not your go subscription")
+        || body.contains("switch to an opencode go model")
 }
 
 #[async_trait]
@@ -916,6 +941,10 @@ mod tests {
             r#"{"error":{"message":"Insufficient balance. OpenCode Go covers only requests to the OpenCode Go provider."}}"#
         ));
         assert!(opencode_go_only("subscribe to OpenCode Go to keep going"));
+        // Exact wording returned when a Go key hits the Console model catalog.
+        assert!(opencode_go_only(
+            r#"{"error":{"type":"invalid_request_error","message":"This model is from OpenCode API, which is billed from your balance, not your Go subscription. Your balance is empty. Switch to an OpenCode Go model, or add balance: https://opencode.ai/console/wrk_example/billing?credits=1"}}"#
+        ));
         assert!(!opencode_go_only("Insufficient balance. Top up credits."));
     }
 

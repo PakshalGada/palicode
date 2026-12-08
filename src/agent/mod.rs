@@ -802,10 +802,20 @@ impl AgentSession {
         if let Some(store) = &self.telemetry_store {
             let _ = store.record_plan_event(&self.ctx.session_id, "approved", self.plan_revision);
         }
-        self.pending_reminders.push(
-            "The user approved the plan. Implement it, verify each step, and report evidence."
+        let plan_pointer = match &self.plan_path {
+            Some(path) => {
+                let relative = self.ctx.display(std::path::Path::new(path));
+                format!(
+                    " First re-read the approved plan at {relative} and follow its steps in order."
+                )
+            }
+            None => " First re-read the approved plan in .palicode/PLAN.md and follow its steps \
+                      in order."
                 .to_string(),
-        );
+        };
+        self.pending_reminders.push(format!(
+            "The user approved the plan. Implement it, verify each step, and report evidence.{plan_pointer}"
+        ));
         Ok(())
     }
 
@@ -2328,6 +2338,7 @@ impl AgentSession {
         let turn_tokens_start = self.total_prompt_tokens + self.total_completion_tokens;
         let mut result = TurnResult::default();
         let mut compacted_this_turn = false;
+        let mut proactive_compactions = 0usize;
         let mut auto_verify_runs = 0usize;
         let mut last_verify_failure: Option<String> = None;
         let mut step = 0usize;
@@ -2353,6 +2364,16 @@ impl AgentSession {
             {
                 stop_reason = StopReason::TokenCap;
                 break 'turn;
+            }
+            // Proactive compaction: free context before the next request
+            // instead of waiting for a provider overflow error. Bounded per
+            // turn so repeated large tool outputs cannot loop compacting.
+            if proactive_compactions < 2
+                && let Ok(true) = self.maybe_compact().await
+            {
+                proactive_compactions += 1;
+                self.bus
+                    .publish(Event::Status("context compacted".to_string()));
             }
             let response_started = Instant::now();
             let (response, text_streamed) = loop {
@@ -2561,6 +2582,22 @@ impl AgentSession {
                             debug!(error = %err, "self-review failed");
                         }
                     }
+                }
+                // A background subagent finished while the model was idle.
+                // Surface its result now instead of waiting for the next user
+                // prompt, mirroring how background results wake the parent.
+                if self.stop_continuations < 2
+                    && let Some(notifications) = self.take_subagent_notifications()
+                {
+                    self.stop_continuations += 1;
+                    self.pending_reminders.extend(notifications);
+                    self.pending_reminders.push(
+                        "Act on the background-agent results above now, or summarize them; \
+                         the turn continues so you can respond without a new prompt."
+                            .to_string(),
+                    );
+                    self.inject_reminders();
+                    continue 'turn;
                 }
                 if !had_content {
                     self.drop_empty_assistant_tail();
@@ -2905,6 +2942,13 @@ impl AgentSession {
         }
     }
 
+    /// Drain completion notifications from finished background subagents,
+    /// if any. `None` means there is nothing to surface.
+    fn take_subagent_notifications(&mut self) -> Option<Vec<String>> {
+        let notifications = self.ctx.subagent.as_ref()?.take_notifications();
+        (!notifications.is_empty()).then_some(notifications)
+    }
+
     /// Append pending system reminders to the next user turn. Reminders never
     /// rewrite earlier messages, keeping provider cache prefixes stable.
     fn inject_reminders(&mut self) {
@@ -3077,6 +3121,11 @@ impl AgentSession {
         allowed_tools: &[String],
         emit: EventSink<'_>,
     ) -> std::result::Result<(), String> {
+        // Spawning a subagent that can mutate the workspace is itself a
+        // mutating action, even though the `task` tool only launches work.
+        // Without this gate, Suggest mode would auto-approve delegation of
+        // editing agents because `task` is marked read-only.
+        let read_only = read_only && !((name == "task") && self.delegation_is_mutating(name, args));
         if self.write_allowed(name, args) {
             return Ok(());
         }
@@ -3251,6 +3300,36 @@ impl AgentSession {
                 }
             }
         }
+    }
+
+    /// Whether a `task` delegation would run a subagent whose resolved
+    /// toolset can mutate the workspace. Mirrors the resolution in
+    /// `SessionSubagentRunner` via `ToolRegistry::resolve_subagent_tools`.
+    fn delegation_is_mutating(&self, name: &str, args: &Value) -> bool {
+        if name != "task" {
+            // task_dag only spawns anonymous read-only researchers.
+            return false;
+        }
+        let definition = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .and_then(|agent| self.agent_definition(agent));
+        let allowed: Vec<String> = args
+            .get("allowed_tools")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.registry
+            .resolve_subagent_tools(&allowed, definition.as_ref())
+            .names()
+            .iter()
+            .any(|tool| crate::tools::is_subagent_mutation_tool(tool))
     }
 
     /// Clone the context for one tool call and attach a progress reporter.
@@ -3738,7 +3817,9 @@ fn canonical_tool_signature(call: &ToolCall) -> String {
     format!("{}:{}", call.name, args)
 }
 
-fn capability_tools(capability: crate::agents::AgentCapability) -> &'static [&'static str] {
+pub(crate) fn capability_tools(
+    capability: crate::agents::AgentCapability,
+) -> &'static [&'static str] {
     const READ: &[&str] = &[
         "read_file",
         "read_media",
@@ -4212,25 +4293,34 @@ fn calibrate_compaction(
 }
 
 pub fn default_system_prompt(cwd: &Path) -> String {
+    let date = crate::util::text::date_iso();
+    let date = if date.is_empty() {
+        String::new()
+    } else {
+        format!("Today is {date}. ")
+    };
     format!(
         "You are palicode, a terminal coding agent working in {cwd}.\n\
-         You complete tasks by calling tools, observing results, and iterating.\n\n\
+         {date}You complete tasks by calling tools, observing results, and iterating.\n\n\
          Rules:\n\
          - If the user asks a question, requests an explanation, or asks for a recommendation, \
-         answer directly and concisely. Call tools only when the answer depends on this \
-         repository or on fresh external information.\n\
+          answer directly and concisely. Call tools only when the answer depends on this \
+          repository or on fresh external information.\n\
          - Before your first tool call, state in one line what you are looking for.\n\
          - Stop exploring once you can answer. Prefer a few focused calls over a survey.\n\
          - Never read whole large files: use grep/glob and small offset/limit ranges.\n\
          - Read a file before editing it. Use grep/glob to locate code instead of guessing paths.\n\
          - Use edit_file for one localized change; use apply_patch for multi-file or multi-hunk changes.\n\
          - For work with three or more steps, call todo_write and keep exactly one item in_progress.\n\
+         - Issue independent read-only calls (grep, glob, read_file) together; the harness runs \
+          them concurrently.\n\
          - All paths are relative to the working directory and confined to the sandbox.\n\
          - Verify your work with run_shell (tests, build, git diff) before claiming success.\n\
          - Never invent file contents or command output. If something fails, report it and fix it.\n\
          - Keep answers concise and lead with the outcome. If you are cut off or blocked, say \
-         what remains instead of stopping silently.",
-        cwd = cwd.display()
+          what remains instead of stopping silently.",
+        cwd = cwd.display(),
+        date = date
     )
 }
 
@@ -4250,12 +4340,20 @@ mod tests {
 
     struct ScriptedProvider {
         responses: Mutex<VecDeque<ChatResponse>>,
+        name: &'static str,
     }
 
     impl ScriptedProvider {
         fn new(responses: Vec<ChatResponse>) -> Arc<Self> {
+            Self::named("scripted", responses)
+        }
+
+        /// A scripted provider under a frontier name, so profile resolution
+        /// keeps the full tool surface (task, subagents, MCP, ...).
+        fn named(name: &'static str, responses: Vec<ChatResponse>) -> Arc<Self> {
             Arc::new(Self {
                 responses: Mutex::new(responses.into()),
+                name,
             })
         }
     }
@@ -4263,7 +4361,7 @@ mod tests {
     #[async_trait]
     impl Provider for ScriptedProvider {
         fn name(&self) -> &str {
-            "scripted"
+            self.name
         }
 
         fn base_url(&self) -> &str {
@@ -4287,7 +4385,7 @@ mod tests {
         }
 
         async fn list_models(&self) -> Result<Vec<String>> {
-            Ok(vec!["scripted".to_string()])
+            Ok(vec![self.name.to_string()])
         }
     }
 
@@ -5653,6 +5751,251 @@ mod tests {
         assert!(build.contains("Never invent file contents"));
         assert!(build.contains("You are the build agent"));
         assert!(!build.contains("You are the plan agent"));
+    }
+
+    fn write_editor_definition(dir: &Path) {
+        std::fs::create_dir_all(dir.join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.join(".palicode/agents/editor.md"),
+            "---\ndescription: Editor\ntools: [write_file]\n---\nYou edit files.",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegating_a_mutating_agent_is_not_treated_as_read_only() {
+        let dir = tempdir().unwrap();
+        write_editor_definition(dir.path());
+        let mut config = test_config(ApprovalMode::Suggest);
+        config.project_trusted = true;
+        let ctx = context(dir.path());
+        let mut session = AgentSession::new(
+            Arc::new(NamedProvider("anthropic")),
+            "claude".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.reload_agents();
+        assert!(session.delegation_is_mutating("task", &json!({"agent": "editor"})));
+        // The anonymous default subagent is read-only research.
+        assert!(!session.delegation_is_mutating("task", &json!({})));
+        assert!(!session.delegation_is_mutating("task", &json!({"agent": "explore"})));
+        assert!(!session.delegation_is_mutating("task_dag", &json!({})));
+    }
+
+    #[tokio::test]
+    async fn suggest_mode_asks_before_delegating_a_mutating_agent() {
+        let dir = tempdir().unwrap();
+        write_editor_definition(dir.path());
+        let mut config = test_config(ApprovalMode::Suggest);
+        config.project_trusted = true;
+        let ctx = context(dir.path());
+        let provider = ScriptedProvider::named(
+            "anthropic",
+            vec![
+                ChatResponse {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "delegate".to_string(),
+                        name: "task".to_string(),
+                        arguments: json!({
+                            "description": "delegate",
+                            "prompt": "write something",
+                            "agent": "editor",
+                        })
+                        .to_string(),
+                    }],
+                    ..ChatResponse::default()
+                },
+                ChatResponse {
+                    content: "noted".to_string(),
+                    ..ChatResponse::default()
+                },
+            ],
+        );
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.reload_agents();
+        session
+            .run_turn("have the editor write something", &mut |_| {})
+            .await
+            .unwrap();
+        let text = transcript(&session);
+        // Suggest mode cannot prompt, so the delegation must be denied rather
+        // than silently spawning an editing child.
+        assert!(
+            text.to_ascii_lowercase().contains("permission denied"),
+            "expected a permission denial, got: {text}"
+        );
+        assert!(!text.contains("delegated coding agent"));
+    }
+
+    #[tokio::test]
+    async fn full_auto_allows_delegating_a_mutating_agent() {
+        let dir = tempdir().unwrap();
+        write_editor_definition(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.project_trusted = true;
+        let ctx = context(dir.path());
+        let provider = ScriptedProvider::named(
+            "anthropic",
+            vec![
+                ChatResponse {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "delegate".to_string(),
+                        name: "task".to_string(),
+                        arguments: json!({
+                            "description": "delegate",
+                            "prompt": "write something",
+                            "agent": "editor",
+                        })
+                        .to_string(),
+                    }],
+                    ..ChatResponse::default()
+                },
+                ChatResponse {
+                    content: "child done".to_string(),
+                    ..ChatResponse::default()
+                },
+                ChatResponse {
+                    content: "noted".to_string(),
+                    ..ChatResponse::default()
+                },
+            ],
+        );
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.reload_agents();
+        session
+            .run_turn("have the editor write something", &mut |_| {})
+            .await
+            .unwrap();
+        let text = transcript(&session);
+        assert!(
+            text.contains("Subagent 'delegate' finished"),
+            "the child should have run, got: {text}"
+        );
+    }
+
+    struct NotifyingRunner {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NotifyingRunner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl crate::tools::task::SubagentRunner for NotifyingRunner {
+        async fn run(
+            &self,
+            _request: crate::tools::task::SubagentRequest,
+        ) -> anyhow::Result<crate::tools::task::SubagentOutput> {
+            bail!("not used in this test")
+        }
+
+        fn take_notifications(&self) -> Vec<String> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            // The second drain happens at the natural end of the first turn.
+            if call == 1 {
+                vec!["background agent 'worker' (agent_1) finished: report".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_turn_loop_compacts_proactively() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut config = test_config(ApprovalMode::FullAuto);
+        config.general.compact_after_chars = 1_000;
+        config.general.compact_keep_messages = 2;
+        // The first response feeds the compaction call, the second is the
+        // turn's answer.
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "PROACTIVE SUMMARY".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "step answer".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.import_messages(vec![
+            Message::system("system"),
+            Message::user("a".repeat(400)),
+            Message::assistant(Some("b".repeat(400)), Vec::new()),
+            Message::user("c".repeat(400)),
+            Message::assistant(Some("d".repeat(400)), Vec::new()),
+        ]);
+        let result = session.run_turn("go", &mut |_| {}).await.unwrap();
+        assert_eq!(result.text, "step answer");
+        let text = transcript(&session);
+        assert!(
+            text.contains("PROACTIVE SUMMARY"),
+            "the turn loop must compact before the context overflows, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_background_agents_continue_the_turn() {
+        let dir = tempdir().unwrap();
+        let ctx = context(dir.path());
+        let config = test_config(ApprovalMode::FullAuto);
+        let provider = ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "waiting".to_string(),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                content: "handled the background result".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let mut session = AgentSession::new(
+            provider,
+            "scripted".to_string(),
+            ToolRegistry::with_defaults(),
+            ctx,
+            &config,
+        );
+        session.ctx.subagent = Some(NotifyingRunner::new());
+        let result = session
+            .run_turn("start the worker", &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.text, "handled the background result");
+        let text = transcript(&session);
+        assert!(
+            text.contains("background agent 'worker'"),
+            "the notification must reach the model, got: {text}"
+        );
     }
 
     #[tokio::test]

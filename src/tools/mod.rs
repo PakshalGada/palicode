@@ -796,6 +796,38 @@ impl ToolRegistry {
         Self { tools }
     }
 
+    /// The toolset a delegated run would receive, mirroring the resolution in
+    /// `SessionSubagentRunner`: per-run allowlist, then the definition's
+    /// allowlist (empty means the read-only default set), then deny and
+    /// capability narrowing. Used both when the child actually spawns and
+    /// when the permission engine decides whether a delegation may proceed.
+    pub fn resolve_subagent_tools(
+        &self,
+        allowed_tools: &[String],
+        definition: Option<&crate::agents::AgentDefinition>,
+    ) -> Self {
+        let mut tools = if !allowed_tools.is_empty() {
+            self.subset(allowed_tools)
+        } else if let Some(definition) = definition {
+            if definition.tools.is_empty() {
+                self.for_subagent()
+            } else {
+                self.subset(&definition.tools)
+            }
+        } else {
+            self.for_subagent()
+        };
+        if let Some(definition) = definition {
+            if !definition.deny.is_empty() {
+                tools = tools.without(&definition.deny);
+            }
+            if definition.capability != crate::agents::AgentCapability::All {
+                tools = tools.subset_names(crate::agent::capability_tools(definition.capability));
+            }
+        }
+        tools
+    }
+
     /// Registry restricted to an explicit tool allowlist. Unknown names are
     /// ignored so an agent definition cannot register arbitrary behavior.
     pub fn subset_names(&self, names: &[&str]) -> Self {
@@ -1211,6 +1243,27 @@ fn batch_result(tool: &str, result: Result<ToolOutput>) -> Value {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Tools that can change the workspace or run processes. A delegation whose
+/// resolved toolset includes any of these is treated as mutating by the
+/// permission engine and by the default subagent role prompt.
+pub fn is_subagent_mutation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "apply_patch"
+            | "replace_symbol"
+            | "insert_after_symbol"
+            | "run_shell"
+            | "test_runner"
+            | "lsp_rename"
+            | "git_commit"
+            | "git_branch"
+            | "git_pr"
+    )
 }
 
 pub fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {

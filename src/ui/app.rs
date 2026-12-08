@@ -13,6 +13,7 @@ use crate::ui::agents::AgentPane;
 use crate::ui::chat::{ChatItem, ChatState, ReplyStats, ToolLogEntry};
 use crate::ui::diff::DiffPane;
 use crate::ui::math::MathEngine;
+use crate::ui::selection::{SelectionSnapshot, TextSelection};
 use crate::ui::theme::{SyntaxEngine, Theme};
 use crate::ui::util::{TextInput, display_width, popup_rect, slice_chars, truncate_chars};
 use crate::ui::worker::{AgentCommand, ModelGroup, UiMessage};
@@ -24,6 +25,7 @@ use crossterm::event::{
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -483,6 +485,11 @@ pub struct App {
     todos_cache: Vec<crate::tools::todo::TodoItem>,
     todos_cached: bool,
     hud: bool,
+    /// Mouse text selection and the buffer snapshot used to extract it.
+    selection: Option<TextSelection>,
+    selection_snapshot: Option<SelectionSnapshot>,
+    /// Inner text rectangles of the panes rendered this frame.
+    text_areas: Vec<Rect>,
 }
 
 impl App {
@@ -636,6 +643,9 @@ impl App {
             todos_cache: Vec::new(),
             todos_cached: false,
             hud: false,
+            selection: None,
+            selection_snapshot: None,
+            text_areas: Vec::new(),
         };
         let stored_todos = app
             .store
@@ -753,6 +763,7 @@ impl App {
                 self.handle_key(key);
             }
             CrosstermEvent::Paste(text) => {
+                self.clear_selection();
                 self.handle_paste(&text);
                 self.dirty = true;
             }
@@ -761,6 +772,7 @@ impl App {
                 self.dirty = true;
             }
             CrosstermEvent::Resize(_, _) => {
+                self.clear_selection();
                 self.dirty = true;
             }
             _ => {}
@@ -774,6 +786,7 @@ impl App {
             _ => None,
         };
         if let Some(up) = scroll {
+            self.clear_selection();
             if let Some(approval) = &mut self.approval {
                 approval.scroll = if up {
                     approval.scroll.saturating_sub(2)
@@ -801,6 +814,7 @@ impl App {
             }
         }
         if self.approval.is_some() || self.overlay.is_some() || self.question.is_some() {
+            self.clear_selection();
             if self.hovered_session.take().is_some() {
                 self.dirty = true;
             }
@@ -818,10 +832,83 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                self.handle_mouse_click(mouse.column, mouse.row)
+                self.handle_mouse_click(mouse.column, mouse.row);
+                self.begin_selection(mouse.column, mouse.row);
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.extend_selection(mouse.column, mouse.row)
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.finish_selection(),
             _ => {}
         }
+    }
+
+    fn begin_selection(&mut self, x: u16, y: u16) {
+        let Some(area) = self
+            .text_areas
+            .iter()
+            .copied()
+            .find(|area| rect_contains(*area, x, y))
+        else {
+            self.clear_selection();
+            return;
+        };
+        self.selection = Some(TextSelection::new(area, x, y));
+        self.selection_snapshot = None;
+        self.dirty = true;
+    }
+
+    fn extend_selection(&mut self, x: u16, y: u16) {
+        if let Some(selection) = &mut self.selection {
+            let area = selection.area;
+            if area.width == 0 || area.height == 0 {
+                return;
+            }
+            let x = x.clamp(area.left(), area.right().saturating_sub(1));
+            let y = y.clamp(area.top(), area.bottom().saturating_sub(1));
+            selection.extend(x, y);
+            self.dirty = true;
+        }
+    }
+
+    /// Mouse-up: copy a completed drag, then drop the highlight.
+    fn finish_selection(&mut self) {
+        let Some(selection) = self.selection.take() else {
+            return;
+        };
+        let snapshot = self.selection_snapshot.take();
+        if !selection.dragged {
+            self.dirty = true;
+            return;
+        }
+        let text = snapshot
+            .as_ref()
+            .map(|snapshot| selection.text(snapshot))
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            self.notify("Nothing to copy", self.theme.palette.warning);
+        } else {
+            self.copy_text(&text);
+        }
+        self.dirty = true;
+    }
+
+    fn clear_selection(&mut self) {
+        if self.selection.take().is_some() || self.selection_snapshot.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Paint the drag highlight into the frame, then capture its cells for the
+    /// mouse-up copy. Runs after every widget so overlays are included exactly
+    /// as the user sees them.
+    fn render_selection(&mut self, buffer: &mut Buffer) {
+        let Some(selection) = self.selection else {
+            self.selection_snapshot = None;
+            return;
+        };
+        crate::ui::selection::highlight(&selection, buffer, self.theme.palette.selection_bg);
+        self.selection_snapshot = Some(crate::ui::selection::snapshot(buffer, selection.area));
     }
 
     /// Move the selection in whichever list overlay is open. Wheel events route
@@ -1032,6 +1119,7 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         self.last_input = Instant::now();
+        self.clear_selection();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.handle_ctrl_c();
             return;
@@ -2665,6 +2753,35 @@ impl App {
             self.open_models();
             return;
         }
+        if value == "/provider" || value.starts_with("/provider ") {
+            let name = value.strip_prefix("/provider").map(str::trim).unwrap_or("");
+            if name.is_empty() {
+                let names = self.switchable_providers();
+                self.chat.push_info(format!(
+                    "Providers: {}\nCurrent: {} / {}\nUsage: /provider <name>",
+                    names.join(", "),
+                    self.provider,
+                    self.model
+                ));
+            } else if !self.provider_known(name) {
+                self.notify(
+                    format!("Unknown provider '{name}' (try /provider for the list)"),
+                    self.theme.palette.warning,
+                );
+            } else if self.busy {
+                self.notify(
+                    "Wait for the current turn to finish",
+                    self.theme.palette.warning,
+                );
+            } else {
+                self.send(AgentCommand::SetProvider(name.to_string()));
+                self.notify(
+                    format!("Switching provider to {name}…"),
+                    self.theme.palette.accent,
+                );
+            }
+            return;
+        }
         if value.trim_end() == "/rewind" || value.starts_with("/rewind ") {
             let count = value
                 .strip_prefix("/rewind")
@@ -2922,16 +3039,7 @@ impl App {
         }
         if value == "/copy" {
             let transcript = self.chat.transcript_text(&self.tools);
-            use std::io::Write;
-            let encoded = crate::util::text::base64_encode(transcript.as_bytes());
-            let sequence = format!("\x1b]52;c;{encoded}\x07");
-            let mut stdout = std::io::stdout();
-            let _ = stdout.write_all(sequence.as_bytes());
-            let _ = stdout.flush();
-            self.notify(
-                "Transcript copied with OSC 52 (terminal permitting)",
-                self.theme.palette.success,
-            );
+            self.copy_text(&transcript);
             return;
         }
         if value == "/export" || value.starts_with("/export ") {
@@ -3978,12 +4086,38 @@ impl App {
                 }
             }
         }
-        for provider in self.config.enabled_providers() {
-            if provider.name != self.provider {
-                actions.push(Action::Provider(provider.name.clone()));
+        for name in self.switchable_providers() {
+            if name != self.provider {
+                actions.push(Action::Provider(name));
             }
         }
         actions
+    }
+
+    /// Configured providers plus built-in presets that already have a usable
+    /// credential (for example `opencode-go`, which reuses the stored
+    /// `opencode` key).
+    fn switchable_providers(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .config
+            .enabled_providers()
+            .map(|provider| provider.name.clone())
+            .collect();
+        for preset in crate::provider::presets::PRESETS {
+            if preset.local || self.config.provider(preset.name).is_some() {
+                continue;
+            }
+            if preset.to_config().has_credentials() {
+                names.push(preset.name.to_string());
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn provider_known(&self, name: &str) -> bool {
+        self.config.provider(name).is_some() || crate::provider::presets::get(name).is_some()
     }
 
     fn filtered_actions(&self, query: &str) -> Vec<Action> {
@@ -4044,6 +4178,14 @@ impl App {
     }
 
     fn copy_text(&mut self, text: &str) {
+        let chars = text.chars().count();
+        if let Some(helper) = crate::ui::clipboard::copy(text) {
+            self.notify(
+                format!("Copied {chars} chars via {helper}"),
+                self.theme.palette.success,
+            );
+            return;
+        }
         use std::io::Write;
         let encoded = crate::util::text::base64_encode(text.as_bytes());
         let sequence = format!("\x1b]52;c;{encoded}\x07");
@@ -4051,7 +4193,7 @@ impl App {
         let _ = stdout.write_all(sequence.as_bytes());
         let _ = stdout.flush();
         self.notify(
-            "Copied with OSC 52 (terminal permitting)",
+            format!("Copied {chars} chars with OSC 52 (terminal permitting)"),
             self.theme.palette.success,
         );
     }
@@ -4467,6 +4609,13 @@ impl App {
             } => {
                 self.agents.set_transcript(id, description, lines, path);
             }
+            Event::SubagentActivity {
+                id,
+                description,
+                line,
+            } => {
+                self.agents.activity(id, &description, line);
+            }
             Event::Status(text) => {
                 self.status_text = text;
             }
@@ -4482,6 +4631,7 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.text_areas.clear();
         frame.render_widget(
             Block::default().style(Style::default().bg(self.theme.palette.bg)),
             area,
@@ -4505,6 +4655,7 @@ impl App {
         if self.hud {
             self.render_hud(frame);
         }
+        self.render_selection(frame.buffer_mut());
     }
 
     fn render_hud(&self, frame: &mut Frame) {
@@ -4999,6 +5150,7 @@ impl App {
         }
         self.layout.input = sections[2];
         let transcript = sections[1];
+        self.text_areas.push(transcript);
         self.chat.viewport_height = transcript.height;
         let focused = self.focus == Focus::Chat;
         let lines = self.chat.build_lines(
@@ -5499,6 +5651,7 @@ impl App {
             format!("Chat · {agent} · d: diff")
         };
         let inner = pane(frame, sections[1], &title, focused, &self.theme);
+        self.text_areas.push(inner);
         self.chat.viewport_height = inner.height;
         let lines = self.chat.build_lines(
             inner.width.max(1),
@@ -5821,6 +5974,7 @@ impl App {
         };
         let inner = pane(frame, area, title, focused, &self.theme);
         let sections = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        self.text_areas.push(sections[0]);
         let lines = self
             .diff
             .build_lines(sections[0].width.max(1), &self.theme, &self.syntax);
@@ -5845,6 +5999,7 @@ impl App {
         let focused = self.focus == Focus::Agents;
         let inner = pane(frame, area, "Agents", focused, &self.theme);
         let sections = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        self.text_areas.push(sections[0]);
         let lines = self
             .agents
             .build_lines(sections[0].width.max(1), &self.theme);
@@ -6104,7 +6259,7 @@ impl App {
             ),
             help_line(
                 "Chat commands",
-                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /cost · /todos · /fork · /share · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
+                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
                 &self.theme,
             ),
             help_line(
@@ -6115,7 +6270,7 @@ impl App {
             help_line("Config", &config_hint, &self.theme),
             Line::from(""),
             Line::from(Span::styled(
-                "Mouse: click to focus panes; wheel scrolls chat / diff / agents / pickers. Shift+drag for native selection.",
+                "Mouse: click to focus panes · drag transcript/diff/agents to select and copy · wheel scrolls chat / diff / agents / pickers · Shift+drag for native selection.",
                 self.theme.dim(),
             )),
             Line::from(Span::styled("Esc or ? closes this help.", self.theme.dim())),
@@ -7024,6 +7179,11 @@ fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
         ("mode", "Show or set the approval mode", true),
         ("effort", "Show or set reasoning effort (or default)", true),
         ("model", "Switch model", false),
+        (
+            "provider",
+            "Switch provider (opencode, opencode-go, ...)",
+            true,
+        ),
         ("settings", "Save an OpenCode API key", false),
         ("permissions", "Show effective permission rules", false),
         (
@@ -7033,7 +7193,7 @@ fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
         ),
         ("theme", "List or set a theme", true),
         ("clear", "Clear conversation history", false),
-        ("copy", "Copy the transcript with OSC 52", false),
+        ("copy", "Copy the transcript to the clipboard", false),
         ("export", "Write the transcript to a file", true),
         ("search", "Search the transcript", true),
         ("rename", "Rename the current session", true),
@@ -8318,15 +8478,46 @@ mod tests {
             "commands",
             "skills",
             "agents",
+            "provider",
             "processes",
             "reload",
         ] {
             assert!(names.contains(&name), "missing /{name}");
         }
         // These used to be advertised but fell through to "Unknown command".
-        for removed in ["system", "provider", "tools", "cwd", "history"] {
+        for removed in ["system", "tools", "cwd", "history"] {
             assert!(!names.contains(&removed), "unexpected /{removed} in picker");
         }
+    }
+
+    #[test]
+    fn drag_selection_captures_visible_transcript_text() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("select this transcript line");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let area = app.text_areas[0];
+        let row = (area.top()..area.bottom())
+            .find(|&y| {
+                (area.left()..area.right()).any(|x| {
+                    terminal.backend().buffer()[(x, y)].symbol() == "s"
+                        && (x..area.right())
+                            .take(6)
+                            .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                            .collect::<String>()
+                            == "select"
+                })
+            })
+            .expect("transcript row with selection text");
+        app.begin_selection(area.left(), row);
+        app.extend_selection(area.right().saturating_sub(1), row);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let selection = app.selection.expect("active selection");
+        let snapshot = app.selection_snapshot.as_ref().expect("snapshot");
+        let text = selection.text(snapshot);
+        assert!(text.contains("select this transcript line"), "{text}");
     }
 
     #[test]

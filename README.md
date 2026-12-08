@@ -260,10 +260,16 @@ live in `.palicode/commands/*.md` with `$ARGUMENTS`, `$1`–`$9`, `` !`shell` ``
 
 Skills live in `.palicode/skills/<name>/SKILL.md` with `description`,
 `when_to_use`, `allowed-tools`, `model`, and `context: fork`, and are available
-through the `skill` tool or `/<name>`. Custom agents live in
-`.palicode/agents/*.md` with `tools`, `model`, and a prompt body; invoke them via
-`task(agent="reviewer", ...)`. Agents support background execution, continuation,
-persisted transcripts, and disposable git worktrees. The agent pane expands a
+through the `skill` tool or `/<name>`. Built-in subagents `explore`
+(read-only research) and `general` (full toolset) are always available to
+`task(agent="...")`, next to custom agents in `.palicode/agents/*.md` with
+`tools`, `model`, and a prompt body. Agent frontmatter also accepts
+`max_depth` and `max_steps`, both enforced. Delegating a subagent whose
+tools can mutate the workspace asks for approval exactly like a direct edit
+(and is denied in plan mode). Agents support background execution with live
+activity streaming, continuation, persisted transcripts, and disposable git
+worktrees; finished background agents inject their results into the parent
+turn instead of waiting for the next prompt. The agent pane expands a
 selected transcript with Enter/Space. Use `/hooks`, `/commands`, `/skills`,
 `/agents`, and `/reload` to inspect or refresh.
 
@@ -424,9 +430,13 @@ toolset — including shell — but its edit actions are denied except for
 `.palicode/PLAN.md`, where it can save a plan when asked. Other permissions
 follow the session approval mode. Toggle between them from anywhere with `Tab`,
 `Shift+Tab`, or `Ctrl+P`, or type `/mode plan|build`; `/agent plan|build` also
-switches. OpenCode does not have a structured plan panel, so palicode doesn't
-either: the plan agent answers in the transcript and writes the plan file only
-when you ask it to.
+switches. Both roles run from embedded, diffable prompt documents
+(`src/agents/prompts/`): build covers approach, verification discipline,
+parallel calls, and delegation; plan fans research out to `explore` subagents
+via `task_dag`, writes a structured plan (goal, current state with
+`file:line` facts, verifiable steps, risks, out-of-scope), and calls
+`submit_plan`. Approving the plan switches to Build with the approved plan
+file as its first instruction.
 
 The agent loop has no fixed step ceiling: it ends when the model stops calling
 tools. Repeated calls and repeated output are short-circuited, the loop nudges
@@ -468,8 +478,10 @@ Chrome uses a small geometric glyph set with no emoji. Set
 `NO_COLOR=1`) for a colorless theme, and `motion = "reduced"` (the default) to
 keep only the spinner. Named themes remain available under `theme`.
 
-`/export [path]`, `/copy` (OSC 52), `/share [markdown|json] [path]`, `/fork`, and
+`/export [path]`, `/copy` (system clipboard, OSC 52 fallback), `/share [markdown|json] [path]`, `/fork`, and
 `/search <text>` cover transcript export, session sharing, forking, and search.
+`/provider <name>` switches providers (including built-in presets such as
+`opencode-go`); `/provider` alone lists them.
 `/effort [low|medium|high|xhigh|max|default]` changes reasoning effort for the
 session. The status line includes elapsed time,
 tokens, context percentage, optional cost (configure
@@ -488,7 +500,9 @@ opens the command palette from anywhere, `m` switches model, `t` shows the tool
 log, `Ctrl+O` expands or collapses tool cards, `d` shows the diff of model
 changes (`c` returns to chat), `Ctrl+B` opens the session switcher, `Ctrl+E`
 opens the agents/todos rail, and `?` or `F1` opens help. `r` retries the last
-prompt after an error and `y` copies the last error. `q` quits from normal mode; while a turn is running it asks for a
+prompt after an error and `y` copies the last error. Drag across the transcript,
+diff, or agents pane with the left mouse button to select text; releasing the
+button copies the selection to the system clipboard automatically. `q` quits from normal mode; while a turn is running it asks for a
 second press. `Ctrl+C` interrupts first and quits on a second press. Mouse wheel
 scrolling works in pickers and overlays.
 
@@ -503,9 +517,11 @@ scrolling works in pickers and overlays.
 
 `opencode` and `opencode-go` share one API key, stored with
 `palicode auth set opencode`. If a Console endpoint rejects a Go key with
-HTTP 402, palicode automatically retries the same request against the Go
-gateway. Requests to `opencode.ai` also send the `x-opencode-session` header
-that the Go gateway requires.
+HTTP 402 (including the newer “not your Go subscription” message), palicode
+automatically retries the same request against the Go gateway and remembers to
+use it for later requests. Requests to `opencode.ai` also send the
+`x-opencode-session` header that the Go gateway requires. Switch explicitly with
+`/provider opencode-go` or the `Ctrl+K` palette.
 
 Built-in presets also work without a `[[providers.list]]` block:
 `anthropic`, `openai`, `opencode-go`, `xai`, `google`, `openrouter`, `groq`,

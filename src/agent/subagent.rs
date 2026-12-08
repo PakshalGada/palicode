@@ -4,6 +4,7 @@
 //! overrides, background execution, continuation from a persisted sidechain,
 //! and throwaway git worktrees.
 
+use super::AgentEvent;
 use super::AgentSession;
 use super::worktree::Worktree;
 use crate::config::{Config, HookEvent};
@@ -220,9 +221,6 @@ impl SessionSubagentRunner {
         id: String,
         initial: Option<(String, Vec<Message>)>,
     ) -> Result<SubagentOutput> {
-        if self.depth > MAX_SUBAGENT_DEPTH {
-            bail!("subagent recursion limit reached");
-        }
         let description = if request.description.trim().is_empty() {
             initial
                 .as_ref()
@@ -244,6 +242,19 @@ impl SessionSubagentRunner {
                 request.agent.as_deref().unwrap_or("")
             );
         }
+        // A definition may tighten or raise the recursion limit for its own
+        // delegations. The spawning session sits at `self.depth`, so this
+        // child is allowed when it fits under the effective limit.
+        let depth_limit = definition
+            .as_ref()
+            .and_then(|definition| definition.max_depth)
+            .unwrap_or(MAX_SUBAGENT_DEPTH);
+        if self.depth + 1 > depth_limit {
+            bail!(
+                "subagent recursion limit reached (depth {} exceeds limit {depth_limit})",
+                self.depth + 1
+            );
+        }
         if let Some(agent) = &definition
             && agent.mode == crate::agents::AgentMode::Primary
         {
@@ -258,23 +269,13 @@ impl SessionSubagentRunner {
             .or_else(|| definition.as_ref().and_then(|agent| agent.model.clone()))
             .unwrap_or_else(|| self.model.clone());
 
-        let mut tools = if !request.allowed_tools.is_empty() {
-            self.registry.subset(&request.allowed_tools)
-        } else if let Some(definition) = &definition {
-            if definition.tools.is_empty() {
-                self.registry.for_subagent()
-            } else {
-                self.registry.subset(&definition.tools)
-            }
-        } else {
-            self.registry.for_subagent()
-        };
-        // A definition can explicitly deny tools even when the allowlist (or
-        // the default subagent set) would otherwise include them.
+        // Resolve the child toolset once, mirroring what the permission
+        // engine assumes in `authorize`: per-run allowlist, then definition,
+        // then the read-only default set, then deny/capability narrowing.
+        let mut tools = self
+            .registry
+            .resolve_subagent_tools(&request.allowed_tools, definition.as_ref());
         if let Some(definition) = &definition {
-            if !definition.deny.is_empty() {
-                tools = tools.without(&definition.deny);
-            }
             let capability = self
                 .config
                 .agents
@@ -343,18 +344,30 @@ impl SessionSubagentRunner {
 
         let mut config = (*self.config).clone();
         let configured_steps = config.general.max_subagent_steps;
-        let clamped_steps = configured_steps.clamp(2, MAX_SUBAGENT_STEPS);
-        if (configured_steps == 0 || configured_steps != clamped_steps)
+        let base_steps = if configured_steps == 0 {
+            MAX_SUBAGENT_STEPS
+        } else {
+            configured_steps.clamp(2, MAX_SUBAGENT_STEPS)
+        };
+        if configured_steps != 0
+            && configured_steps != base_steps
             && !self.shared.step_clamp_warned.swap(true, Ordering::Relaxed)
         {
             tracing::warn!(
                 configured = configured_steps,
-                used = clamped_steps,
-                "general.max_subagent_steps is clamped to {clamped_steps}; \
-                 0 is treated as the minimum, not unlimited"
+                used = base_steps,
+                "general.max_subagent_steps is clamped to {base_steps}; \
+                 agent definitions may set their own max_steps"
             );
         }
-        config.general.max_steps = clamped_steps;
+        // A definition's max_steps overrides the global default and is not
+        // clamped to the built-in ceiling: it is an explicit per-agent choice.
+        let effective_steps = definition
+            .as_ref()
+            .and_then(|definition| definition.max_steps)
+            .map(|steps| steps.max(2))
+            .unwrap_or(base_steps);
+        config.general.max_steps = effective_steps;
         if let Some(approval) = definition.as_ref().and_then(|agent| agent.approval) {
             config.general.approval_mode = approval;
         }
@@ -363,19 +376,10 @@ impl SessionSubagentRunner {
         // A subagent is treated as mutating only when it actually has a tool
         // that can change the workspace; read-only research sets include
         // bookkeeping tools like todo_write and ask_user.
-        let mutating = tools.names().iter().any(|name| {
-            matches!(
-                *name,
-                "write_file"
-                    | "edit_file"
-                    | "multi_edit"
-                    | "apply_patch"
-                    | "replace_symbol"
-                    | "run_shell"
-                    | "test_runner"
-                    | "lsp_rename"
-            )
-        });
+        let mutating = tools
+            .names()
+            .iter()
+            .any(|name| crate::tools::is_subagent_mutation_tool(name));
         let role = if let Some(definition) = &definition {
             definition.prompt.clone()
         } else if mutating {
@@ -429,7 +433,37 @@ impl SessionSubagentRunner {
         }
 
         session.set_interrupt_token(Arc::clone(&handle.interrupt));
-        let mut sink = |_event| {};
+        // Forward the child's activity to the parent bus so the agents rail
+        // shows what the subagent is doing in real time instead of only its
+        // final status.
+        let live_bus = self.bus.clone();
+        let live_id = id.clone();
+        let live_description = description.clone();
+        let mut sink = move |event: AgentEvent| {
+            let line = match &event {
+                AgentEvent::ToolCall {
+                    name, arguments, ..
+                } => Some(format!("→ {} {}", name, one_line(arguments, 120))),
+                AgentEvent::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    let mark = if *is_error { "✗" } else { "✓" };
+                    Some(format!("{mark} {name}: {}", one_line(output, 160)))
+                }
+                AgentEvent::Status(status) => Some(one_line(status, 120)),
+                _ => None,
+            };
+            if let Some(line) = line {
+                live_bus.publish(Event::SubagentActivity {
+                    id: Some(live_id.clone()),
+                    description: live_description.clone(),
+                    line,
+                });
+            }
+        };
         let mut result = session.run_turn(&request.prompt, &mut sink).await;
         loop {
             let interrupted = handle.interrupt.load(Ordering::SeqCst);
@@ -773,14 +807,7 @@ fn lines_for(messages: &[Message]) -> Vec<String> {
 }
 
 fn subagent_system_prompt(cwd: &Path) -> String {
-    format!(
-        "You are a read-only research subagent working in {cwd}.\n\
-         Use read_file, grep, glob, list_dir, git_status and git_diff to investigate.\n\
-         You cannot modify files or run shell commands. Never claim to have changed anything.\n\
-         Return a concise report of at most ~15 lines, with concrete file paths and line numbers.\n\
-         If you cannot answer, state exactly what is missing.",
-        cwd = cwd.display()
-    )
+    crate::agents::default_subagent_prompt(cwd)
 }
 
 #[cfg(test)]
@@ -1271,6 +1298,116 @@ mod tests {
         assert!(prompt.contains("<conventions>"));
         assert!(prompt.contains("Always use tabs."));
         assert!(prompt.contains("read-only research subagent"));
+    }
+
+    #[tokio::test]
+    async fn definition_max_steps_overrides_the_global_ceiling() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/agents/grinder.md"),
+            "---\ndescription: Grinder\ntools: [write_file]\nmax_steps: 2\n---\nYou keep working.",
+        )
+        .unwrap();
+        let provider = ScriptedProvider::new(
+            (0..6)
+                .map(|index| write_call(&format!("f{index}.txt"), "x"))
+                .collect(),
+        );
+        let runner = runner_with(dir.path(), provider, Config::default(), false, Vec::new());
+        let output = runner
+            .run(SubagentRequest {
+                description: "grind".to_string(),
+                prompt: "go".to_string(),
+                agent: Some("grinder".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // The definition's max_steps: 2 stops the run well before the
+        // scripted six calls would be exhausted.
+        assert!(
+            output.steps <= 3,
+            "definition max_steps must bound the run, got {} steps",
+            output.steps
+        );
+        assert!(output.tool_calls <= 2);
+    }
+
+    #[tokio::test]
+    async fn definition_max_depth_zero_blocks_delegation_entirely() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".palicode/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".palicode/agents/solo.md"),
+            "---\ndescription: Solo\ntools: [write_file]\nmax_depth: 0\n---\nYou work alone.",
+        )
+        .unwrap();
+        let runner = runner(dir.path());
+        let err = runner
+            .run(SubagentRequest {
+                description: "solo".to_string(),
+                prompt: "go".to_string(),
+                agent: Some("solo".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("recursion limit"),
+            "max_depth: 0 must refuse to spawn, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_activity_streams_to_the_parent_bus() {
+        let dir = tempdir().unwrap();
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let ctx = ToolContext::from_config(dir.path(), &ToolsConfig::default()).unwrap();
+        let provider = ScriptedProvider::new(vec![
+            write_call("streamed.txt", "content"),
+            ChatResponse {
+                content: "done".to_string(),
+                ..ChatResponse::default()
+            },
+        ]);
+        let runner = SessionSubagentRunner::new(
+            provider,
+            "echo".to_string(),
+            None,
+            ToolRegistry::with_defaults(),
+            ctx,
+            Arc::new(Config::default()),
+            bus.clone(),
+            0,
+            false,
+            Vec::new(),
+        );
+        let output = runner
+            .run(SubagentRequest {
+                description: "stream".to_string(),
+                prompt: "go".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.summary, "done");
+        let mut activities = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Event::SubagentActivity {
+                description, line, ..
+            } = event
+            {
+                activities.push((description, line));
+            }
+        }
+        assert!(
+            activities
+                .iter()
+                .any(|(description, line)| description == "stream" && line.contains("write_file")),
+            "expected a live tool-call activity event, got: {activities:?}"
+        );
     }
 
     #[tokio::test]

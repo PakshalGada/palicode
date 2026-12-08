@@ -313,16 +313,7 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             description: "Make changes: edit files, run commands, and verify.".to_string(),
             tools: Vec::new(),
             model: None,
-            prompt: "You are the build agent. Implement tasks end-to-end: make the change, verify \
-                     it by running the right test, build, or check, and report the outcome.\n\
-                     Read files before editing. Keep diffs minimal and focused, and match the \
-                     surrounding style.\n\
-                     Report what changed with concrete evidence (test/build output or git diff) \
-                     and cite paths as path:line.\n\
-                     Do not commit, push, or open PRs unless the user explicitly asks.\n\
-                     When a request is ambiguous or destructive, ask for clarification instead \
-                     of guessing. If you are blocked, say what remains."
-                .to_string(),
+            prompt: include_str!("prompts/build.md").to_string(),
             source: AgentSource::BuiltIn,
             mode: AgentMode::Primary,
             deny: Vec::new(),
@@ -345,18 +336,7 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             // toolset and relies on permissions instead of hiding tools.
             tools: Vec::new(),
             model: None,
-            prompt: "You are the plan agent. You research and design; you do not implement.\n\
-                     Explore with read-only tools and prefer read-only shell commands.\n\
-                     Produce an ordered plan with concrete steps: files to touch, the approach, \
-                     and the verification command for each step. State trade-offs and risks.\n\
-                     Do not edit project files or configuration.\n\
-                     Write the plan to .palicode/PLAN.md (create or replace) and call the \
-                     submit_plan tool when it is ready for review. If the user requests changes, \
-                     revise the plan file, increment the detail where needed, and call submit_plan \
-                     again.\n\
-                     After approval, the user or harness switches to the build agent to implement \
-                     the plan."
-                .to_string(),
+            prompt: include_str!("prompts/plan.md").to_string(),
             source: AgentSource::BuiltIn,
             mode: AgentMode::Primary,
             deny: Vec::new(),
@@ -369,7 +349,60 @@ fn builtin_agents() -> Vec<AgentDefinition> {
             background: false,
             policy: Vec::new(),
         },
+        AgentDefinition {
+            name: "explore".to_string(),
+            description: "Read-only research subagent: locate code, map call sites, and report \
+                 path:line findings. Delegate read-only investigation here to keep the \
+                 primary context small."
+                .to_string(),
+            tools: Vec::new(),
+            model: None,
+            prompt: include_str!("prompts/explore.md").to_string(),
+            source: AgentSource::BuiltIn,
+            mode: AgentMode::Subagent,
+            deny: Vec::new(),
+            approval: None,
+            deny_edits: false,
+            write_allow: Vec::new(),
+            capability: AgentCapability::ReadOnly,
+            max_depth: Some(0),
+            max_steps: None,
+            background: false,
+            policy: Vec::new(),
+        },
+        AgentDefinition {
+            name: "general".to_string(),
+            description:
+                "Full-toolset delegated agent: implements a self-contained task end-to-end \
+                 and verifies it. Runs with the parent's approval rules; pair with \
+                 worktree=true for isolated changes."
+                    .to_string(),
+            tools: vec!["*".to_string()],
+            model: None,
+            prompt: include_str!("prompts/general.md").to_string(),
+            source: AgentSource::BuiltIn,
+            mode: AgentMode::Subagent,
+            deny: Vec::new(),
+            approval: None,
+            deny_edits: false,
+            write_allow: Vec::new(),
+            capability: AgentCapability::All,
+            max_depth: None,
+            max_steps: None,
+            background: false,
+            policy: Vec::new(),
+        },
     ]
+}
+
+/// The role prompt used when a `task` delegation names no agent definition.
+/// The markdown lives in `prompts/subagent_default.md` with a `{cwd}`
+/// placeholder so it stays diffable with the other built-in prompts.
+pub fn default_subagent_prompt(cwd: &Path) -> String {
+    include_str!("prompts/subagent_default.md")
+        .replace("{cwd}", &cwd.display().to_string())
+        .trim()
+        .to_string()
 }
 
 fn parse_agent(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
@@ -631,6 +664,31 @@ mod tests {
         assert!(plan.deny_edits);
         assert_eq!(plan.write_allow, vec![".palicode/PLAN.md"]);
         assert!(!registry.prompt_index().contains("build"));
+    }
+
+    #[test]
+    fn builtins_include_explore_and_general_subagents() {
+        let dir = tempdir().unwrap();
+        let registry = AgentRegistry::load(dir.path(), true);
+        let subagents: Vec<&str> = registry
+            .subagents()
+            .iter()
+            .map(|agent| agent.name.as_str())
+            .collect();
+        assert!(subagents.contains(&"explore"), "subagents: {subagents:?}");
+        assert!(subagents.contains(&"general"), "subagents: {subagents:?}");
+        let explore = registry.get("explore").unwrap();
+        assert_eq!(explore.capability, AgentCapability::ReadOnly);
+        assert!(explore.tools.is_empty());
+        assert_eq!(explore.max_depth, Some(0), "explore cannot delegate");
+        let general = registry.get("general").unwrap();
+        assert_eq!(general.tools, vec!["*"]);
+        assert_eq!(general.capability, AgentCapability::All);
+        // The delegation index advertises both so the parent model can pick.
+        let index = registry.prompt_index();
+        assert!(index.contains("explore"));
+        assert!(index.contains("general"));
+        assert!(index.contains("task(agent="));
     }
 
     #[test]

@@ -92,6 +92,29 @@ impl AgentPane {
         }
     }
 
+    /// Live progress line for a running entry. Unlike `update` it never
+    /// changes state, creates an entry, or overwrites the final summary —
+    /// it only refreshes the message shown while the child runs.
+    pub fn activity(&mut self, id: Option<String>, description: &str, line: String) {
+        let key = id.clone().unwrap_or_else(|| description.to_string());
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|entry| entry.description == description)
+            });
+        if let Some(index) = index {
+            let entry = &mut self.entries[index];
+            if id.is_some() {
+                entry.key = key;
+            }
+            entry.message = Some(line);
+        }
+    }
+
     pub fn set_transcript(
         &mut self,
         id: Option<String>,
@@ -305,6 +328,35 @@ mod tests {
         assert_eq!(pane.entries.len(), 1);
         assert_eq!(pane.entries[0].state, SubagentState::Finished);
         assert_eq!(pane.entries[0].message.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn activity_refreshes_the_live_line_without_changing_state() {
+        let mut pane = AgentPane::new();
+        pane.update(
+            "research".to_string(),
+            SubagentState::Started,
+            None,
+            Some("agent_1".to_string()),
+        );
+        pane.activity(
+            Some("agent_1".to_string()),
+            "research",
+            "→ grep \"config\"".to_string(),
+        );
+        assert_eq!(pane.entries.len(), 1);
+        assert_eq!(pane.entries[0].state, SubagentState::Started);
+        assert_eq!(
+            pane.entries[0].message.as_deref(),
+            Some("→ grep \"config\"")
+        );
+        // Activity for an unknown entry must not create one.
+        pane.activity(
+            Some("agent_9".to_string()),
+            "other",
+            "→ read_file".to_string(),
+        );
+        assert_eq!(pane.entries.len(), 1);
     }
 
     #[test]

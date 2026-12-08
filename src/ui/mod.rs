@@ -3,10 +3,12 @@
 pub mod agents;
 pub mod app;
 pub mod chat;
+pub mod clipboard;
 pub mod diff;
 pub mod markdown;
 pub mod math;
 pub mod motion;
+pub mod selection;
 pub mod theme;
 pub mod tool_line;
 pub mod util;

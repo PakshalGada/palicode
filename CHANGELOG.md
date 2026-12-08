@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **OpenCode Go routing:** the Console→Go retry now recognises the newer
+  “not your Go subscription / balance is empty” 402 body, and a successful
+  retry makes later requests use the Go gateway directly. Built-in presets with
+  usable credentials (including `opencode-go`) appear in the provider palette,
+  and `/provider <name>` switches to them.
+- **Select-to-copy:** drag with the left mouse button across the transcript,
+  diff, or agents pane to highlight text; releasing copies it through
+  `wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip`, falling back to OSC 52. `/copy` and
+  the last-error copy use the same path.
+- **Agent prompts rebuilt:** the `build` and `plan` system prompts are real
+  role documents (embedded Markdown in `src/agents/prompts/`) covering
+  approach, verification discipline, parallel tool calls, delegation
+  strategy, and reporting. The default subagent prompt moved to Markdown too,
+  and the base prompt gains the date and a parallel-call rule.
+- **Built-in subagents:** `explore` (read-only research, cannot delegate) and
+  `general` (full toolset, `tools: ["*"]`) ship with the binary and appear in
+  the delegation index, so `task(agent="explore")` works out of the box.
+- **Subagent enforcement:** per-agent `max_depth` (tightens the recursion
+  limit) and `max_steps` (overrides `general.max_subagent_steps`, unclamped)
+  from agent frontmatter are now enforced; previously they were parsed and
+  ignored.
+- **Delegation approval:** delegating a subagent whose resolved toolset can
+  mutate the workspace is no longer auto-approved by the read-only `task`
+  flag — it asks like a direct edit (and is denied in plan mode). The tool
+  resolution behind the check is shared with the runner, so the gate and the
+  child always agree.
+- **Live subagent activity:** child tool calls, results, and status stream to
+  the parent bus as `SubagentActivity` events; the agents rail shows the
+  current line instead of waiting for the final transcript.
+- **Background results wake the parent:** when a turn would end with unread
+  background-subagent results, they are injected and the turn continues
+  (bounded at two continuations) instead of waiting for the next prompt.
+- **Proactive compaction:** `maybe_compact` now runs in the turn loop
+  (bounded at two compactions per turn) so long turns free context before a
+  provider overflow error; the reactive recovery path is unchanged.
+- **Plan→build handoff:** approving a plan points the build agent at the
+  approved plan file as its first instruction.
 - **Plan review:** `submit_plan` stops the turn and opens a review overlay;
   approve to switch to Build or request changes. Plan state/path/revision
   persist in SQLite and survive compaction/resume.
