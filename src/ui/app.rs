@@ -7,7 +7,10 @@ use crate::credentials;
 use crate::event::{Event, SubagentState};
 use crate::provider::Message;
 use crate::share::ShareFormat;
-use crate::state::{SESSION_ACTIVE, SESSION_IDLE, SessionRecord, StateStore, now_epoch};
+use crate::state::{
+    QueuedPromptRecord, SESSION_ACTIVE, SESSION_IDLE, SessionRecord, SessionUiRecord, StateStore,
+    now_epoch,
+};
 use crate::tools::ToolContext;
 use crate::ui::agents::AgentPane;
 use crate::ui::chat::{ChatItem, ChatState, ReplyStats, ToolLogEntry};
@@ -20,8 +23,14 @@ use crate::ui::worker::{AgentCommand, ModelGroup, UiMessage};
 use crate::util::text::one_line;
 use anyhow::{Context, Result};
 use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEvent, MouseEventKind,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -31,7 +40,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Stdout;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -291,6 +300,12 @@ struct SearchState {
     restore_auto_scroll: bool,
 }
 
+struct HistoryState {
+    input: TextInput,
+    matches: Vec<String>,
+    selected: usize,
+}
+
 struct SessionUiState {
     chat: ChatState,
     tools: Vec<ToolLogEntry>,
@@ -302,6 +317,7 @@ struct SessionUiState {
     cache_write: u64,
     draft: String,
     queue: Vec<QueuedPrompt>,
+    stash: VecDeque<String>,
 }
 
 impl Default for SessionUiState {
@@ -317,6 +333,7 @@ impl Default for SessionUiState {
             cache_write: 0,
             draft: String::new(),
             queue: Vec::new(),
+            stash: VecDeque::new(),
         }
     }
 }
@@ -407,6 +424,7 @@ enum Overlay {
         scroll: u16,
     },
     Search(SearchState),
+    History(HistoryState),
 }
 
 #[derive(Debug, Clone)]
@@ -444,9 +462,12 @@ pub struct App {
     agents: AgentPane,
     input: TextInput,
     queue: std::collections::VecDeque<QueuedPrompt>,
+    stash: VecDeque<String>,
+    stash_cursor: Option<usize>,
     last_prompt: Option<String>,
     prompt_history: Vec<String>,
     history_cursor: Option<usize>,
+    pending_editor: bool,
     pastes: Vec<String>,
     paste_counter: usize,
     mention_files: Vec<String>,
@@ -610,9 +631,12 @@ impl App {
             agents: AgentPane::new(),
             input: TextInput::new(),
             queue: std::collections::VecDeque::new(),
+            stash: VecDeque::new(),
+            stash_cursor: None,
             last_prompt: None,
             prompt_history: Vec::new(),
             history_cursor: None,
+            pending_editor: false,
             pastes: Vec::new(),
             paste_counter: 0,
             mention_files,
@@ -713,6 +737,12 @@ impl App {
         let mut ticker = tokio::time::interval(Duration::from_millis(33));
         let mut painted = false;
         loop {
+            // Hand off to $VISUAL/$EDITOR before the next frame: the key handler
+            // has no terminal handle, so it only raises this flag.
+            if self.pending_editor {
+                self.pending_editor = false;
+                self.run_pending_editor(terminal);
+            }
             // Streaming tokens redraw at 30 fps; input echo and terminal
             // resizes still get 60 fps so typing never feels laggy.
             let settling = self.last_input.elapsed() > Duration::from_millis(150);
@@ -1024,6 +1054,10 @@ impl App {
             Some(Overlay::Search(state)) => state.matches.len(),
             _ => 0,
         };
+        let history_len = match &self.overlay {
+            Some(Overlay::History(state)) => state.matches.len(),
+            _ => 0,
+        };
         let Some(overlay) = &mut self.overlay else {
             return;
         };
@@ -1036,6 +1070,7 @@ impl App {
                     self.chat.scroll_to_line(line);
                 }
             }
+            Overlay::History(state) => step(&mut state.selected, history_len, delta),
             Overlay::Tasks { selected, .. } => step(selected, tasks_len, delta),
             Overlay::WorkflowRuns { selected, .. } => step(selected, workflow_len, delta),
             Overlay::Tools(state) => step(&mut state.selected, tools_len, delta),
@@ -1186,7 +1221,8 @@ impl App {
             | Some(Overlay::WorkflowRuns { .. })
             | Some(Overlay::WorkflowReport { .. })
             | Some(Overlay::Tasks { .. })
-            | Some(Overlay::Search(_)) => {}
+            | Some(Overlay::Search(_))
+            | Some(Overlay::History(_)) => {}
             None => {
                 if self.focus == Focus::Chat && self.chat_insert {
                     if text.contains('\n') || text.len() > 500 {
@@ -1503,12 +1539,20 @@ impl App {
 
     fn handle_chat_insert(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
-            self.cycle_history();
+            self.open_history();
             return;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && (key.code == KeyCode::Char('j') || key.code == KeyCode::Enter)
-        {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            self.stash_or_cycle();
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Enter {
+            if !self.steer() {
+                self.input.insert_newline();
+            }
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('j') {
             self.input.insert_newline();
             return;
         }
@@ -1545,6 +1589,10 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.input.insert_newline();
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    self.request_editor();
                     return;
                 }
                 _ => {}
@@ -2285,6 +2333,46 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::History(state) => match key.code {
+                KeyCode::Enter => {
+                    self.insert_history(state);
+                    close = true;
+                }
+                KeyCode::Up => state.selected = state.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    if !state.matches.is_empty() {
+                        state.selected = (state.selected + 1).min(state.matches.len() - 1);
+                    }
+                }
+                KeyCode::Char('k') if self.vim_nav_motion(key) => {
+                    state.selected = state.selected.saturating_sub(1);
+                }
+                KeyCode::Char('j') if self.vim_nav_motion(key) => {
+                    if !state.matches.is_empty() {
+                        state.selected = (state.selected + 1).min(state.matches.len() - 1);
+                    }
+                }
+                KeyCode::Backspace => {
+                    state.input.backspace();
+                    self.refresh_history(state);
+                }
+                KeyCode::Delete => {
+                    state.input.delete();
+                    self.refresh_history(state);
+                }
+                KeyCode::Left => state.input.left(),
+                KeyCode::Right => state.input.right(),
+                KeyCode::Home => state.input.home(),
+                KeyCode::End => state.input.end(),
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    state.input.insert(ch);
+                    self.refresh_history(state);
+                }
+                _ => {}
+            },
             Overlay::Sessions(state) => {
                 let entries = self.filtered_sessions(&state.filter.value());
                 match key.code {
@@ -2900,6 +2988,168 @@ impl App {
         self.input.set(self.prompt_history[index].clone());
     }
 
+    fn open_history(&mut self) {
+        if self.prompt_history.is_empty() {
+            // Fall back to the legacy cycling behaviour when there is nothing
+            // to search.
+            self.cycle_history();
+            return;
+        }
+        let matches = history_matches(&self.prompt_history, "");
+        self.overlay = Some(Overlay::History(HistoryState {
+            input: TextInput::new(),
+            matches,
+            selected: 0,
+        }));
+        self.dirty = true;
+    }
+
+    fn refresh_history(&self, state: &mut HistoryState) {
+        state.matches = history_matches(&self.prompt_history, &state.input.value());
+        state.selected = state.selected.min(state.matches.len().saturating_sub(1));
+    }
+
+    fn insert_history(&mut self, state: &HistoryState) {
+        if let Some(prompt) = state.matches.get(state.selected).cloned() {
+            self.input.set(prompt);
+            self.history_cursor = None;
+        }
+    }
+
+    /// `Ctrl+S`: save a non-empty draft, or cycle saved drafts on an empty (or
+    /// unchanged restored) composer.
+    fn stash_or_cycle(&mut self) {
+        let value = self.input.value();
+        let restored = self
+            .stash_cursor
+            .and_then(|index| self.stash.get(index))
+            .is_some_and(|entry| entry == &value);
+        if value.trim().is_empty() || restored {
+            self.cycle_stash();
+            return;
+        }
+        self.stash.push_front(value);
+        let mut seen = std::collections::HashSet::new();
+        self.stash.retain(|entry| seen.insert(entry.clone()));
+        while self.stash.len() > 5 {
+            self.stash.pop_back();
+        }
+        self.stash_cursor = None;
+        self.input.clear();
+        self.notify(
+            format!("Stashed draft ({} saved)", self.stash.len()),
+            self.theme.palette.accent,
+        );
+    }
+
+    fn cycle_stash(&mut self) {
+        if self.stash.is_empty() {
+            self.notify(
+                "Stash is empty — Ctrl+S saves a draft",
+                self.theme.palette.dim,
+            );
+            return;
+        }
+        let len = self.stash.len();
+        let next = match self.stash_cursor {
+            Some(index) => (index + 1) % len,
+            None => 0,
+        };
+        self.stash_cursor = Some(next);
+        let text = self.stash[next].clone();
+        self.input.set(text);
+        self.notify(
+            format!("Stash {}/{}", next + 1, len),
+            self.theme.palette.accent,
+        );
+    }
+
+    /// `Ctrl+Enter` while busy with an empty composer and queued work steers:
+    /// stop the running turn so `TurnFinished` dispatches the queue head.
+    fn steer(&mut self) -> bool {
+        if !(self.busy && self.input.is_empty() && !self.queue.is_empty()) {
+            return false;
+        }
+        self.interrupt
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.status_text = "steering".to_string();
+        self.notify("Steering…", self.theme.palette.warning);
+        true
+    }
+
+    fn request_editor(&mut self) {
+        self.pending_editor = true;
+        self.dirty = true;
+    }
+
+    fn run_pending_editor(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
+        let draft = self.input.value();
+        let command = EditorCommand::from_env();
+        let outcome = match self.suspend_terminal(terminal) {
+            Ok(()) => editor_flow(&draft, &command, &ProcessEditor),
+            Err(err) => EditorOutcome::Failed(format!("cannot suspend terminal: {err}")),
+        };
+        let resumed = self.resume_terminal(terminal);
+        match outcome {
+            EditorOutcome::Replaced(text) => {
+                self.input.set(text);
+                self.notify("Draft updated from editor", self.theme.palette.success);
+            }
+            EditorOutcome::Cancelled => {
+                self.notify("Editor closed — draft unchanged", self.theme.palette.dim);
+            }
+            EditorOutcome::Failed(err) => {
+                self.notify(format!("Editor failed: {err}"), self.theme.palette.error);
+            }
+        }
+        if let Err(err) = resumed {
+            self.notify(
+                format!("Terminal restore failed: {err}"),
+                self.theme.palette.error,
+            );
+        }
+        self.stash_cursor = None;
+        self.last_input = Instant::now();
+        self.dirty = true;
+    }
+
+    fn suspend_terminal(
+        &self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    ) -> std::io::Result<()> {
+        disable_raw_mode()?;
+        let mut out = std::io::stdout();
+        if self.keyboard_enhanced {
+            execute!(out, PopKeyboardEnhancementFlags)?;
+        }
+        if self.config.tui.mouse {
+            execute!(out, DisableMouseCapture)?;
+        }
+        execute!(out, DisableBracketedPaste, LeaveAlternateScreen)?;
+        terminal.show_cursor()?;
+        Ok(())
+    }
+
+    fn resume_terminal(
+        &self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    ) -> std::io::Result<()> {
+        enable_raw_mode()?;
+        let mut out = std::io::stdout();
+        execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+        if self.config.tui.mouse {
+            execute!(out, EnableMouseCapture)?;
+        }
+        if self.keyboard_enhanced {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        terminal.clear()?;
+        Ok(())
+    }
+
     fn expand_pastes(&self, text: String) -> String {
         let mut text = text;
         for (index, paste) in self.pastes.iter().enumerate() {
@@ -2970,9 +3220,10 @@ impl App {
     }
 
     fn submit_input(&mut self) {
+        let original = self.input.value();
         let value = self.input.take();
         let value = self.expand_pastes(value);
-        let value = value.trim().to_string();
+        let mut value = value.trim().to_string();
         if value.is_empty() {
             return;
         }
@@ -2980,6 +3231,19 @@ impl App {
             self.input.set(value);
             self.notify("Restoring session… one moment", self.theme.palette.warning);
             return;
+        }
+        if !value.starts_with('/') && !value.starts_with('!') {
+            match expand_mention_ranges(&self.ctx.cwd, &value) {
+                Ok(expanded) => value = expanded,
+                Err(err) => {
+                    self.input.set(original);
+                    self.notify(
+                        format!("Mention range failed: {err}"),
+                        self.theme.palette.warning,
+                    );
+                    return;
+                }
+            }
         }
         if self.busy {
             if value.starts_with('/') || value.starts_with('!') {
@@ -3377,6 +3641,51 @@ impl App {
         if value == "/search" || value.starts_with("/search ") {
             let query = value.strip_prefix("/search").map(str::trim).unwrap_or("");
             self.open_search(query);
+            return;
+        }
+        if value == "/editor" {
+            self.request_editor();
+            return;
+        }
+        if value == "/stash" || value.starts_with("/stash ") {
+            let argument = value.strip_prefix("/stash").map(str::trim).unwrap_or("");
+            if argument.is_empty() {
+                if self.stash.is_empty() {
+                    self.notify(
+                        "Stash is empty — Ctrl+S saves a draft",
+                        self.theme.palette.dim,
+                    );
+                } else {
+                    let listing = self
+                        .stash
+                        .iter()
+                        .enumerate()
+                        .map(|(index, draft)| {
+                            format!(
+                                "  {}. {}",
+                                index + 1,
+                                truncate_chars(&draft.replace('\n', " "), 80)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.chat.push_info(format!(
+                        "Stashed drafts (most recent first):\n{listing}\nRestore with /stash <n>"
+                    ));
+                }
+            } else {
+                match argument.parse::<usize>() {
+                    Ok(index) if index >= 1 && index <= self.stash.len() => {
+                        self.stash_cursor = Some(index - 1);
+                        self.input.set(self.stash[index - 1].clone());
+                        self.notify(format!("Restored stash {index}"), self.theme.palette.accent);
+                    }
+                    _ => self.notify(
+                        format!("Usage: /stash <1..{}>", self.stash.len()),
+                        self.theme.palette.warning,
+                    ),
+                }
+            }
             return;
         }
         if value == "/hooks" {
@@ -3943,6 +4252,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.save_session_ui();
         let title = self.current_session_title();
         let turns = self
             .session_meta
@@ -4094,6 +4404,7 @@ impl App {
             cache_write: self.cache_write,
             draft: self.input.take(),
             queue: self.queue.iter().cloned().collect(),
+            stash: self.stash.clone(),
         };
         self.session_states
             .insert(self.current_session.clone(), state);
@@ -4110,9 +4421,64 @@ impl App {
         self.cache_write = state.cache_write;
         self.input.set(state.draft);
         self.queue = state.queue.into_iter().collect();
+        self.stash = state.stash;
+        self.stash_cursor = None;
         self.chat.tail_lines = self.config.tui.tool_tail_lines as usize;
         self.chat.tool_density = self.config.tui.tool_density;
         self.chat.code_wrap = self.config.tui.code_wrap;
+    }
+
+    fn session_ui_record(&self) -> SessionUiRecord {
+        SessionUiRecord {
+            draft: self.input.value(),
+            queue: self
+                .queue
+                .iter()
+                .map(|prompt| QueuedPromptRecord {
+                    text: prompt.text.clone(),
+                    queued_at: prompt.queued_at,
+                })
+                .collect(),
+            stash: self.stash.iter().cloned().collect(),
+        }
+    }
+
+    fn save_session_ui(&self) {
+        if let Some(store) = &self.store {
+            let _ = store.save_session_ui(&self.current_session, &self.session_ui_record());
+        }
+    }
+
+    fn persisted_session_ui(&self, id: &str) -> SessionUiRecord {
+        self.store
+            .as_ref()
+            .and_then(|store| store.load_session_ui(id).ok().flatten())
+            .unwrap_or_default()
+    }
+
+    /// Apply persisted composer state after hydration without clobbering text
+    /// the user has already started typing.
+    fn load_current_session_ui(&mut self) {
+        let record = self.persisted_session_ui(&self.current_session);
+        if record == SessionUiRecord::default() {
+            return;
+        }
+        if self.input.is_empty() {
+            self.input.set(record.draft);
+        }
+        if self.queue.is_empty() {
+            self.queue = record
+                .queue
+                .into_iter()
+                .map(|prompt| QueuedPrompt {
+                    text: prompt.text,
+                    queued_at: prompt.queued_at,
+                })
+                .collect();
+        }
+        if self.stash.is_empty() {
+            self.stash = record.stash.into_iter().collect();
+        }
     }
 
     fn new_session(&mut self) {
@@ -4127,6 +4493,7 @@ impl App {
         if let Some(store) = &self.store {
             let _ = store.set_status(&previous, SESSION_IDLE);
         }
+        self.save_session_ui();
         self.stash_current_state();
         let id = uuid::Uuid::new_v4().to_string();
         let now = now_epoch();
@@ -4191,12 +4558,14 @@ impl App {
             let _ = store.set_status(&previous, SESSION_IDLE);
             let _ = store.set_active_session(&id);
         }
+        self.save_session_ui();
         self.stash_current_state();
         if !self.session_states.contains_key(&id)
             && let Some(store) = &self.store
             && let Ok(messages) = store.load_messages(&id)
         {
             let (chat, tools) = ChatState::restore(&messages);
+            let persisted = self.persisted_session_ui(&id);
             self.session_states.insert(
                 id.clone(),
                 SessionUiState {
@@ -4208,8 +4577,16 @@ impl App {
                     tokens_out: 0,
                     cache_read: 0,
                     cache_write: 0,
-                    draft: String::new(),
-                    queue: Vec::new(),
+                    draft: persisted.draft,
+                    queue: persisted
+                        .queue
+                        .into_iter()
+                        .map(|prompt| QueuedPrompt {
+                            text: prompt.text,
+                            queued_at: prompt.queued_at,
+                        })
+                        .collect(),
+                    stash: persisted.stash.into_iter().collect(),
                 },
             );
         }
@@ -4691,6 +5068,7 @@ impl App {
                         "Recovered interrupted session: {recovered} (press s to switch)"
                     ));
                 }
+                self.load_current_session_ui();
                 self.dirty = true;
             }
             UiMessage::MentionsLoaded(files) => {
@@ -4785,6 +5163,7 @@ impl App {
                     self.input.set(next.text);
                     self.submit_input();
                 }
+                self.save_session_ui();
             }
         }
         self.dirty = true;
@@ -5121,6 +5500,7 @@ impl App {
                 } => self.render_info(frame, title, report, *scroll),
                 Overlay::Tasks { selected, scroll } => self.render_tasks(frame, *selected, *scroll),
                 Overlay::Search(state) => self.render_search(frame, state),
+                Overlay::History(state) => self.render_history(frame, state),
             }
         }
         self.overlay = overlay;
@@ -5353,11 +5733,11 @@ impl App {
             let editor = if self.chat_insert { "insert" } else { "normal" };
             let hints = if self.chat_insert {
                 if self.busy {
-                    "Esc stop · Enter queue · Ctrl+K commands"
+                    "Esc stop · Enter queue · ^↵ steer · Ctrl+K commands"
                 } else if self.keyboard_enhanced {
-                    "Enter send · Shift+Enter newline · Shift+Tab plan/build · Ctrl+F search · Ctrl+K · ? help"
+                    "Enter send · Shift+Enter newline · Ctrl+S stash · Ctrl+R history · Alt+G editor · Shift+Tab plan/build · Ctrl+F search · ? help"
                 } else {
-                    "Enter send · Ctrl+J newline · Shift+Tab plan/build · Ctrl+F search · Ctrl+K · ? help"
+                    "Enter send · Ctrl+J newline · Ctrl+S stash · Ctrl+R history · Alt+G editor · Shift+Tab plan/build · Ctrl+F search · ? help"
                 }
             } else {
                 "i insert · [ ] turns · y/Y copy · Q quote · o tools · n/N search · ? help"
@@ -5384,7 +5764,7 @@ impl App {
             (
                 truncate_chars(
                     &format!(
-                        "Esc stop · Enter queue · {}{elapsed}",
+                        "Esc stop · Enter queue · ^↵ steer · {}{elapsed}",
                         truncate_chars(&self.status_text, 32)
                     ),
                     area.width.saturating_sub(14) as usize,
@@ -5566,7 +5946,7 @@ impl App {
             .front()
             .map(|queued| now_epoch().saturating_sub(queued.queued_at).max(0))
             .unwrap_or(0);
-        let hint = " Ctrl+X remove ";
+        let hint = " Ctrl+X remove · ^↵ steer ";
         let hint_width = display_width(hint) as u16;
         let left_width = area.width.saturating_sub(hint_width).max(1) as usize;
         let left = truncate_chars(
@@ -5654,6 +6034,7 @@ impl App {
                     ));
                 }
             }
+            self.render_multiline_marker(frame, inner, true);
             return;
         }
 
@@ -5694,11 +6075,35 @@ impl App {
             rendered.push(Line::from(""));
         }
         frame.render_widget(Paragraph::new(Text::from(rendered)), area);
+        self.render_multiline_marker(frame, area, false);
         if focused {
             let x = area.x + 2 + cursor_col.min(width.saturating_sub(1)) as u16;
             let y = area.y + cursor_line.min(area.height.saturating_sub(1) as usize) as u16;
             frame.set_cursor_position(Position::new(x, y));
         }
+    }
+
+    fn render_multiline_marker(&self, frame: &mut Frame, area: Rect, boxed: bool) {
+        if !self.input.value().contains('\n') || area.height == 0 {
+            return;
+        }
+        let text = "[multiline]";
+        let width = display_width(text) as u16;
+        if area.width <= width + 1 {
+            return;
+        }
+        let rect = Rect {
+            x: area.right().saturating_sub(width),
+            y: area.bottom().saturating_sub(1),
+            width,
+            height: 1,
+        };
+        let style = if boxed {
+            self.theme.faint().bg(self.theme.palette.input_bg)
+        } else {
+            self.theme.faint()
+        };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
     }
 
     fn render_follow_chip(&self, frame: &mut Frame, area: Rect) {
@@ -6608,7 +7013,7 @@ impl App {
             ),
             help_line(
                 "Chat",
-                "Esc normal · i/Enter insert · Enter send · Shift+Enter (or Ctrl+J) newline · Up/Down scroll · Ctrl+A/Home/End line · Ctrl+W/U delete · Alt+Left/Right word · g/G top/bottom · z thinking · [ ] turn focus · y/Y copy turn/code · Q quote · o turn tools",
+                "Esc normal · i/Enter insert · Enter send · Shift+Enter (or Ctrl+J) newline · Ctrl+R history search · Ctrl+S stash/cycle · Alt+G editor · Ctrl+Enter steer (busy, empty) · Up/Down scroll · Ctrl+A/Home/End line · Ctrl+W/U delete · Alt+Left/Right word · g/G top/bottom · z thinking · [ ] turn focus · y/Y copy turn/code · Q quote · o turn tools",
                 &self.theme,
             ),
             help_line(
@@ -6633,7 +7038,7 @@ impl App {
             ),
             help_line(
                 "Chat commands",
-                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /export · /search <text> · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
+                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /export · /search <text> · /stash [n] · /editor · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
                 &self.theme,
             ),
             help_line(
@@ -6844,6 +7249,101 @@ impl App {
             Paragraph::new(Line::from(Span::styled(
                 format!(
                     " {} match(es) · Up/Down or j/k select · Enter jump · Esc restore",
+                    state.matches.len()
+                ),
+                self.theme.faint(),
+            ))),
+            sections[3],
+        );
+    }
+
+    fn render_history(&self, frame: &mut Frame, state: &HistoryState) {
+        let popup = popup_rect(frame.area(), 64, 70);
+        let inner = popup_block(frame, popup, "Prompt history", &self.theme);
+        let sections = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+        let (visible, cursor_col) = state
+            .input
+            .window(sections[0].width.saturating_sub(3) as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("> ", Style::default().fg(self.theme.palette.accent)),
+                Span::styled(
+                    if visible.is_empty() {
+                        "filter prompt history…".to_string()
+                    } else {
+                        visible
+                    },
+                    if state.input.is_empty() {
+                        self.theme.dim()
+                    } else {
+                        self.theme.text()
+                    },
+                ),
+            ])),
+            sections[0],
+        );
+        frame.set_cursor_position(Position::new(
+            (sections[0].x + 2 + cursor_col as u16).min(sections[0].right().saturating_sub(1)),
+            sections[0].y,
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(sections[1].width as usize),
+                self.theme.dim(),
+            ))),
+            sections[1],
+        );
+
+        let height = sections[2].height as usize;
+        let offset = state.selected.saturating_sub(height.saturating_sub(1));
+        let mut lines: Vec<Line> = state
+            .matches
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(index, prompt)| {
+                let style = if index == state.selected {
+                    Style::default()
+                        .bg(self.theme.palette.selection_bg)
+                        .fg(self.theme.palette.fg)
+                } else {
+                    self.theme.text()
+                };
+                Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        truncate_chars(
+                            &prompt.replace('\n', " "),
+                            sections[2].width.saturating_sub(3) as usize
+                        )
+                    ),
+                    style,
+                ))
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                if state.input.is_empty() {
+                    "  no prompts yet"
+                } else {
+                    "  no matches"
+                },
+                self.theme.dim(),
+            )));
+        }
+        frame.render_widget(Paragraph::new(Text::from(lines)), sections[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    " {} match(es) · Up/Down or j/k select · Enter insert · Esc cancel",
                     state.matches.len()
                 ),
                 self.theme.faint(),
@@ -7669,6 +8169,207 @@ fn wrap_input_line(line: &str, width: usize) -> Vec<String> {
     chunks
 }
 
+fn history_matches(history: &[String], query: &str) -> Vec<String> {
+    let needle = query.trim().to_ascii_lowercase();
+    history
+        .iter()
+        .rev()
+        .filter(|prompt| needle.is_empty() || prompt.to_ascii_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditorCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+impl EditorCommand {
+    fn from_env() -> Self {
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        Self::from_values(visual.as_deref(), editor.as_deref())
+    }
+
+    fn from_values(visual: Option<&str>, editor: Option<&str>) -> Self {
+        let raw = visual
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| editor.map(str::trim).filter(|value| !value.is_empty()))
+            .unwrap_or("vi");
+        let mut parts = split_editor_command(raw);
+        let program = parts.remove(0);
+        Self {
+            program,
+            args: parts,
+        }
+    }
+}
+
+fn split_editor_command(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        if quote.is_none() && (ch == '"' || ch == '\'') {
+            quote = Some(ch);
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if ch.is_whitespace() && quote.is_none() {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        parts.push("vi".to_string());
+    }
+    parts
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorOutcome {
+    Cancelled,
+    Replaced(String),
+    Failed(String),
+}
+
+trait EditorRunner {
+    fn run(&self, command: &EditorCommand, path: &std::path::Path) -> std::io::Result<bool>;
+}
+
+struct ProcessEditor;
+
+impl EditorRunner for ProcessEditor {
+    fn run(&self, command: &EditorCommand, path: &std::path::Path) -> std::io::Result<bool> {
+        let status = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .arg(path)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()?;
+        Ok(status.success())
+    }
+}
+
+fn editor_tempfile() -> std::io::Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("palicode-draft-{}-{nanos}-{unique}.md", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+fn editor_flow(draft: &str, command: &EditorCommand, runner: &dyn EditorRunner) -> EditorOutcome {
+    let path = match editor_tempfile() {
+        Ok(path) => path,
+        Err(err) => return EditorOutcome::Failed(err.to_string()),
+    };
+    let outcome = (|| -> std::io::Result<EditorOutcome> {
+        std::fs::write(&path, draft)?;
+        let success = runner.run(command, &path)?;
+        let edited = std::fs::read_to_string(&path)?;
+        if !success || edited.trim().is_empty() || edited == draft {
+            Ok(EditorOutcome::Cancelled)
+        } else {
+            Ok(EditorOutcome::Replaced(edited))
+        }
+    })();
+    let _ = std::fs::remove_file(&path);
+    outcome.unwrap_or_else(|err| EditorOutcome::Failed(err.to_string()))
+}
+
+/// Expand `@path#L10-L20` / `@path#10-20` tokens into fenced code blocks.
+///
+/// Plain `@path` mentions are left untouched: the agent already resolves them.
+fn expand_mention_ranges(cwd: &std::path::Path, text: &str) -> std::result::Result<String, String> {
+    let regex = regex::Regex::new(r"@([^\s#]+)#(?:L)?(\d+)(?:-(?:L)?(\d*))?")
+        .expect("mention range regex is valid");
+    let mut output = String::new();
+    let mut last = 0;
+    for captures in regex.captures_iter(text) {
+        let Some(whole) = captures.get(0) else {
+            continue;
+        };
+        let path = captures
+            .get(1)
+            .map(|capture| capture.as_str())
+            .unwrap_or("");
+        let start: usize = captures[2]
+            .parse()
+            .map_err(|_| format!("invalid start line in {}", whole.as_str()))?;
+        let end = match captures.get(3) {
+            None => Some(start),
+            Some(capture) if capture.as_str().is_empty() => None,
+            Some(capture) => Some(
+                capture
+                    .as_str()
+                    .parse()
+                    .map_err(|_| format!("invalid end line in {}", whole.as_str()))?,
+            ),
+        };
+        output.push_str(&text[last..whole.start()]);
+        output.push_str(
+            &mention_block(cwd, path, start, end)
+                .map_err(|err| format!("{}: {err}", whole.as_str()))?,
+        );
+        last = whole.end();
+    }
+    output.push_str(&text[last..]);
+    Ok(output)
+}
+
+fn mention_block(
+    cwd: &std::path::Path,
+    path: &str,
+    start: usize,
+    end: Option<usize>,
+) -> std::result::Result<String, String> {
+    if start == 0 {
+        return Err("line numbers start at 1".to_string());
+    }
+    let full = cwd.join(path);
+    let content = std::fs::read_to_string(&full)
+        .map_err(|err| format!("cannot read {}: {err}", full.display()))?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Err("file is empty".to_string());
+    }
+    let count = lines.len();
+    let start = start.min(count);
+    let end = end.unwrap_or(count).min(count);
+    if end < start {
+        return Err(format!("end line {end} is before start line {start}"));
+    }
+    let body = lines[start - 1..end].join("\n");
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("");
+    Ok(format!("```{extension}\n{body}\n```"))
+}
+
 fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
     vec![
         (
@@ -7707,6 +8408,8 @@ fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
         ("copy", "Copy the transcript to the clipboard", false),
         ("export", "Write the transcript to a file", true),
         ("search", "Search the transcript", true),
+        ("stash", "List or restore stashed drafts", true),
+        ("editor", "Edit the draft in $VISUAL/$EDITOR", false),
         ("rename", "Rename the current session", true),
         ("compact", "Compact older context", true),
         ("continue", "Ask the model to continue the last turn", false),
@@ -8412,13 +9115,372 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_r_recalls_prompt_history() {
+    fn ctrl_r_opens_incremental_history_search() {
         let dir = tempdir().unwrap();
         let (mut app, _rx) = test_app(dir.path());
         app.record_prompt("first prompt");
         app.record_prompt("second prompt");
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-        assert_eq!(app.input.value(), "second prompt");
+        let Some(Overlay::History(state)) = &app.overlay else {
+            panic!("expected the history overlay");
+        };
+        assert_eq!(state.matches, vec!["second prompt", "first prompt"]);
+
+        // Typing filters incrementally, newest first.
+        for ch in "first".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let Some(Overlay::History(state)) = &app.overlay else {
+            panic!("expected the history overlay");
+        };
+        assert_eq!(state.matches, vec!["first prompt"]);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.input.value(), "first prompt");
+    }
+
+    #[test]
+    fn ctrl_r_falls_back_to_cycling_when_history_is_empty() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(app.overlay.is_none());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn ctrl_s_stashes_and_cycles_drafts() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        for index in 0..7 {
+            app.input.set(format!("draft {index}"));
+            app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            assert!(app.input.is_empty());
+        }
+        assert_eq!(app.stash.len(), 5);
+        assert_eq!(app.stash.front().map(String::as_str), Some("draft 6"));
+        assert_eq!(app.stash.back().map(String::as_str), Some("draft 2"));
+
+        // Empty composer restores most recent, repeated presses walk older
+        // entries without losing them.
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.value(), "draft 6");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.value(), "draft 5");
+        assert_eq!(app.stash.len(), 5);
+
+        // Typing something new stashes instead of cycling.
+        app.input.set("fresh");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.input.is_empty());
+        assert_eq!(app.stash.front().map(String::as_str), Some("fresh"));
+        assert_eq!(app.stash.len(), 5);
+    }
+
+    #[test]
+    fn slash_stash_lists_and_restores_indexes() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.stash.push_front("old".to_string());
+        app.stash.push_front("new".to_string());
+        app.input.set("/stash");
+        app.submit_input();
+        assert!(
+            app.chat.items.iter().any(
+                |item| matches!(item, ChatItem::Info(text) if text.contains("1. new") && text.contains("2. old"))
+            )
+        );
+        app.input.set("/stash 2");
+        app.submit_input();
+        assert_eq!(app.input.value(), "old");
+    }
+
+    #[test]
+    fn ctrl_enter_steers_only_when_busy_empty_and_queued() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.busy = true;
+        app.input.set("one");
+        app.submit_input();
+        app.input.set("two");
+        app.submit_input();
+        assert_eq!(app.queue.len(), 2);
+        assert!(app.input.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(app.interrupt.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(app.queue.len(), 2);
+        assert!(app.input.is_empty());
+
+        // While editing, Ctrl+Enter stays a newline.
+        app.interrupt
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        app.input.set("typing");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert_eq!(app.input.value(), "typing\n");
+        assert!(!app.interrupt.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn steer_dispatches_the_queue_head_after_the_turn_stops() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.busy = true;
+        app.input.set("one");
+        app.submit_input();
+        app.input.set("two");
+        app.submit_input();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        app.on_ui_message(crate::ui::worker::UiMessage::TurnFinished);
+        let mut submitted = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            if let AgentCommand::Submit(prompt) = command {
+                submitted.push(prompt);
+            }
+        }
+        assert_eq!(submitted, vec!["one".to_string()]);
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(
+            app.queue.front().map(|prompt| prompt.text.as_str()),
+            Some("two")
+        );
+    }
+
+    #[test]
+    fn editor_command_prefers_visual_then_editor() {
+        assert_eq!(
+            EditorCommand::from_values(Some("code --wait"), Some("nano")),
+            EditorCommand {
+                program: "code".to_string(),
+                args: vec!["--wait".to_string()],
+            }
+        );
+        assert_eq!(
+            EditorCommand::from_values(Some("  "), Some("vim -u NONE")),
+            EditorCommand {
+                program: "vim".to_string(),
+                args: vec!["-u".to_string(), "NONE".to_string()],
+            }
+        );
+        assert_eq!(
+            EditorCommand::from_values(None, None),
+            EditorCommand {
+                program: "vi".to_string(),
+                args: Vec::new(),
+            }
+        );
+    }
+
+    struct MockEditor {
+        replacement: Option<String>,
+        success: bool,
+    }
+
+    impl EditorRunner for MockEditor {
+        fn run(&self, _command: &EditorCommand, path: &std::path::Path) -> std::io::Result<bool> {
+            if let Some(replacement) = &self.replacement {
+                std::fs::write(path, replacement)?;
+            }
+            Ok(self.success)
+        }
+    }
+
+    #[test]
+    fn editor_cancel_keeps_the_draft_and_changes_replace_it() {
+        let command = EditorCommand::from_values(Some("vim"), None);
+        let cancel = editor_flow(
+            "original",
+            &command,
+            &MockEditor {
+                replacement: None,
+                success: true,
+            },
+        );
+        assert_eq!(cancel, EditorOutcome::Cancelled);
+
+        let empty = editor_flow(
+            "original",
+            &command,
+            &MockEditor {
+                replacement: Some("   ".to_string()),
+                success: true,
+            },
+        );
+        assert_eq!(empty, EditorOutcome::Cancelled);
+
+        let failed = editor_flow(
+            "original",
+            &command,
+            &MockEditor {
+                replacement: Some("changed".to_string()),
+                success: false,
+            },
+        );
+        assert_eq!(failed, EditorOutcome::Cancelled);
+
+        let replaced = editor_flow(
+            "original",
+            &command,
+            &MockEditor {
+                replacement: Some("changed".to_string()),
+                success: true,
+            },
+        );
+        assert_eq!(replaced, EditorOutcome::Replaced("changed".to_string()));
+    }
+
+    #[test]
+    fn mention_ranges_expand_to_fenced_blocks() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.rs"),
+            "line one\nline two\nline three\nline four\n",
+        )
+        .unwrap();
+        let cwd = dir.path();
+
+        let expanded = expand_mention_ranges(cwd, "look @demo.rs#L2-L3 please").unwrap();
+        assert_eq!(expanded, "look ```rs\nline two\nline three\n``` please");
+
+        let expanded = expand_mention_ranges(cwd, "@demo.rs#2-3").unwrap();
+        assert_eq!(expanded, "```rs\nline two\nline three\n```");
+
+        // Ranges clamp to the file length.
+        let expanded = expand_mention_ranges(cwd, "@demo.rs#L3-L99").unwrap();
+        assert_eq!(expanded, "```rs\nline three\nline four\n```");
+
+        // Open-ended single line and to-EOF forms.
+        assert_eq!(
+            expand_mention_ranges(cwd, "@demo.rs#L2").unwrap(),
+            "```rs\nline two\n```"
+        );
+        assert_eq!(
+            expand_mention_ranges(cwd, "@demo.rs#L3-").unwrap(),
+            "```rs\nline three\nline four\n```"
+        );
+
+        // Plain mentions are untouched.
+        assert_eq!(expand_mention_ranges(cwd, "@demo.rs").unwrap(), "@demo.rs");
+    }
+
+    #[test]
+    fn mention_ranges_reject_invalid_files_and_lines() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("demo.rs"), "one\ntwo\nthree\nfour\n").unwrap();
+        let cwd = dir.path();
+        assert!(expand_mention_ranges(cwd, "@missing.rs#L1-L2").is_err());
+        assert!(expand_mention_ranges(cwd, "@demo.rs#L0-L1").is_err());
+        assert!(expand_mention_ranges(cwd, "@demo.rs#L3-L2").is_err());
+    }
+
+    #[test]
+    fn invalid_mention_range_keeps_composer_and_does_not_send() {
+        let dir = tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path());
+        app.input.set("@missing.rs#L1-L2 please");
+        app.submit_input();
+        assert_eq!(app.input.value(), "@missing.rs#L1-L2 please");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn multiline_composer_shows_a_dim_marker() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("hello");
+        app.input.set("first\nsecond");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("[multiline]"));
+    }
+
+    #[test]
+    fn session_ui_persists_across_switches_when_store_available() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let store = StateStore::open_at(&dir.path().join("state.db")).unwrap();
+        app.store = Some(store);
+        app.session_meta.push(SessionMeta {
+            id: "other".to_string(),
+            title: "Other".to_string(),
+            turns: 0,
+            updated: now_epoch(),
+            status: SESSION_ACTIVE.to_string(),
+        });
+        app.store
+            .as_ref()
+            .unwrap()
+            .save_session_ui(
+                "other",
+                &SessionUiRecord {
+                    draft: "persisted draft".to_string(),
+                    queue: vec![QueuedPromptRecord {
+                        text: "persisted queue".to_string(),
+                        queued_at: 7,
+                    }],
+                    stash: vec!["persisted stash".to_string()],
+                },
+            )
+            .unwrap();
+        app.switch_session("other".to_string());
+        assert_eq!(app.input.value(), "persisted draft");
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(
+            app.queue.front().map(|prompt| prompt.text.as_str()),
+            Some("persisted queue")
+        );
+        assert_eq!(
+            app.stash.front().map(String::as_str),
+            Some("persisted stash")
+        );
+    }
+
+    #[test]
+    fn session_ui_switch_falls_back_to_memory_without_a_store() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let first = app.current_session.clone();
+        app.input.set("unsaved draft");
+        app.stash.push_front("unsaved stash".to_string());
+        app.new_session();
+        assert!(app.input.is_empty());
+        app.switch_session(first);
+        assert_eq!(app.input.value(), "unsaved draft");
+        assert_eq!(app.stash.front().map(String::as_str), Some("unsaved stash"));
+    }
+
+    #[test]
+    fn hydrate_restores_persisted_composer_state() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let store = StateStore::open_at(&dir.path().join("state.db")).unwrap();
+        store
+            .save_session_ui(
+                &app.current_session,
+                &SessionUiRecord {
+                    draft: "hydrated draft".to_string(),
+                    queue: vec![QueuedPromptRecord {
+                        text: "hydrated queue".to_string(),
+                        queued_at: 3,
+                    }],
+                    stash: vec!["hydrated stash".to_string()],
+                },
+            )
+            .unwrap();
+        app.store = Some(store);
+        app.on_ui_message(UiMessage::Hydrated {
+            messages: Vec::new(),
+            recovered: None,
+        });
+        assert_eq!(app.input.value(), "hydrated draft");
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(
+            app.stash.front().map(String::as_str),
+            Some("hydrated stash")
+        );
     }
 
     #[test]

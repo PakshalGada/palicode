@@ -58,6 +58,25 @@ pub struct WorkflowRunRecord {
     pub report_json: String,
 }
 
+/// One prompt waiting behind a running turn, as persisted for a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptRecord {
+    pub text: String,
+    #[serde(default)]
+    pub queued_at: i64,
+}
+
+/// Per-session composer UI state persisted across restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUiRecord {
+    #[serde(default)]
+    pub draft: String,
+    #[serde(default)]
+    pub queue: Vec<QueuedPromptRecord>,
+    #[serde(default)]
+    pub stash: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageSearchHit {
     pub session_id: String,
@@ -1231,6 +1250,44 @@ impl StateStore {
             .context("cannot read todos")
     }
 
+    /// Persist the per-session composer draft, queue, and stash.
+    pub fn save_session_ui(&self, session_id: &str, record: &SessionUiRecord) -> Result<()> {
+        let queue = serde_json::to_string(&record.queue).context("cannot encode queued prompts")?;
+        let stash = serde_json::to_string(&record.stash).context("cannot encode stash")?;
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO session_ui (session_id, draft, queue, stash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 draft=excluded.draft,
+                 queue=excluded.queue,
+                 stash=excluded.stash,
+                 updated_at=excluded.updated_at",
+            params![session_id, record.draft, queue, stash, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    /// Load the per-session composer state, if any has been persisted.
+    pub fn load_session_ui(&self, session_id: &str) -> Result<Option<SessionUiRecord>> {
+        let connection = self.lock()?;
+        let row: Option<(String, String, String)> = connection
+            .query_row(
+                "SELECT draft, queue, stash FROM session_ui WHERE session_id=?1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((draft, queue, stash)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(SessionUiRecord {
+            draft,
+            queue: serde_json::from_str(&queue).unwrap_or_default(),
+            stash: serde_json::from_str(&stash).unwrap_or_default(),
+        }))
+    }
+
     pub fn save_handoff(&self, session_id: &str, path: &str, summary: &str) -> Result<()> {
         let connection = self.lock()?;
         connection.execute(
@@ -1518,6 +1575,21 @@ fn migrate(connection: &mut Connection) -> Result<()> {
             "#,
         )?;
         debug!(version = 12, "applied state database migration");
+    }
+    if version < 13 {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS session_ui (
+                session_id TEXT PRIMARY KEY,
+                draft      TEXT NOT NULL DEFAULT '',
+                queue      TEXT NOT NULL DEFAULT '[]',
+                stash      TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 13;
+            "#,
+        )?;
+        debug!(version = 13, "applied state database migration");
     }
     Ok(())
 }
@@ -1973,6 +2045,67 @@ mod tests {
         assert_eq!(store.load_todos("s").unwrap(), todos);
         store.save_todos("s", &[]).unwrap();
         assert!(store.load_todos("s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_ui_round_trips_draft_queue_and_stash() {
+        let (store, _dir) = store();
+        assert!(store.load_session_ui("s").unwrap().is_none());
+        let record = SessionUiRecord {
+            draft: "half-written prompt".to_string(),
+            queue: vec![
+                QueuedPromptRecord {
+                    text: "first queued".to_string(),
+                    queued_at: 10,
+                },
+                QueuedPromptRecord {
+                    text: "second queued".to_string(),
+                    queued_at: 20,
+                },
+            ],
+            stash: vec!["older draft".to_string(), "newer draft".to_string()],
+        };
+        store.save_session_ui("s", &record).unwrap();
+        assert_eq!(store.load_session_ui("s").unwrap().unwrap(), record);
+
+        // Saving again updates the same row rather than duplicating it.
+        let updated = SessionUiRecord {
+            draft: "edited".to_string(),
+            queue: Vec::new(),
+            stash: Vec::new(),
+        };
+        store.save_session_ui("s", &updated).unwrap();
+        assert_eq!(store.load_session_ui("s").unwrap().unwrap(), updated);
+    }
+
+    #[test]
+    fn migration_from_v12_creates_session_ui() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch("PRAGMA user_version = 12;")
+                .unwrap();
+        }
+        let store = StateStore::open_at(&path).unwrap();
+        let version: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
+
+        let record = SessionUiRecord {
+            draft: "survived".to_string(),
+            queue: vec![QueuedPromptRecord {
+                text: "queued".to_string(),
+                queued_at: 1,
+            }],
+            stash: vec!["stashed".to_string()],
+        };
+        store.save_session_ui("s", &record).unwrap();
+        assert_eq!(store.load_session_ui("s").unwrap().unwrap(), record);
     }
 
     #[test]
