@@ -32,6 +32,10 @@ pub struct Palette {
     pub success: Color,
     pub error: Color,
     pub warning: Color,
+    /// Diff `+` foreground; may differ from `success` for colorblind safety.
+    pub diff_added: Color,
+    /// Diff `-` foreground; may differ from `error` for colorblind safety.
+    pub diff_removed: Color,
     pub user: Color,
     pub tool: Color,
     pub border: Color,
@@ -388,6 +392,8 @@ impl Theme {
                 success: Color::Rgb(235, 235, 235),
                 error: Color::Rgb(255, 255, 255),
                 warning: Color::Rgb(185, 185, 185),
+                diff_added: Color::Rgb(235, 235, 235),
+                diff_removed: Color::Rgb(255, 255, 255),
                 user: Color::Rgb(255, 255, 255),
                 tool: Color::Rgb(185, 185, 185),
                 border: Color::Rgb(60, 60, 60),
@@ -431,6 +437,8 @@ impl Theme {
                 success: Color::Rgb(20, 20, 20),
                 error: Color::Rgb(0, 0, 0),
                 warning: Color::Rgb(70, 70, 70),
+                diff_added: Color::Rgb(20, 20, 20),
+                diff_removed: Color::Rgb(0, 0, 0),
                 user: Color::Rgb(0, 0, 0),
                 tool: Color::Rgb(70, 70, 70),
                 border: Color::Rgb(200, 200, 200),
@@ -477,6 +485,8 @@ impl Theme {
             success: Color::Reset,
             error: Color::Reset,
             warning: Color::Reset,
+            diff_added: Color::Reset,
+            diff_removed: Color::Reset,
             user: Color::Reset,
             tool: Color::Reset,
             border: Color::DarkGray,
@@ -506,6 +516,16 @@ impl Theme {
 
     pub fn with_glyphs(mut self, glyphs: Glyphs) -> Self {
         self.glyphs = glyphs;
+        self
+    }
+
+    /// Swap diff foregrounds for a blue/orange pair that stays distinct for
+    /// deuteranopia and protanopia. Grayscale `plain` is left untouched.
+    pub fn with_colorblind_diff(mut self) -> Self {
+        if self.name != "plain" {
+            self.palette.diff_added = Color::Rgb(86, 182, 242);
+            self.palette.diff_removed = Color::Rgb(242, 166, 59);
+        }
         self
     }
 

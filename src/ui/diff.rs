@@ -750,8 +750,8 @@ fn unified_body_line(
 ) -> Line<'static> {
     let palette = theme.palette;
     let (sign_color, background) = match sign {
-        '+' => (palette.success, Some(palette.added_bg)),
-        '-' => (palette.error, Some(palette.removed_bg)),
+        '+' => (palette.diff_added, Some(palette.added_bg)),
+        '-' => (palette.diff_removed, Some(palette.removed_bg)),
         _ => (palette.dim, None),
     };
     let old = old_no
@@ -874,8 +874,8 @@ fn side_spans(
         return vec![Span::styled(" ".repeat(width), base)];
     };
     let (sign_color, background) = match sign {
-        '+' => (palette.success, Some(palette.added_bg)),
-        '-' => (palette.error, Some(palette.removed_bg)),
+        '+' => (palette.diff_added, Some(palette.added_bg)),
+        '-' => (palette.diff_removed, Some(palette.removed_bg)),
         _ => (palette.dim, None),
     };
     let prefix = format!("{number:>4} {sign} ");
