@@ -173,6 +173,8 @@ palicode permissions           # effective mode + rules
 palicode trust                 # trust this workspace's .palicode/ config
 palicode config                # effective config
 palicode config --init         # write a commented example config
+palicode theme list            # built-in themes and the current choice
+palicode theme set dracula     # update [general] theme in the config
 
 # REPL with slash commands, memory, and automation
 palicode repl                  # then: /init, /memory, /compact, /commands, …

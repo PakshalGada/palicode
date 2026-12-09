@@ -587,6 +587,22 @@ enum Command {
         #[arg(long)]
         show: bool,
     },
+    /// List built-in themes, or set the current theme
+    Theme {
+        #[command(subcommand)]
+        action: ThemeAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ThemeAction {
+    /// List built-in themes and the current choice
+    List,
+    /// Set `[general] theme` in the config file
+    Set {
+        /// Theme name from `palicode theme list`
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1375,12 +1391,16 @@ pub async fn run() -> Result<i32> {
             handle_config(&config, &config_path, init, force, show)?;
             0
         }
+        Command::Theme { action } => {
+            handle_theme(&config, &config_path, action)?;
+            0
+        }
     };
     Ok(exit_code)
 }
 
 fn print_completions(shell: &str) -> Result<()> {
-    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions policy trust auth plugin memory tools stats worktree completions man doctor purge cleanup update config help";
+    let commands = "tui dashboard resume sessions import search serve pair acp repl run workflow models permissions policy trust auth plugin memory tools stats worktree completions man doctor purge cleanup update config theme help";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => println!(
             r#"_palicode() {{
@@ -2328,6 +2348,104 @@ fn handle_trust(cwd: &Path, revoke: bool) -> Result<()> {
     Ok(())
 }
 
+fn handle_theme(config: &Config, path: &Path, action: ThemeAction) -> Result<()> {
+    match action {
+        ThemeAction::List => {
+            println!("current: {}", config.general.theme);
+            println!("themes:");
+            for name in
+                std::iter::once("auto").chain(crate::ui::theme::Theme::available().iter().copied())
+            {
+                let marker = if name == config.general.theme {
+                    "*"
+                } else {
+                    " "
+                };
+                println!("  {marker} {name}");
+            }
+        }
+        ThemeAction::Set { name } => {
+            let key = name.trim().to_ascii_lowercase();
+            let valid =
+                key == "auto" || crate::ui::theme::Theme::available().contains(&key.as_str());
+            if !valid {
+                bail!("unknown theme '{name}'; run `palicode theme list`");
+            }
+            let previous = std::fs::read_to_string(path).unwrap_or_default();
+            let updated = set_theme_in_text(&previous, &key);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("cannot create {}", parent.display()))?;
+            }
+            std::fs::write(path, updated)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            println!("theme = \"{key}\"");
+        }
+    }
+    Ok(())
+}
+
+/// Update `[general] theme` without rewriting comments or unrelated keys.
+fn set_theme_in_text(text: &str, name: &str) -> String {
+    let crlf = text.contains("\r\n");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut section = String::new();
+    let mut general_header: Option<usize> = None;
+    let mut replaced = false;
+    for (index, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if section == "general" {
+                general_header = Some(index);
+            }
+            continue;
+        }
+        if section == "general"
+            && !replaced
+            && let Some(updated) = replace_theme_assignment(line, name)
+        {
+            *line = updated;
+            replaced = true;
+        }
+    }
+    if !replaced {
+        let assignment = format!("theme = \"{name}\"");
+        match general_header {
+            Some(index) => lines.insert(index + 1, assignment),
+            None => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push("[general]".to_string());
+                lines.push(assignment);
+            }
+        }
+    }
+    let separator = if crlf { "\r\n" } else { "\n" };
+    let mut out = lines.join(separator);
+    out.push_str(separator);
+    out
+}
+
+/// Replace the quoted value of an active `theme = "..."` line, keeping any
+/// trailing comment and the original spacing around `=`.
+fn replace_theme_assignment(line: &str, name: &str) -> Option<String> {
+    let (head, rest) = line.split_once('=')?;
+    if head.trim() != "theme" {
+        return None;
+    }
+    let open = rest.find('"')?;
+    let close = rest[open + 1..].find('"')? + open + 1;
+    let mut out = String::new();
+    out.push_str(head);
+    out.push('=');
+    out.push_str(&rest[..=open]);
+    out.push_str(name);
+    out.push_str(&rest[close..]);
+    Some(out)
+}
+
 fn handle_config(config: &Config, path: &Path, init: bool, force: bool, show: bool) -> Result<()> {
     if init {
         let written = Config::init(path, force)?;
@@ -2349,12 +2467,37 @@ fn handle_config(config: &Config, path: &Path, init: bool, force: bool, show: bo
 
 #[cfg(test)]
 mod tests {
-    use super::mask_key;
+    use super::{mask_key, set_theme_in_text};
 
     #[test]
     fn masks_secrets_without_revealing_the_middle() {
         assert_eq!(mask_key("sk-test-1234567890"), "sk-t…7890");
         assert_eq!(mask_key("short"), "••••");
         assert!(!mask_key("sk-test-1234567890").contains("123456"));
+    }
+
+    #[test]
+    fn theme_update_replaces_only_the_active_general_key() {
+        let text =
+            "[general]\n# theme = \"old\"\ntheme = \"mono-dark\"  # keep me\nmodel = \"x\"\n";
+        let updated = set_theme_in_text(text, "dracula");
+        assert!(updated.contains("# theme = \"old\""));
+        assert!(updated.contains("theme = \"dracula\"  # keep me"));
+        assert!(updated.contains("model = \"x\""));
+    }
+
+    #[test]
+    fn theme_update_inserts_into_an_existing_general_section() {
+        let text = "[general]\nmodel = \"x\"\n\n[tui]\nmouse = true\n";
+        let updated = set_theme_in_text(text, "gruvbox");
+        assert!(updated.contains("[general]\ntheme = \"gruvbox\"\nmodel = \"x\""));
+        assert!(updated.contains("[tui]\nmouse = true"));
+    }
+
+    #[test]
+    fn theme_update_appends_a_general_section_when_missing() {
+        let updated = set_theme_in_text("[tui]\nmouse = true\n", "tokyo-night");
+        assert!(updated.contains("[tui]\nmouse = true"));
+        assert!(updated.contains("[general]\ntheme = \"tokyo-night\""));
     }
 }
