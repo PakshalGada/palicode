@@ -1280,6 +1280,12 @@ pub struct TuiConfig {
     pub code_wrap: bool,
     pub queue: bool,
     pub color: ColorMode,
+    /// Panes layout: sidebar width in columns (0 = auto, clamped 22..40).
+    pub sidebar_width: u16,
+    /// Panes layout: rail width in columns (0 = auto, clamped 28..48).
+    pub rail_width: u16,
+    /// Panes layout: initial rail tab (agents | todos | diff | tools).
+    pub rail_tab: String,
 }
 
 impl TuiConfig {
@@ -1472,6 +1478,9 @@ impl Default for TuiConfig {
             code_wrap: true,
             queue: true,
             color: ColorMode::Auto,
+            sidebar_width: 0,
+            rail_width: 0,
+            rail_tab: "agents".to_string(),
         }
     }
 }
@@ -2278,7 +2287,7 @@ action = "ask"
     #[test]
     fn parses_tui_layout_and_motion_knobs() {
         let config: Config = toml::from_str(
-            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\nicons = \"ascii\"\ntool_tail_lines = 5\ntool_density = \"verbose\"\nqueue = false\n",
+            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\nicons = \"ascii\"\ntool_tail_lines = 5\ntool_density = \"verbose\"\nqueue = false\nsidebar_width = 26\nrail_width = 34\nrail_tab = \"diff\"\n",
         )
         .unwrap();
         assert_eq!(config.tui.layout, LayoutMode::Panes);
@@ -2289,6 +2298,9 @@ action = "ask"
         assert_eq!(config.tui.tool_tail_lines, 5);
         assert_eq!(config.tui.tool_density, ToolDensity::Verbose);
         assert!(!config.tui.queue);
+        assert_eq!(config.tui.sidebar_width, 26);
+        assert_eq!(config.tui.rail_width, 34);
+        assert_eq!(config.tui.rail_tab, "diff");
         let default = Config::default();
         assert_eq!(default.tui.layout, LayoutMode::Focus);
         assert_eq!(default.tui.math, MathMode::Unicode);
@@ -2296,6 +2308,9 @@ action = "ask"
         assert_eq!(default.tui.motion, MotionMode::Reduced);
         assert_eq!(default.tui.tool_density, ToolDensity::Normal);
         assert!(default.tui.queue);
+        assert_eq!(default.tui.sidebar_width, 0);
+        assert_eq!(default.tui.rail_width, 0);
+        assert_eq!(default.tui.rail_tab, "agents");
     }
 
     #[test]

@@ -283,7 +283,84 @@ struct SessionListState {
 }
 
 struct RailState {
-    tab: usize,
+    tab: RailTab,
+}
+
+/// Rail tabs available in the Panes layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailTab {
+    Agents,
+    Todos,
+    Diff,
+    Tools,
+}
+
+impl RailTab {
+    const ALL: [RailTab; 4] = [
+        RailTab::Agents,
+        RailTab::Todos,
+        RailTab::Diff,
+        RailTab::Tools,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            RailTab::Agents => 0,
+            RailTab::Todos => 1,
+            RailTab::Diff => 2,
+            RailTab::Tools => 3,
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL[index % Self::ALL.len()]
+    }
+
+    /// Parse the `[tui] rail_tab` config value, defaulting to Agents.
+    fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "todos" => RailTab::Todos,
+            "diff" => RailTab::Diff,
+            "tools" => RailTab::Tools,
+            _ => RailTab::Agents,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RailTab::Agents => "Agents",
+            RailTab::Todos => "Todos",
+            RailTab::Diff => "Diff",
+            RailTab::Tools => "Tools",
+        }
+    }
+
+    fn next(self) -> Self {
+        Self::from_index(self.index() + 1)
+    }
+
+    fn prev(self) -> Self {
+        Self::from_index(self.index() + Self::ALL.len() - 1)
+    }
+
+    /// Agents and Todos share the stacked inline view; Diff and Tools replace it.
+    fn is_stacked(self) -> bool {
+        matches!(self, RailTab::Agents | RailTab::Todos)
+    }
+}
+
+/// Which separator a resize drag is moving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeTarget {
+    Sidebar,
+    Rail,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeDrag {
+    target: ResizeTarget,
+    start_x: u16,
+    start_width: u16,
 }
 
 #[derive(Clone)]
@@ -534,6 +611,23 @@ pub struct App {
     transcript_area: Rect,
     /// Inner text rectangles of the panes rendered this frame.
     text_areas: Vec<Rect>,
+    /// Session overrides for Panes geometry (0 = auto from config).
+    sidebar_width: u16,
+    rail_width: u16,
+    /// Active rail tab in the Panes layout.
+    rail_tab: RailTab,
+    /// Separator column rectangles recorded during the last Panes draw.
+    sidebar_separator: Option<Rect>,
+    rail_separator: Option<Rect>,
+    /// Effective widths of the side panes in the last Panes draw.
+    sidebar_width_effective: u16,
+    rail_width_effective: u16,
+    /// In-progress separator resize, if any.
+    resize_drag: Option<ResizeDrag>,
+    /// Timestamp/target of the last separator mouse-up, for double-click reset.
+    last_separator_up: Option<(Instant, ResizeTarget)>,
+    /// Last drawn terminal viewport (used to pick inline vs overlay rails).
+    viewport: Rect,
 }
 
 impl App {
@@ -612,6 +706,9 @@ impl App {
             crate::commands::CommandRegistry::load(&ctx.cwd, config.project_trusted);
         let skills = crate::skills::SkillRegistry::load(&ctx.cwd, config.project_trusted);
         let mention_files = crate::context::mention::load_cached(&ctx.cwd).unwrap_or_default();
+        let sidebar_width = config.tui.sidebar_width;
+        let rail_width = config.tui.rail_width;
+        let rail_tab = RailTab::from_config(&config.tui.rail_tab);
         let mut app = Self {
             theme,
             syntax: SyntaxEngine::new(),
@@ -697,6 +794,16 @@ impl App {
             last_search: None,
             transcript_area: Rect::default(),
             text_areas: Vec::new(),
+            sidebar_width,
+            rail_width,
+            rail_tab,
+            sidebar_separator: None,
+            rail_separator: None,
+            sidebar_width_effective: 0,
+            rail_width_effective: 0,
+            resize_drag: None,
+            last_separator_up: None,
+            viewport: Rect::default(),
         };
         let stored_todos = app
             .store
@@ -890,15 +997,28 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(target) = self.separator_at(mouse.column, mouse.row) {
+                    self.begin_resize(target, mouse.column);
+                    return;
+                }
                 self.pending_tool_click = self.tool_click_at(mouse.column, mouse.row);
                 self.pending_turn_click = self.turn_click_at(mouse.column, mouse.row);
                 self.handle_mouse_click(mouse.column, mouse.row);
                 self.begin_selection(mouse.column, mouse.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.resize_drag.is_some() {
+                    self.update_resize(mouse.column);
+                    return;
+                }
                 self.extend_selection(mouse.column, mouse.row)
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(drag) = self.resize_drag.take() {
+                    self.last_separator_up = Some((Instant::now(), drag.target));
+                    self.dirty = true;
+                    return;
+                }
                 let pending_tool = self.pending_tool_click.take();
                 let pending_turn = self.pending_turn_click.take();
                 let dragged = self
@@ -920,6 +1040,76 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Which separator (if any) sits under a screen cell.
+    fn separator_at(&self, x: u16, y: u16) -> Option<ResizeTarget> {
+        if self
+            .sidebar_separator
+            .is_some_and(|rect| rect_contains(rect, x, y))
+        {
+            return Some(ResizeTarget::Sidebar);
+        }
+        if self
+            .rail_separator
+            .is_some_and(|rect| rect_contains(rect, x, y))
+        {
+            return Some(ResizeTarget::Rail);
+        }
+        None
+    }
+
+    /// Begin a resize drag, or reset the pane on a quick double-click.
+    fn begin_resize(&mut self, target: ResizeTarget, x: u16) {
+        let now = Instant::now();
+        if let Some((at, last)) = self.last_separator_up
+            && last == target
+            && now.duration_since(at) <= Duration::from_millis(400)
+        {
+            self.last_separator_up = None;
+            self.reset_pane_width(target);
+            return;
+        }
+        let start_width = match target {
+            ResizeTarget::Sidebar => self.sidebar_width_effective,
+            ResizeTarget::Rail => self.rail_width_effective,
+        };
+        self.resize_drag = Some(ResizeDrag {
+            target,
+            start_x: x,
+            start_width,
+        });
+        self.dirty = true;
+    }
+
+    fn update_resize(&mut self, x: u16) {
+        let Some(drag) = self.resize_drag else {
+            return;
+        };
+        let dx = x as i32 - drag.start_x as i32;
+        let (min, max) = width_bounds(drag.target);
+        let width = resize_width(drag.start_width, drag.target, dx, min, max);
+        match drag.target {
+            ResizeTarget::Sidebar => self.sidebar_width = width,
+            ResizeTarget::Rail => self.rail_width = width,
+        }
+        self.dirty = true;
+    }
+
+    /// Double-click reset: drop the session override and return to auto width.
+    fn reset_pane_width(&mut self, target: ResizeTarget) {
+        match target {
+            ResizeTarget::Sidebar => self.sidebar_width = 0,
+            ResizeTarget::Rail => self.rail_width = 0,
+        }
+        self.dirty = true;
+        self.notify(
+            match target {
+                ResizeTarget::Sidebar => "Sidebar width reset",
+                ResizeTarget::Rail => "Rail width reset",
+            },
+            self.theme.palette.accent,
+        );
     }
 
     /// Tool card under a screen cell, if the cell is inside the transcript.
@@ -1319,6 +1509,22 @@ impl App {
             return;
         }
 
+        // Panes rail tabs: Alt+1..4 selects a tab when the rail is inline or
+        // when the Ctrl+E rail overlay is open. Other overlays keep their keys.
+        if self.config.tui.layout == crate::config::LayoutMode::Panes
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && let Some(tab) = alt_rail_tab(key.code)
+            && (self.overlay.is_none() || matches!(self.overlay, Some(Overlay::Rail(_))))
+        {
+            if let Some(Overlay::Rail(state)) = &mut self.overlay {
+                state.tab = tab;
+            }
+            self.rail_tab = tab;
+            self.dirty = true;
+            self.notify(format!("Rail: {}", tab.label()), self.theme.palette.accent);
+            return;
+        }
+
         // Other global chords must not mutate state underneath an overlay.
         // Esc (and the overlay's own close keys) still work.
         if self.overlay.is_some() {
@@ -1366,12 +1572,18 @@ impl App {
                 self.open_session_list();
                 return;
             }
+            // Without room for an inline sidebar, Ctrl+B opens the session list
+            // overlay instead of toggling an invisible pane.
+            if self.viewport.width < PANES_SIDEBAR_BREAKPOINT {
+                self.open_session_list();
+                return;
+            }
             self.show_sidebar = !self.show_sidebar;
             self.notify(
                 if self.show_sidebar {
                     "Sidebar shown"
                 } else {
-                    "Sidebar hidden"
+                    "Sidebar hidden (Ctrl+B overlay)"
                 },
                 self.theme.palette.accent,
             );
@@ -1380,15 +1592,25 @@ impl App {
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('e') {
             if self.config.tui.layout == crate::config::LayoutMode::Focus {
-                self.open_rail(0);
+                self.open_rail(self.rail_tab);
+                return;
+            }
+            // Below the three-column breakpoint the rail lives in the Ctrl+E
+            // overlay instead of taking width from the transcript.
+            if self.viewport.width < PANES_RAIL_BREAKPOINT {
+                if matches!(self.overlay, Some(Overlay::Rail(_))) {
+                    self.close_overlay();
+                } else {
+                    self.open_rail(self.rail_tab);
+                }
                 return;
             }
             self.show_rail = !self.show_rail;
             self.notify(
                 if self.show_rail {
-                    "Agents/todos rail shown"
+                    "Rail shown"
                 } else {
-                    "Agents/todos rail hidden"
+                    "Rail hidden (Ctrl+E overlay)"
                 },
                 self.theme.palette.accent,
             );
@@ -2426,31 +2648,29 @@ impl App {
                 }
             }
             Overlay::Rail(state) => match key.code {
-                KeyCode::Tab | KeyCode::Char(']') => state.tab = (state.tab + 1) % 2,
-                KeyCode::BackTab | KeyCode::Char('[') => {
-                    state.tab = (state.tab + 1) % 2;
-                }
-                KeyCode::Down if state.tab == 0 => {
+                KeyCode::Tab | KeyCode::Char(']') => state.tab = state.tab.next(),
+                KeyCode::BackTab | KeyCode::Char('[') => state.tab = state.tab.prev(),
+                KeyCode::Down if state.tab == RailTab::Agents => {
                     self.agents.move_cursor(1);
                     self.agents
                         .ensure_cursor_visible(self.agents.viewport_height);
                 }
-                KeyCode::Char('j') if state.tab == 0 && self.vim_nav_motion(key) => {
+                KeyCode::Char('j') if state.tab == RailTab::Agents && self.vim_nav_motion(key) => {
                     self.agents.move_cursor(1);
                     self.agents
                         .ensure_cursor_visible(self.agents.viewport_height);
                 }
-                KeyCode::Up if state.tab == 0 => {
+                KeyCode::Up if state.tab == RailTab::Agents => {
                     self.agents.move_cursor(-1);
                     self.agents
                         .ensure_cursor_visible(self.agents.viewport_height);
                 }
-                KeyCode::Char('k') if state.tab == 0 && self.vim_nav_motion(key) => {
+                KeyCode::Char('k') if state.tab == RailTab::Agents && self.vim_nav_motion(key) => {
                     self.agents.move_cursor(-1);
                     self.agents
                         .ensure_cursor_visible(self.agents.viewport_height);
                 }
-                KeyCode::Enter if state.tab == 0 => {
+                KeyCode::Enter if state.tab == RailTab::Agents => {
                     self.agents.toggle_expanded();
                     self.agents
                         .ensure_cursor_visible(self.agents.viewport_height);
@@ -4113,8 +4333,8 @@ impl App {
         }));
     }
 
-    fn open_rail(&mut self, tab: usize) {
-        self.overlay = Some(Overlay::Rail(RailState { tab: tab.min(1) }));
+    fn open_rail(&mut self, tab: RailTab) {
+        self.overlay = Some(Overlay::Rail(RailState { tab }));
     }
 
     fn open_tools(&mut self) {
@@ -4652,6 +4872,19 @@ impl App {
     }
 
     fn focus_pane(&mut self, focus: Focus, insert: bool) {
+        if self.config.tui.layout == crate::config::LayoutMode::Panes {
+            match focus {
+                Focus::Sessions if self.viewport.width < PANES_SIDEBAR_BREAKPOINT => {
+                    self.open_session_list();
+                    return;
+                }
+                Focus::Agents if self.viewport.width < PANES_RAIL_BREAKPOINT => {
+                    self.open_rail(self.rail_tab);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if focus == Focus::Sessions {
             self.show_sidebar = true;
         }
@@ -4696,7 +4929,7 @@ impl App {
                 if self.config.tui.layout == crate::config::LayoutMode::Focus {
                     match focus {
                         Focus::Sessions => self.open_session_list(),
-                        Focus::Agents => self.open_rail(0),
+                        Focus::Agents => self.open_rail(RailTab::Agents),
                         Focus::Diff => self.main_view = MainView::Diff,
                         Focus::Chat => {
                             self.main_view = MainView::Chat;
@@ -5365,8 +5598,11 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.viewport = area;
         self.text_areas.clear();
         self.transcript_area = Rect::default();
+        self.sidebar_separator = None;
+        self.rail_separator = None;
         frame.render_widget(
             Block::default().style(Style::default().bg(self.theme.palette.bg)),
             area,
@@ -5533,8 +5769,18 @@ impl App {
     fn draw_panes(&mut self, frame: &mut Frame, area: Rect) {
         let outer = Layout::vertical([Constraint::Min(10), Constraint::Length(1)]).split(area);
         let chrome = chrome_visibility(area.width, self.show_sidebar, self.show_rail);
-        let sidebar_width = (area.width / 5).clamp(18, 32);
-        let rail_width = (area.width / 5).clamp(20, 40);
+        let sidebar_width = pane_width(
+            self.sidebar_width,
+            outer[0].width,
+            SIDEBAR_WIDTH_MIN,
+            SIDEBAR_WIDTH_MAX,
+        );
+        let rail_width = pane_width(
+            self.rail_width,
+            outer[0].width,
+            RAIL_WIDTH_MIN,
+            RAIL_WIDTH_MAX,
+        );
         let mut constraints = Vec::new();
         if chrome.sidebar {
             constraints.push(Constraint::Length(sidebar_width));
@@ -5566,13 +5812,24 @@ impl App {
         };
         let _ = cursor;
 
-        let mut separator_indices = Vec::new();
-        if chrome.sidebar {
-            separator_indices.push(1usize);
-        }
-        if chrome.rail {
-            separator_indices.push(if chrome.sidebar { 3 } else { 1 });
-        }
+        // Record the 1-column separators as the only resize hit zones.
+        self.sidebar_separator = if chrome.sidebar {
+            columns.get(1).copied()
+        } else {
+            None
+        };
+        self.rail_separator = if chrome.rail {
+            columns.get(if chrome.sidebar { 3 } else { 1 }).copied()
+        } else {
+            None
+        };
+        self.sidebar_width_effective = if chrome.sidebar {
+            sessions.width
+        } else {
+            sidebar_width
+        };
+        self.rail_width_effective = if chrome.rail { rail.width } else { rail_width };
+
         let separator: Vec<Line> = (0..outer[0].height)
             .map(|_| {
                 Line::from(Span::styled(
@@ -5581,10 +5838,11 @@ impl App {
                 ))
             })
             .collect();
-        for index in separator_indices {
-            if let Some(column) = columns.get(index) {
-                frame.render_widget(Paragraph::new(Text::from(separator.clone())), *column);
-            }
+        for column in [self.sidebar_separator, self.rail_separator]
+            .into_iter()
+            .flatten()
+        {
+            frame.render_widget(Paragraph::new(Text::from(separator.clone())), column);
         }
 
         self.layout = LayoutAreas {
@@ -5604,25 +5862,78 @@ impl App {
             MainView::Diff => self.render_diff(frame, chat_area),
         }
         if chrome.rail {
-            let has_todos = self
-                .ctx
-                .todos
-                .lock()
-                .map(|todos| !todos.is_empty())
-                .unwrap_or(false);
-            if has_todos {
-                let right =
-                    Layout::vertical([Constraint::Percentage(62), Constraint::Percentage(38)])
-                        .split(rail);
-                self.layout.todos = right[0];
-                self.layout.agents = right[1];
-                self.render_todos(frame, right[0]);
-                self.render_agents(frame, right[1]);
+            let sections =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(rail);
+            self.render_rail_header(frame, sections[0], self.rail_tab);
+            if self.rail_tab.is_stacked() {
+                self.render_rail_stacked(frame, sections[1]);
             } else {
-                self.render_agents(frame, rail);
+                self.render_rail_tab(frame, sections[1], self.rail_tab);
             }
         }
         self.render_status(frame, outer[1]);
+    }
+
+    fn render_rail_header(&self, frame: &mut Frame, area: Rect, tab: RailTab) {
+        if area.height == 0 {
+            return;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", tab.label()),
+                    Style::default()
+                        .fg(self.theme.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("alt+1..4 tabs", self.theme.faint()),
+            ])),
+            area,
+        );
+    }
+
+    /// Render a single rail tab in the given area (used by the overlay and by
+    /// the inline rail when Diff/Tools is selected).
+    fn render_rail_tab(&mut self, frame: &mut Frame, area: Rect, tab: RailTab) {
+        match tab {
+            RailTab::Agents => {
+                self.layout.agents = area;
+                self.render_agents(frame, area);
+            }
+            RailTab::Todos => {
+                self.layout.todos = area;
+                self.render_todos(frame, area);
+            }
+            RailTab::Diff => self.render_diff(frame, area),
+            RailTab::Tools => self.render_rail_tools(frame, area),
+        }
+    }
+
+    /// Inline rail keeps the existing Todos (top) + Agents (bottom) stack.
+    fn render_rail_stacked(&mut self, frame: &mut Frame, area: Rect) {
+        let has_todos = self
+            .ctx
+            .todos
+            .lock()
+            .map(|todos| !todos.is_empty())
+            .unwrap_or(false);
+        if has_todos {
+            let right = Layout::vertical([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .split(area);
+            self.layout.todos = right[0];
+            self.layout.agents = right[1];
+            self.render_todos(frame, right[0]);
+            self.render_agents(frame, right[1]);
+        } else {
+            self.layout.agents = area;
+            self.render_agents(frame, area);
+        }
+    }
+
+    fn render_rail_tools(&self, frame: &mut Frame, area: Rect) {
+        let inner = pane(frame, area, "Tools", false, &self.theme);
+        let (lines, _) = self.tool_log_lines(None, inner.width);
+        frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     }
 
     fn agent_label(&self) -> String {
@@ -6245,24 +6556,20 @@ impl App {
         let popup = popup_rect(frame.area(), 72, 78);
         let inner = popup_block(frame, popup, "Rail", &self.theme);
         let sections = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
-        let tabs = ["Agents", "Todos"];
         let mut spans = Vec::new();
-        for (index, tab) in tabs.iter().enumerate() {
-            let style = if index == state.tab {
+        for tab in RailTab::ALL {
+            let style = if tab == state.tab {
                 Style::default()
                     .fg(self.theme.palette.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
                 self.theme.faint()
             };
-            spans.push(Span::styled(format!(" {tab} "), style));
+            spans.push(Span::styled(format!(" {} ", tab.label()), style));
         }
-        spans.push(Span::styled("  [ ] switch", self.theme.faint()));
+        spans.push(Span::styled("  [ ] / alt+1..4 switch", self.theme.faint()));
         frame.render_widget(Paragraph::new(Line::from(spans)), sections[0]);
-        match state.tab {
-            0 => self.render_agents(frame, sections[1]),
-            _ => self.render_todos(frame, sections[1]),
-        }
+        self.render_rail_tab(frame, sections[1], state.tab);
     }
 
     fn render_sessions_sidebar(&mut self, frame: &mut Frame, area: Rect) {
@@ -7037,6 +7344,11 @@ impl App {
                 &self.theme,
             ),
             help_line(
+                "Panes",
+                "Alt+1..4 rail tabs · drag a separator to resize · double-click resets · Ctrl+B sidebar · Ctrl+E rail (overlay when narrow)",
+                &self.theme,
+            ),
+            help_line(
                 "Chat commands",
                 "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /export · /search <text> · /stash [n] · /editor · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
                 &self.theme,
@@ -7531,7 +7843,20 @@ impl App {
     fn render_tools(&self, frame: &mut Frame, state: &ToolsOverlay) {
         let popup = popup_rect(frame.area(), 86, 76);
         let inner = popup_block(frame, popup, "Tool log", &self.theme);
-        let mut lines: Vec<Line> = Vec::new();
+        let (lines, selected_line) = self.tool_log_lines(Some(state.selected), inner.width);
+
+        let height = inner.height as usize;
+        let offset = selected_line.saturating_sub(height.saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
+            inner,
+        );
+    }
+
+    /// Build the shared tool-log line list. `selected` highlights one entry and
+    /// expands it; `None` renders the compact inline rail view.
+    fn tool_log_lines(&self, selected: Option<usize>, width: u16) -> (Vec<Line<'static>>, usize) {
+        let mut lines: Vec<Line<'static>> = Vec::new();
         let mut selected_line = 0usize;
 
         if self.tools.is_empty() {
@@ -7541,8 +7866,8 @@ impl App {
             )));
         }
         for (index, tool) in self.tools.iter().enumerate() {
-            let selected = index == state.selected;
-            if selected {
+            let is_selected = selected == Some(index);
+            if is_selected {
                 selected_line = lines.len();
             }
             let glyphs = self.theme.glyphs;
@@ -7557,7 +7882,7 @@ impl App {
                 .duration_ms
                 .map(|ms| format!(" ({ms} ms)"))
                 .unwrap_or_default();
-            let style = if selected {
+            let style = if is_selected {
                 Style::default().bg(self.theme.palette.selection_bg)
             } else {
                 Style::default()
@@ -7573,7 +7898,7 @@ impl App {
                     style.fg(self.theme.palette.dim),
                 ),
             ]));
-            if selected || tool.expanded {
+            if is_selected || tool.expanded {
                 let output = if tool.output.is_empty() {
                     "running…"
                 } else {
@@ -7586,7 +7911,7 @@ impl App {
                     lines.push(Line::from(Span::styled(
                         format!(
                             "  {}",
-                            truncate_chars(line, inner.width.saturating_sub(4) as usize)
+                            truncate_chars(line, width.saturating_sub(4) as usize)
                         ),
                         Style::default().fg(if tool.is_error {
                             self.theme.palette.error
@@ -7598,13 +7923,7 @@ impl App {
                 lines.push(Line::from(""));
             }
         }
-
-        let height = inner.height as usize;
-        let offset = selected_line.saturating_sub(height.saturating_sub(1));
-        frame.render_widget(
-            Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
-            inner,
-        );
+        (lines, selected_line)
     }
 
     fn render_settings(&self, frame: &mut Frame, state: &SettingsState) {
@@ -8096,11 +8415,67 @@ struct ChromeVisibility {
     rail: bool,
 }
 
+/// Panes breakpoints.
+const PANES_SIDEBAR_BREAKPOINT: u16 = 100;
+const PANES_RAIL_BREAKPOINT: u16 = 120;
+
+/// Sidebar/rail width clamps.
+const SIDEBAR_WIDTH_MIN: u16 = 22;
+const SIDEBAR_WIDTH_MAX: u16 = 40;
+const RAIL_WIDTH_MIN: u16 = 28;
+const RAIL_WIDTH_MAX: u16 = 48;
+
 /// Decide which side panes fit at the current terminal width.
+///
+/// This is the single source of truth for the Panes layout:
+/// - ≥120: sidebar + transcript + rail
+/// - 100–119: sidebar + transcript (rail lives in the Ctrl+E overlay)
+/// - 80–99: transcript only (sidebar/rail live in overlays)
+/// - <80: single-column transcript
 fn chrome_visibility(width: u16, show_sidebar: bool, show_rail: bool) -> ChromeVisibility {
     ChromeVisibility {
-        sidebar: show_sidebar && width >= 90,
-        rail: show_rail && width >= 100,
+        sidebar: show_sidebar && width >= PANES_SIDEBAR_BREAKPOINT,
+        rail: show_rail && width >= PANES_RAIL_BREAKPOINT,
+    }
+}
+
+/// Resolve a pane width: explicit config value (clamped) or an automatic
+/// fraction of the terminal width.
+fn pane_width(configured: u16, total: u16, min: u16, max: u16) -> u16 {
+    let base = if configured == 0 {
+        total / 5
+    } else {
+        configured
+    };
+    base.clamp(min, max)
+}
+
+/// New pane width after dragging a separator `dx` columns from `start_width`.
+/// The sidebar grows when its separator moves right; the rail shrinks.
+fn resize_width(start_width: u16, target: ResizeTarget, dx: i32, min: u16, max: u16) -> u16 {
+    let signed = match target {
+        ResizeTarget::Sidebar => dx,
+        ResizeTarget::Rail => -dx,
+    };
+    (start_width as i32 + signed).clamp(min as i32, max as i32) as u16
+}
+
+/// Clamp a sorted pair of width bounds.
+fn width_bounds(target: ResizeTarget) -> (u16, u16) {
+    match target {
+        ResizeTarget::Sidebar => (SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+        ResizeTarget::Rail => (RAIL_WIDTH_MIN, RAIL_WIDTH_MAX),
+    }
+}
+
+/// Map `Alt+1..4` to a rail tab.
+fn alt_rail_tab(code: KeyCode) -> Option<RailTab> {
+    match code {
+        KeyCode::Char('1') => Some(RailTab::Agents),
+        KeyCode::Char('2') => Some(RailTab::Todos),
+        KeyCode::Char('3') => Some(RailTab::Diff),
+        KeyCode::Char('4') => Some(RailTab::Tools),
+        _ => None,
     }
 }
 
@@ -8576,7 +8951,21 @@ mod tests {
             }
         );
         assert_eq!(
-            chrome_visibility(95, true, true),
+            chrome_visibility(99, true, true),
+            ChromeVisibility {
+                sidebar: false,
+                rail: false
+            }
+        );
+        assert_eq!(
+            chrome_visibility(100, true, true),
+            ChromeVisibility {
+                sidebar: true,
+                rail: false
+            }
+        );
+        assert_eq!(
+            chrome_visibility(119, true, true),
             ChromeVisibility {
                 sidebar: true,
                 rail: false
@@ -8596,6 +8985,159 @@ mod tests {
                 rail: false
             }
         );
+    }
+
+    #[test]
+    fn panes_breakpoints_at_sixty_eighty_hundred_twenty_140() {
+        // <80: single column.
+        assert_eq!(
+            chrome_visibility(60, true, true),
+            ChromeVisibility {
+                sidebar: false,
+                rail: false
+            }
+        );
+        // 80-99: chat only; both side panes are overlays.
+        assert_eq!(
+            chrome_visibility(80, true, true),
+            ChromeVisibility {
+                sidebar: false,
+                rail: false
+            }
+        );
+        // 100-119: sidebar + chat; rail is an overlay.
+        assert_eq!(
+            chrome_visibility(100, true, true),
+            ChromeVisibility {
+                sidebar: true,
+                rail: false
+            }
+        );
+        // >=120: three columns.
+        for width in [120, 140] {
+            assert_eq!(
+                chrome_visibility(width, true, true),
+                ChromeVisibility {
+                    sidebar: true,
+                    rail: true
+                }
+            );
+        }
+        // The toggles still gate visibility independently.
+        assert_eq!(
+            chrome_visibility(140, false, true),
+            ChromeVisibility {
+                sidebar: false,
+                rail: true
+            }
+        );
+        assert_eq!(
+            chrome_visibility(140, true, false),
+            ChromeVisibility {
+                sidebar: true,
+                rail: false
+            }
+        );
+    }
+
+    #[test]
+    fn panes_use_overlays_for_hidden_chrome() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+
+        // 100 cols: the sidebar still fits inline; the rail is overlay-only.
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(app.show_sidebar);
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(
+            !app.show_sidebar,
+            "Ctrl+B toggles the inline sidebar at 100"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Rail(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+
+        // 80 cols: neither side pane fits inline, so both open as overlays.
+        terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Sessions(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Rail(_))));
+    }
+
+    #[test]
+    fn rail_tab_config_mapping_and_wraparound() {
+        assert_eq!(RailTab::from_config("agents"), RailTab::Agents);
+        assert_eq!(RailTab::from_config(" Todos "), RailTab::Todos);
+        assert_eq!(RailTab::from_config("DIFF"), RailTab::Diff);
+        assert_eq!(RailTab::from_config("tools"), RailTab::Tools);
+        assert_eq!(RailTab::from_config("nonsense"), RailTab::Agents);
+        assert_eq!(RailTab::Agents.prev(), RailTab::Tools);
+        assert_eq!(RailTab::Tools.next(), RailTab::Agents);
+        assert_eq!(RailTab::ALL.len(), 4);
+    }
+
+    #[test]
+    fn panes_render_across_breakpoints_without_panicking() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.chat.push_user("hello");
+        app.chat.append_delta("a reply");
+        app.chat.end_streaming();
+        for (width, height) in [
+            (50, 14),
+            (60, 18),
+            (80, 24),
+            (100, 30),
+            (120, 32),
+            (140, 40),
+            (200, 50),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert!(app.layout.chat.width > 0, "no chat at {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn pane_width_clamps_explicit_and_auto_values() {
+        // Auto is a fifth of the terminal, clamped to the pane range.
+        assert_eq!(pane_width(0, 60, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX), 22);
+        assert_eq!(pane_width(0, 200, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX), 40);
+        assert_eq!(pane_width(0, 60, RAIL_WIDTH_MIN, RAIL_WIDTH_MAX), 28);
+        assert_eq!(pane_width(0, 200, RAIL_WIDTH_MIN, RAIL_WIDTH_MAX), 40);
+        // Explicit values clamp to the configured range.
+        assert_eq!(
+            pane_width(10, 200, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+            22
+        );
+        assert_eq!(
+            pane_width(99, 200, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+            40
+        );
+        assert_eq!(
+            pane_width(30, 200, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+            30
+        );
+        assert_eq!(pane_width(10, 200, RAIL_WIDTH_MIN, RAIL_WIDTH_MAX), 28);
+        assert_eq!(pane_width(99, 200, RAIL_WIDTH_MIN, RAIL_WIDTH_MAX), 48);
+    }
+
+    #[test]
+    fn resize_width_clamps_and_respects_separator_side() {
+        // Sidebar grows when its separator moves right.
+        assert_eq!(resize_width(30, ResizeTarget::Sidebar, 5, 22, 40), 35);
+        assert_eq!(resize_width(30, ResizeTarget::Sidebar, -20, 22, 40), 22);
+        assert_eq!(resize_width(30, ResizeTarget::Sidebar, 40, 22, 40), 40);
+        // Rail shrinks when its separator moves right.
+        assert_eq!(resize_width(40, ResizeTarget::Rail, 5, 28, 48), 35);
+        assert_eq!(resize_width(40, ResizeTarget::Rail, -20, 28, 48), 48);
+        assert_eq!(resize_width(40, ResizeTarget::Rail, 40, 28, 48), 28);
     }
 
     #[test]
@@ -8790,6 +9332,133 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert!(app.layout.chat.height > 0);
+    }
+
+    #[test]
+    fn pane_widths_use_config_and_drag_resizes_in_memory() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.sidebar_width = 26;
+        app.rail_width = 34;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.layout.sessions.width, 26);
+        let rail_sep = app.rail_separator.expect("rail separator recorded");
+
+        // Drag the rail separator left to widen the rail by 4 columns.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rail_sep.x,
+            row: rail_sep.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: rail_sep.x.saturating_sub(4),
+            row: rail_sep.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: rail_sep.x.saturating_sub(4),
+            row: rail_sep.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.rail_width, 38);
+        assert!(
+            app.selection.is_none(),
+            "separator drag must not select text"
+        );
+    }
+
+    #[test]
+    fn dragging_a_separator_clamps_to_the_pane_bounds() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.sidebar_width = 26;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let sep = app.sidebar_separator.expect("sidebar separator recorded");
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sep.x,
+            row: sep.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        // Drag far right; the sidebar clamps at its maximum.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sep.x + 200,
+            row: sep.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.sidebar_width, SIDEBAR_WIDTH_MAX);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sep.x + 200,
+            row: sep.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn double_clicking_a_separator_resets_it_to_auto() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.sidebar_width = 30;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let sep = app.sidebar_separator.expect("sidebar separator recorded");
+        for _ in 0..2 {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sep.x,
+                row: sep.y + 2,
+                modifiers: KeyModifiers::NONE,
+            });
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: sep.x,
+                row: sep.y + 2,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(app.sidebar_width, 0);
+    }
+
+    #[test]
+    fn rail_tab_selection_survives_resize_and_changes_the_inline_body() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.rail_tab = RailTab::Diff;
+        app.chat.push_user("hello");
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.rail_tab, RailTab::Diff);
+        let text = screen_text(&terminal);
+        assert!(text.contains("alt+1..4"), "{text}");
+
+        // A narrower terminal hides the inline rail but keeps the selection.
+        terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.rail_tab, RailTab::Diff);
+        assert_eq!(app.layout.agents, Rect::default());
+    }
+
+    #[test]
+    fn overlay_renders_each_rail_tab() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        for tab in RailTab::ALL {
+            app.open_rail(tab);
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert!(matches!(
+                app.overlay,
+                Some(Overlay::Rail(RailState { tab: current })) if current == tab
+            ));
+        }
     }
 
     #[test]
@@ -10082,24 +10751,93 @@ mod tests {
     }
 
     #[test]
-    fn rail_overlay_cycles_between_two_tabs() {
+    fn rail_overlay_cycles_forward_and_back_across_four_tabs() {
         let dir = tempdir().unwrap();
         let (mut app, _rx) = test_app(dir.path());
-        app.open_rail(9);
+        app.open_rail(RailTab::Agents);
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Rail(RailState { tab: 1 }))
+            Some(Overlay::Rail(RailState {
+                tab: RailTab::Agents
+            }))
         ));
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Rail(RailState { tab: 0 }))
+            Some(Overlay::Rail(RailState {
+                tab: RailTab::Todos
+            }))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState {
+                tab: RailTab::Tools
+            }))
+        ));
+        // Wraps forward to the first tab.
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState {
+                tab: RailTab::Agents
+            }))
+        ));
+        // `[` goes backwards, wrapping past the first tab to the last.
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState {
+                tab: RailTab::Tools
+            }))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState { tab: RailTab::Diff }))
         ));
         app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Rail(RailState { tab: 1 }))
+            Some(Overlay::Rail(RailState {
+                tab: RailTab::Todos
+            }))
         ));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState { tab: RailTab::Diff }))
+        ));
+    }
+
+    #[test]
+    fn alt_digits_select_rail_tabs_in_panes_and_in_the_overlay() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Panes;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert_eq!(app.rail_tab, RailTab::Todos);
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
+        assert_eq!(app.rail_tab, RailTab::Tools);
+
+        app.open_rail(RailTab::Agents);
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.rail_tab, RailTab::Diff);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Rail(RailState { tab: RailTab::Diff }))
+        ));
+    }
+
+    #[test]
+    fn alt_digits_are_ignored_outside_panes() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert_eq!(app.rail_tab, RailTab::Agents);
     }
 
     #[test]
@@ -10116,7 +10854,7 @@ mod tests {
         }
         app.agents.cursor = 0;
         app.config.tui.vim_nav = true;
-        app.open_rail(0);
+        app.open_rail(RailTab::Agents);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         assert_eq!(app.agents.cursor, 1);

@@ -346,6 +346,12 @@ mouse = true
 # type a filter query, j/k are literal.
 vim_nav = true
 layout = "focus"        # focus | panes
+# Panes geometry. 0 = auto (sidebar clamps to 22-40, rail to 28-48).
+# Drag a separator to resize, double-click it to reset to auto.
+sidebar_width = 0
+rail_width = 0
+# Initial rail tab: agents | todos | diff | tools. Alt+1..4 switches live.
+rail_tab = "agents"
 motion = "reduced"      # full | reduced | off
 math = "unicode"        # unicode | raw
 spinner = "dots"        # verbs | dots | none
