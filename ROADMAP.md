@@ -167,99 +167,42 @@ redaction.
 - Copy this file to `ROADMAP.md`.
 - Add the README comparison section from `README-comparison.md`.
 
-## TUI 3.0 — make the terminal UI a reason to choose palicode
+## TUI 3.0 — parity-grade terminal UI
 
-Current state (verified in `src/ui/`):
-- Fixed 5-column layout (18/62/18) with a hard 100x22 minimum; below that it
-  only prints "Terminal too small" (`app.rs:3039`).
-- Right rail is Agents + Todos + Diff tabs.
-- One crowded status line with hardcoded hints (`app.rs:3521`).
-- Only `mono-dark` / `mono-light` (`theme.rs`); no custom palettes or 256-color
-  fallback.
-- Width math uses `chars().count()` rather than display width, so CJK/emoji
-  misalign (`util.rs`, `truncate_chars`, `marquee_text`).
-- `ReasoningDelta` only sets `status_text = "thinking"`; the reasoning text is
-  discarded (`app.rs:2842`).
-- Tool output is plain text with a 4-line preview; expansion is only through
-  the separate `t` overlay.
-- No queued messages while busy, no turn-to-turn jump, no search highlighting.
-- Sidebar has no search/filter/pin/rename/status badges.
-- Mouse cannot resize panes, expand tool cards, or open links.
-- Notification is BEL only; no OSC 9/777 or terminal-title progress (`app.rs:2670`).
+Status: planned 2026-12-09. See
+`/home/pakshal/.opencode/plan/palicode-tui-3.0-design.md` and
+`palicode-tui-3.0-pr-plan.md` for the full design and phased PR plan.
 
-### TUI batch 1 — responsive layout and panes (P0)
-- Layout by size: >=140 cols three columns; 100-139 columns hide the right
-  rail behind `Ctrl+B`; 70-99 columns single column with a tab bar; minimum
-  60x18.
-- Right rail tabs: Agents, Todos, Diff, Tools (`Alt+1..4`, `[`/`]`).
-- Collapsible sidebar (`Ctrl+B`) and rail (`Ctrl+R`), persisted in `[tui]`.
-- Mouse-drag separators; double-click resets widths.
-- Status bar with priority truncation and segments: mode, model, git branch +
-  dirty, jobs, context bar, cost, clock. Move hints to a contextual footer.
+Verified current state: alternate-screen ratatui client with Focus (default)
+and Panes layouts, mouse select/copy, bracketed paste, kitty-keyboard detection,
+thinking cards, tool cards with 200-line expansion, live tool tails, queued
+prompts, command palette, model/session/tool/settings/plan-review/tasks
+overlays, diff review with hunk accept/reject, 10 built-in themes, math,
+markdown, syntax highlighting, OSC 9 + BEL notifications, unicode-width
+helpers, and SQLite persistence.
 
-### TUI batch 2 — composer and input (P0)
-- Inline slash-command autocomplete with descriptions and argument hints.
-- Incremental `Ctrl+R` history search; per-session draft persistence.
-- Queue a follow-up message while the agent is busy, with a queued chip.
-- Attachment tray for pasted images/files with remove/open.
-- Vim motions in normal mode (`w/b/e`, `0/$`, `dd`, `yy`, `p`, `u`) and
-  visual-selection copy.
-- Multi-line indicator and Enter-vs-Ctrl+J hint.
+Real gaps:
+- Composer: no steer/send-now, no multi-slot stash, no external editor, no
+  incremental history search, no `@file#line-range`.
+- Transcript: no click-to-expand or density levels, expanded output is
+  unstyled, no turn focus, no incremental search overlay, no message actions,
+  final-only stats, error cards are plain strings.
+- Panes: no rail hotkeys, back-tab bug, no drag-resize or persisted geometry.
+- Themes: no picker, no colorblind-safe diff foregrounds.
+- Sessions: no fork-from-turn or conversation rewind; no first-run wizard.
 
-### TUI batch 3 — transcript and streaming (P0)
-- Collapsible "Thinking" card backed by `ReasoningDelta`, toggle `z`.
-- Tool cards: inline header with icon/name/duration/exit code, click or Enter
-  to expand, syntax-highlighted output, diff preview for edits, spill-file link.
-- Turn navigation `[` / `]`; search hits with highlight and `n`/`N`.
-- Message actions: `y` copy, `Y` copy code block, `o` open file/URL, `q` quote
-  into composer.
-- Error cards with retry (`r`), copy, switch-model action, and rate-limit
-  countdown.
-- Live tokens/s, elapsed, estimated cost, and cancel hint while streaming.
+Phases:
+1. PR 0–7: tests, action registry, transcript, composer, Panes, theme picker,
+   docs/benchmarks. Each PR independently shippable.
+2. Diff depth (file tree, scopes, inline comments, verify linkage), session
+   sidebar actions, fork-from-turn, conversation checkpoints, onboarding.
+3. Optional: vim operator mode, attachment tray, inline images, native
+   scrollback, session tabs, custom theme files.
 
-### TUI batch 4 — diff review (P1)
-- File tree inside the diff pane with status icons and counts.
-- Split view by default on wide terminals, unified on narrow; syntax
-  highlighting and line numbers for changed lines.
-- Inline comments on hunks, then send all comments to the model (`c`).
-- Accept/reject all with confirmation; show verify/test result after accept and
-  link failures back to lines.
-
-### TUI batch 5 — themes and accessibility (P1)
-- Theme registry: mono, tokyo-night, catppuccin, gruvbox, solarized, dracula,
-  high-contrast; `[ui] theme`, `palicode theme list|set`, live F2 preview.
-- 24-bit -> 256 -> 16-color fallback from `COLORTERM`; honor `NO_COLOR` and
-  `TERM=dumb`; `--no-color`.
-- Use `unicode-width` for all truncation, wrapping, and marquee; grapheme-aware
-  cursor.
-- Reduced motion (no spinner/marquee/blink) and colorblind-safe diff palette.
-- Responsive popups and scrollbars.
-
-### TUI batch 6 — sessions and navigation (P1)
-- Sidebar search/filter (`/`), pin, rename (`r`), archive, status badges
-  (active/interrupted/done), branch/worktree, model.
-- Group by project/date; collapse state persisted.
-- Session preview on hover/Space; fork from a message.
-- Command palette: fuzzy scoring, recents, keybinding display, categories.
-
-### TUI batch 7 — feedback and onboarding (P1)
-- First-run wizard: provider -> auth -> model -> trust -> sample prompt.
-- Terminal title `palicode · <project> · <state>`; OSC 9/777 notifications for
-  turn completion and approvals; configurable.
-- Background-job chip with count; `/processes` overlay.
-- Colored context meter with 70/85/95% warnings and one-key `/compact`.
-- Opt-in update check on startup.
-
-### TUI batch 8 — performance and testing (P0/P1)
-- Benchmark 10k/100k-line transcripts; target <16 ms/frame in release.
-- `TestBackend` snapshot tests at 80x24, 100x30, 140x40, 200x50.
-- Interaction tests for palette, queue, todo, and diff accept.
-- Fuzz long lines, wide characters, and ANSI escapes.
-- `PALICODE_TUI_DEBUG=1` frame-timing overlay.
-
-Acceptance: works at 80x24 / 100x30 / 140x40 without panic; every pane
-reachable by keyboard; CJK/emoji alignment test; 10k-line render under 16 ms;
-`cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets` clean.
+Guiding decisions: Focus stays default; Panes is first-class at ≥100 columns;
+Claude Code is the transcript reference, Grok Build the composer/panes
+reference, OpenCode the diff/theming reference. See
+`docs/adr/0001-tui-layout-and-references.md`.
 
 ## Tier 1 — daily-driver parity (about 4 weeks)
 
