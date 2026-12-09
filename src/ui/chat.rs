@@ -9,7 +9,7 @@ use crate::ui::theme::{SyntaxEngine, Theme, ThemeMode};
 use crate::ui::tool_line::ToolSummary;
 use crate::ui::util::{display_width, wrapped};
 use crate::util::text::one_line;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -121,6 +121,14 @@ pub struct ToolHitbox {
     pub tool_index: usize,
 }
 
+/// Rendered transcript line range for one `ChatItem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ItemRange {
+    item: usize,
+    start: usize,
+    end: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ReasoningTiming {
     first: Instant,
@@ -155,6 +163,7 @@ struct TranscriptCache {
     items: usize,
     lines: Arc<Vec<Line<'static>>>,
     tool_hitboxes: Arc<Vec<ToolHitbox>>,
+    item_ranges: Arc<Vec<ItemRange>>,
 }
 
 #[derive(Debug, Default)]
@@ -169,6 +178,8 @@ pub struct ChatState {
     pub tail_lines: usize,
     pub tool_density: ToolDensity,
     pub code_wrap: bool,
+    /// Item index of the focused turn's user prompt, if any.
+    pub focus: Option<usize>,
     pending: usize,
     assistant_stats: HashMap<usize, ReplyStats>,
     reasoning: HashMap<usize, String>,
@@ -177,6 +188,12 @@ pub struct ChatState {
     error_hints: HashMap<usize, String>,
     transcript_cache: Option<TranscriptCache>,
     tool_hitboxes: Arc<Vec<ToolHitbox>>,
+    item_ranges: Arc<Vec<ItemRange>>,
+    /// Most recent rendered transcript lines, used for incremental search.
+    last_lines: Option<Arc<Vec<Line<'static>>>>,
+    search_query: String,
+    search_lines: Vec<usize>,
+    search_active: Option<usize>,
 }
 
 impl ChatState {
@@ -204,6 +221,12 @@ impl ChatState {
         self.error_hints.clear();
         self.transcript_cache = None;
         self.tool_hitboxes = Arc::new(Vec::new());
+        self.item_ranges = Arc::new(Vec::new());
+        self.focus = None;
+        self.last_lines = None;
+        self.search_query.clear();
+        self.search_lines.clear();
+        self.search_active = None;
     }
 
     pub fn append_reasoning(&mut self, delta: &str) {
@@ -239,6 +262,292 @@ impl ChatState {
     /// Recorded card line ranges for the current transcript layout.
     pub fn tool_hitboxes(&self) -> &[ToolHitbox] {
         self.tool_hitboxes.as_slice()
+    }
+
+    fn turn_range_for(&self, index: usize) -> Option<(usize, usize)> {
+        if !matches!(self.items.get(index), Some(ChatItem::User(_))) {
+            return None;
+        }
+        let end = self.items[index + 1..]
+            .iter()
+            .position(|item| matches!(item, ChatItem::User(_)))
+            .map(|offset| index + 1 + offset)
+            .unwrap_or(self.items.len());
+        Some((index, end))
+    }
+
+    /// Item range of the focused turn, `start..end` (end exclusive).
+    pub fn focused_turn_range(&self) -> Option<(usize, usize)> {
+        self.focus.and_then(|index| self.turn_range_for(index))
+    }
+
+    /// Focus the next user prompt, clamping at the last turn.
+    pub fn next_turn(&mut self) -> Option<usize> {
+        let users: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| matches!(item, ChatItem::User(_)).then_some(index))
+            .collect();
+        let first = *users.first()?;
+        let next = match self.focus {
+            Some(current) => users
+                .iter()
+                .copied()
+                .find(|&index| index > current)
+                .unwrap_or(current),
+            None => first,
+        };
+        self.focus = Some(next);
+        Some(next)
+    }
+
+    /// Focus the previous user prompt, clamping at the first turn.
+    pub fn prev_turn(&mut self) -> Option<usize> {
+        let users: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| matches!(item, ChatItem::User(_)).then_some(index))
+            .collect();
+        let first = *users.first()?;
+        let last = *users.last().unwrap();
+        let previous = match self.focus {
+            Some(current) => users
+                .iter()
+                .rev()
+                .copied()
+                .find(|&index| index < current)
+                .unwrap_or(first),
+            None => last,
+        };
+        self.focus = Some(previous);
+        Some(previous)
+    }
+
+    fn item_range(&self, item: usize) -> Option<ItemRange> {
+        self.item_ranges
+            .iter()
+            .copied()
+            .find(|range| range.item == item)
+    }
+
+    fn last_line_end(&self) -> usize {
+        self.item_ranges
+            .last()
+            .map(|range| range.end)
+            .unwrap_or(self.line_count)
+    }
+
+    /// Transcript line range `(start, end)` for a turn, end exclusive.
+    pub fn turn_line_range(&self, index: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.turn_range_for(index)?;
+        let start_line = self.item_range(start)?.start;
+        let end_line = if end < self.items.len() {
+            self.item_range(end)
+                .map(|range| range.start)
+                .unwrap_or_else(|| self.last_line_end())
+        } else {
+            self.last_line_end()
+        };
+        Some((start_line, end_line))
+    }
+
+    /// Turn whose rendered line range contains `line`.
+    pub fn turn_at_line(&self, line: usize) -> Option<usize> {
+        let users: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| matches!(item, ChatItem::User(_)).then_some(index))
+            .collect();
+        for (position, &user) in users.iter().enumerate() {
+            let Some(range) = self.item_range(user) else {
+                continue;
+            };
+            let end = users
+                .get(position + 1)
+                .and_then(|&next| self.item_range(next))
+                .map(|range| range.start)
+                .unwrap_or_else(|| self.last_line_end());
+            if line >= range.start && line < end {
+                return Some(user);
+            }
+        }
+        None
+    }
+
+    /// A turn as Markdown: its user prompt, assistant text, and tool summaries.
+    pub fn turn_text(&self, index: usize, tools: &[ToolLogEntry]) -> Option<String> {
+        let (start, end) = self.turn_range_for(index)?;
+        let mut parts = Vec::new();
+        for item in &self.items[start..end] {
+            match item {
+                ChatItem::User(text) | ChatItem::Assistant(text) => {
+                    if !text.trim().is_empty() {
+                        parts.push(text.clone());
+                    }
+                }
+                ChatItem::Tool(tool_index) => {
+                    if let Some(tool) = tools.get(*tool_index) {
+                        parts.push(format!("[{}] {}", tool.name, tool.summary.title));
+                    }
+                }
+                ChatItem::Info(text) => parts.push(format!("· {text}")),
+                ChatItem::Error(text) => parts.push(format!("! {text}")),
+            }
+        }
+        Some(parts.join("\n\n"))
+    }
+
+    /// Last fenced code block in a turn's assistant text.
+    pub fn turn_code_block(&self, index: usize) -> Option<String> {
+        let (start, end) = self.turn_range_for(index)?;
+        let mut last = None;
+        let mut current: Vec<&str> = Vec::new();
+        let mut open = false;
+        for item in &self.items[start..end] {
+            let ChatItem::Assistant(text) = item else {
+                continue;
+            };
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    if open {
+                        last = Some(current.join("\n"));
+                        current.clear();
+                        open = false;
+                    } else {
+                        current.clear();
+                        open = true;
+                    }
+                } else if open {
+                    current.push(line);
+                }
+            }
+        }
+        if open && !current.is_empty() {
+            last = Some(current.join("\n"));
+        }
+        last
+    }
+
+    /// Scroll so that the whole turn is visible when possible.
+    pub fn scroll_turn_into_view(&mut self, index: usize) {
+        let Some((start, end)) = self.turn_line_range(index) else {
+            return;
+        };
+        let height = self.viewport_height.max(1) as usize;
+        let current = self.scroll as usize;
+        let target = if start < current {
+            start
+        } else if end > current + height {
+            end.saturating_sub(height)
+        } else {
+            current
+        };
+        let max = self.line_count.saturating_sub(height);
+        self.scroll = target.min(max).min(u16::MAX as usize) as u16;
+        self.auto_scroll = self.scroll as usize >= max;
+    }
+
+    /// Scroll a specific transcript line into view.
+    pub fn scroll_to_line(&mut self, line: usize) {
+        let height = self.viewport_height.max(1) as usize;
+        let current = self.scroll as usize;
+        let target = if line < current || line >= current + height {
+            line.saturating_sub(height / 3)
+        } else {
+            current
+        };
+        let max = self.line_count.saturating_sub(height);
+        self.scroll = target.min(max).min(u16::MAX as usize) as u16;
+        self.auto_scroll = self.scroll as usize >= max;
+    }
+
+    /// Restore a saved scroll position after closing search.
+    pub fn restore_scroll(&mut self, scroll: u16, auto_scroll: bool) {
+        self.scroll = scroll;
+        self.auto_scroll = auto_scroll;
+    }
+
+    fn transcript_line_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn scan_search(&self, query: &str) -> Vec<(usize, String)> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        let needle = query.to_ascii_lowercase();
+        let Some(lines) = &self.last_lines else {
+            return Vec::new();
+        };
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let text = Self::transcript_line_text(line);
+                text.to_ascii_lowercase()
+                    .contains(&needle)
+                    .then(|| (index, one_line(&text, 120)))
+            })
+            .collect()
+    }
+
+    /// Recompute matches from the rendered transcript and store line indices.
+    pub fn run_search(&mut self, query: &str) -> Vec<(usize, String)> {
+        if query != self.search_query {
+            self.search_active = None;
+            self.search_query = query.to_string();
+        }
+        let matches = self.scan_search(query);
+        self.search_lines = matches.iter().map(|(line, _)| *line).collect();
+        if self
+            .search_active
+            .is_some_and(|index| index >= self.search_lines.len())
+        {
+            self.search_active = None;
+        }
+        matches
+    }
+
+    pub fn search_highlight(&self) -> &[usize] {
+        &self.search_lines
+    }
+
+    pub fn search_active_line(&self) -> Option<usize> {
+        self.search_active
+            .and_then(|index| self.search_lines.get(index).copied())
+    }
+
+    pub fn set_search_active(&mut self, index: usize) {
+        if index < self.search_lines.len() {
+            self.search_active = Some(index);
+        }
+    }
+
+    pub fn clear_search_highlight(&mut self) {
+        self.search_lines.clear();
+        self.search_active = None;
+    }
+
+    /// Move to the next or previous match, wrapping. Returns the line index.
+    pub fn search_step(&mut self, forward: bool) -> Option<usize> {
+        if self.search_lines.is_empty() {
+            return None;
+        }
+        let next = match self.search_active {
+            None if forward => 0,
+            None => self.search_lines.len() - 1,
+            Some(index) if forward => (index + 1) % self.search_lines.len(),
+            Some(index) => (index + self.search_lines.len() - 1) % self.search_lines.len(),
+        };
+        self.search_active = Some(next);
+        self.search_lines.get(next).copied()
     }
 
     pub fn reasoning_for(&self, index: usize) -> Option<&str> {
@@ -507,14 +816,18 @@ impl ChatState {
         {
             let lines = Arc::clone(&cache.lines);
             let hitboxes = Arc::clone(&cache.tool_hitboxes);
+            let item_ranges = Arc::clone(&cache.item_ranges);
             crate::trace::record_cache(true);
             self.tool_hitboxes = hitboxes;
+            self.item_ranges = item_ranges;
+            self.last_lines = Some(Arc::clone(&lines));
             self.apply_scroll(lines.len());
             return lines;
         }
         crate::trace::record_cache(false);
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut tool_hitboxes: Vec<ToolHitbox> = Vec::new();
+        let mut item_ranges: Vec<ItemRange> = Vec::new();
         let prompt_prefix = format!("{} ", theme.glyphs.prompt);
         let result_prefix = format!("  {} ", theme.glyphs.result);
         let result_continuation = "     ";
@@ -524,6 +837,7 @@ impl ChatState {
             if !lines.is_empty() {
                 lines.push(Line::from(""));
             }
+            let item_start = lines.len();
 
             match item {
                 ChatItem::User(text) => {
@@ -890,14 +1204,22 @@ impl ChatState {
                     }
                 }
             }
+            item_ranges.push(ItemRange {
+                item: index,
+                start: item_start,
+                end: lines.len(),
+            });
         }
 
         self.apply_scroll(lines.len());
         crate::trace::record_transcript_lines(lines.len());
         let tool_hitboxes = Arc::new(tool_hitboxes);
+        let item_ranges = Arc::new(item_ranges);
         self.tool_hitboxes = Arc::clone(&tool_hitboxes);
+        self.item_ranges = Arc::clone(&item_ranges);
         if self.streaming.is_none() {
             let lines = Arc::new(lines);
+            self.last_lines = Some(Arc::clone(&lines));
             self.transcript_cache = Some(TranscriptCache {
                 width,
                 mode: theme.mode,
@@ -905,10 +1227,13 @@ impl ChatState {
                 items: self.items.len(),
                 lines: Arc::clone(&lines),
                 tool_hitboxes,
+                item_ranges,
             });
             return lines;
         }
-        Arc::new(lines)
+        let lines = Arc::new(lines);
+        self.last_lines = Some(Arc::clone(&lines));
+        lines
     }
 
     /// Return only the rows visible in a viewport, with a small overscan.
@@ -920,10 +1245,27 @@ impl ChatState {
         lines: &Arc<Vec<Line<'static>>>,
         height: u16,
         overscan: usize,
+        theme: &Theme,
     ) -> Vec<Line<'static>> {
         let start = (self.scroll as usize).min(lines.len());
         let end = (start + height as usize + overscan).min(lines.len());
-        lines[start..end].to_vec()
+        let mut visible = lines[start..end].to_vec();
+        let focus_line = self
+            .focus
+            .and_then(|index| self.turn_line_range(index))
+            .map(|(line, _)| line);
+        let active_line = self.search_active_line();
+        for (offset, line) in visible.iter_mut().enumerate() {
+            let line_index = start + offset;
+            if !self.search_lines.is_empty() && self.search_lines.binary_search(&line_index).is_ok()
+            {
+                let active = active_line == Some(line_index);
+                paint_row(line, theme.palette.search_bg, active);
+            } else if focus_line == Some(line_index) {
+                paint_row(line, theme.palette.selection_bg, false);
+            }
+        }
+        visible
     }
 
     fn apply_scroll(&mut self, len: usize) {
@@ -946,6 +1288,22 @@ impl ChatState {
                 self.pending = 0;
             }
         }
+    }
+}
+
+/// Paint a background token across a row, including all of its spans.
+fn paint_row(line: &mut Line<'static>, background: Color, emphasize: bool) {
+    let mut style = line.style.bg(background);
+    if emphasize {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    line.style = style;
+    for span in &mut line.spans {
+        let mut span_style = span.style.bg(background);
+        if emphasize {
+            span_style = span_style.add_modifier(Modifier::BOLD);
+        }
+        span.style = span_style;
     }
 }
 
@@ -1369,6 +1727,121 @@ mod tests {
         // A cache hit reuses the recorded ranges.
         let _ = chat.build_lines(60, &tools, &theme, &syntax, &math_engine());
         assert_eq!(chat.tool_hitboxes(), hitboxes.as_slice());
+    }
+
+    #[test]
+    fn turn_focus_moves_between_prompts_and_clamps_at_the_ends() {
+        let mut chat = ChatState::new();
+        chat.push_user("first");
+        chat.push_info("between");
+        chat.push_user("second");
+        chat.push_info("between");
+        chat.push_user("third");
+
+        assert_eq!(chat.next_turn(), Some(0));
+        assert_eq!(chat.next_turn(), Some(2));
+        assert_eq!(chat.next_turn(), Some(4));
+        assert_eq!(chat.next_turn(), Some(4), "next clamps at the last turn");
+        assert_eq!(chat.prev_turn(), Some(2));
+        assert_eq!(chat.prev_turn(), Some(0));
+        assert_eq!(
+            chat.prev_turn(),
+            Some(0),
+            "previous clamps at the first turn"
+        );
+
+        chat.focus = None;
+        assert_eq!(
+            chat.prev_turn(),
+            Some(4),
+            "no focus starts at the last turn"
+        );
+    }
+
+    #[test]
+    fn focused_turn_range_covers_the_whole_turn() {
+        let mut chat = ChatState::new();
+        chat.push_user("first");
+        chat.push_info("between");
+        chat.push_user("second");
+        chat.focus = Some(0);
+        assert_eq!(chat.focused_turn_range(), Some((0, 2)));
+        chat.focus = Some(2);
+        assert_eq!(chat.focused_turn_range(), Some((2, 3)));
+        chat.focus = Some(1);
+        assert_eq!(chat.focused_turn_range(), None, "info is not a turn head");
+    }
+
+    #[test]
+    fn turn_text_and_code_block_cover_the_turn() {
+        let mut chat = ChatState::new();
+        chat.push_user("question");
+        chat.append_delta("intro\n\n```rust\nfn main() {}\n```\n\ntext\n\n```py\nprint(1)\n```\n");
+        chat.end_streaming();
+        let mut entry = ToolLogEntry::new("1", "run_shell", r#"{"command":"ls"}"#);
+        entry.finish("ok".to_string(), false, Some(1), Some(0));
+        let tools = vec![entry];
+        chat.push_tool(0);
+
+        let text = chat.turn_text(0, &tools).unwrap();
+        assert!(text.contains("question"), "{text}");
+        assert!(text.contains("fn main() {}"), "{text}");
+        assert!(text.contains("[run_shell] Bash(ls)"), "{text}");
+        assert_eq!(chat.turn_code_block(0).as_deref(), Some("print(1)"));
+        assert_eq!(
+            chat.turn_text(1, &tools),
+            None,
+            "assistant is not a turn head"
+        );
+    }
+
+    #[test]
+    fn search_finds_rendered_lines_and_highlights_them() {
+        let theme = Theme::from_name("mono-dark");
+        let syntax = SyntaxEngine::new();
+        let mut chat = ChatState::new();
+        chat.push_user("alpha needle");
+        chat.append_delta("beta needle");
+        chat.end_streaming();
+        chat.viewport_height = 60;
+        let lines = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
+
+        let matches = chat.run_search("needle");
+        assert!(matches.len() >= 2, "{matches:?}");
+        assert_eq!(
+            chat.search_highlight(),
+            matches.iter().map(|(line, _)| *line).collect::<Vec<_>>()
+        );
+        chat.set_search_active(0);
+        let active = chat.search_active_line().unwrap();
+        assert_eq!(
+            chat.search_step(true),
+            matches.get(1).map(|(line, _)| *line)
+        );
+        assert_eq!(chat.search_step(false), Some(active));
+
+        let visible = chat.visible_lines(&lines, 60, 0, &theme);
+        let start = chat.scroll as usize;
+        let row = active.saturating_sub(start);
+        if row < visible.len() {
+            assert_eq!(visible[row].style.bg, Some(theme.palette.search_bg));
+        }
+    }
+
+    #[test]
+    fn turn_at_line_maps_rows_to_the_owning_turn() {
+        let theme = Theme::from_name("mono-dark");
+        let syntax = SyntaxEngine::new();
+        let mut chat = ChatState::new();
+        chat.push_user("first");
+        chat.push_info("between");
+        chat.push_user("second");
+        let _ = chat.build_lines(80, &[], &theme, &syntax, &math_engine());
+        let (start, end) = chat.turn_line_range(2).unwrap();
+        assert_eq!(chat.turn_at_line(start), Some(2));
+        assert_eq!(chat.turn_at_line(end), None);
+        let (first_start, _) = chat.turn_line_range(0).unwrap();
+        assert_eq!(chat.turn_at_line(first_start), Some(0));
     }
 
     #[test]

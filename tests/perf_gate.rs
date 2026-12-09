@@ -54,7 +54,7 @@ fn frame_budget_on_a_10k_line_transcript() {
     for _ in 0..100 {
         let started = Instant::now();
         let lines = chat.build_lines(120, &[], &theme, &syntax, &math);
-        let visible = chat.visible_lines(&lines, 40, 2);
+        let visible = chat.visible_lines(&lines, 40, 2, &theme);
         black_box(visible.len());
         samples.push(started.elapsed());
     }
@@ -83,7 +83,7 @@ fn visible_slice_cost_is_bounded_by_the_viewport() {
     let lines = chat.build_lines(120, &[], &theme, &syntax, &math);
     let started = Instant::now();
     for _ in 0..1_000 {
-        black_box(chat.visible_lines(black_box(&lines), 40, 2));
+        black_box(chat.visible_lines(black_box(&lines), 40, 2, black_box(&theme)));
     }
     let per_frame = started.elapsed() / 1_000;
     assert!(

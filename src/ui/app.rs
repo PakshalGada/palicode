@@ -277,6 +277,20 @@ struct RailState {
     tab: usize,
 }
 
+#[derive(Clone)]
+struct SearchMatch {
+    line: usize,
+    preview: String,
+}
+
+struct SearchState {
+    input: TextInput,
+    matches: Vec<SearchMatch>,
+    selected: usize,
+    restore_scroll: u16,
+    restore_auto_scroll: bool,
+}
+
 struct SessionUiState {
     chat: ChatState,
     tools: Vec<ToolLogEntry>,
@@ -392,6 +406,7 @@ enum Overlay {
         selected: usize,
         scroll: u16,
     },
+    Search(SearchState),
 }
 
 #[derive(Debug, Clone)]
@@ -490,6 +505,10 @@ pub struct App {
     selection_snapshot: Option<SelectionSnapshot>,
     /// Pending click on a tool card: press cell + tool index; resolved on mouse-up.
     pending_tool_click: Option<(u16, u16, usize)>,
+    /// Pending click on a turn: press cell + turn head item; resolved on mouse-up.
+    pending_turn_click: Option<(u16, u16, usize)>,
+    /// Last transcript search query, kept for `n`/`N` after the overlay closes.
+    last_search: Option<String>,
     /// Inner transcript rectangle rendered this frame (for tool hit-testing).
     transcript_area: Rect,
     /// Inner text rectangles of the panes rendered this frame.
@@ -650,6 +669,8 @@ impl App {
             selection: None,
             selection_snapshot: None,
             pending_tool_click: None,
+            pending_turn_click: None,
+            last_search: None,
             transcript_area: Rect::default(),
             text_areas: Vec::new(),
         };
@@ -840,6 +861,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.pending_tool_click = self.tool_click_at(mouse.column, mouse.row);
+                self.pending_turn_click = self.turn_click_at(mouse.column, mouse.row);
                 self.handle_mouse_click(mouse.column, mouse.row);
                 self.begin_selection(mouse.column, mouse.row);
             }
@@ -847,14 +869,21 @@ impl App {
                 self.extend_selection(mouse.column, mouse.row)
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let pending = self.pending_tool_click.take();
+                let pending_tool = self.pending_tool_click.take();
+                let pending_turn = self.pending_turn_click.take();
                 let dragged = self
                     .selection
                     .as_ref()
                     .is_some_and(|selection| selection.dragged);
                 self.finish_selection();
+                if let Some(turn) =
+                    resolve_turn_click(pending_turn, mouse.column, mouse.row, dragged)
+                {
+                    self.chat.focus = Some(turn);
+                    self.dirty = true;
+                }
                 if let Some(tool_index) =
-                    resolve_tool_click(pending, mouse.column, mouse.row, dragged)
+                    resolve_tool_click(pending_tool, mouse.column, mouse.row, dragged)
                 {
                     self.toggle_tool_card(tool_index);
                 }
@@ -871,6 +900,16 @@ impl App {
         }
         let line = self.chat.scroll as usize + (y - area.y) as usize;
         self.chat.tool_at_line(line).map(|index| (x, y, index))
+    }
+
+    /// Turn under a screen cell, if the cell is inside the transcript.
+    fn turn_click_at(&self, x: u16, y: u16) -> Option<(u16, u16, usize)> {
+        let area = self.transcript_area;
+        if !rect_contains(area, x, y) {
+            return None;
+        }
+        let line = self.chat.scroll as usize + (y - area.y) as usize;
+        self.chat.turn_at_line(line).map(|index| (x, y, index))
     }
 
     fn toggle_tool_card(&mut self, index: usize) {
@@ -981,10 +1020,22 @@ impl App {
             Some(Overlay::Tasks { .. }) => self.task_items().len(),
             _ => 0,
         };
+        let search_len = match &self.overlay {
+            Some(Overlay::Search(state)) => state.matches.len(),
+            _ => 0,
+        };
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         match overlay {
+            Overlay::Search(state) => {
+                step(&mut state.selected, search_len, delta);
+                let line = state.matches.get(state.selected).map(|entry| entry.line);
+                if let Some(line) = line {
+                    self.chat.set_search_active(state.selected);
+                    self.chat.scroll_to_line(line);
+                }
+            }
             Overlay::Tasks { selected, .. } => step(selected, tasks_len, delta),
             Overlay::WorkflowRuns { selected, .. } => step(selected, workflow_len, delta),
             Overlay::Tools(state) => step(&mut state.selected, tools_len, delta),
@@ -1134,7 +1185,8 @@ impl App {
             | Some(Overlay::PlanReview { .. })
             | Some(Overlay::WorkflowRuns { .. })
             | Some(Overlay::WorkflowReport { .. })
-            | Some(Overlay::Tasks { .. }) => {}
+            | Some(Overlay::Tasks { .. })
+            | Some(Overlay::Search(_)) => {}
             None => {
                 if self.focus == Focus::Chat && self.chat_insert {
                     if text.contains('\n') || text.len() > 500 {
@@ -1170,6 +1222,29 @@ impl App {
 
         if self.question.is_some() {
             self.handle_question_key(key);
+            return;
+        }
+
+        // Ctrl+F is a global transcript search; it may replace any picker.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
+            if matches!(self.overlay, Some(Overlay::Search(_))) {
+                self.close_search(false);
+            } else {
+                self.close_overlay();
+                self.open_search("");
+            }
+            return;
+        }
+
+        // In chat normal mode Esc clears turn focus before returning to insert.
+        if key.code == KeyCode::Esc
+            && self.overlay.is_none()
+            && self.focus == Focus::Chat
+            && !self.chat_insert
+            && self.chat.focus.is_some()
+        {
+            self.chat.focus = None;
+            self.dirty = true;
             return;
         }
 
@@ -1546,6 +1621,18 @@ impl App {
             self.overlay = Some(Overlay::Help { scroll: 0 });
             return;
         }
+        // `n`/`N` navigate search matches while a query is active; otherwise
+        // they keep their existing new-session behaviour.
+        if self.focus == Focus::Chat
+            && !self.chat_insert
+            && !self.chat.search_highlight().is_empty()
+            && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'))
+            && !control
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            self.jump_search_match(key.code == KeyCode::Char('n'));
+            return;
+        }
         if crate::config::KeybindingsConfig::matches(&bindings.new_session, key.code, control)
             && self.focus != Focus::Diff
         {
@@ -1596,6 +1683,10 @@ impl App {
             }
             KeyCode::Esc => {
                 if self.focus == Focus::Chat {
+                    if self.chat.focus.take().is_some() {
+                        self.dirty = true;
+                        return;
+                    }
                     // Back out to insert without discarding the draft.
                     self.main_view = MainView::Chat;
                     self.chat_insert = true;
@@ -1632,6 +1723,18 @@ impl App {
             KeyCode::PageUp => self.chat.scroll_by(-12),
             KeyCode::Char('g') | KeyCode::Home => self.chat.scroll_to_top(),
             KeyCode::Char('G') | KeyCode::End => self.chat.scroll_to_bottom(),
+            KeyCode::Char('[') => {
+                if let Some(index) = self.chat.prev_turn() {
+                    self.chat.scroll_turn_into_view(index);
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char(']') => {
+                if let Some(index) = self.chat.next_turn() {
+                    self.chat.scroll_turn_into_view(index);
+                    self.dirty = true;
+                }
+            }
             KeyCode::Char('z') => {
                 self.chat.toggle_thinking();
                 self.notify(
@@ -1643,12 +1746,7 @@ impl App {
                     self.theme.palette.accent,
                 );
             }
-            KeyCode::Char('o') => {
-                if let Some(tool) = self.tools.last_mut() {
-                    tool.expanded = !tool.expanded;
-                    self.chat.invalidate_transcript();
-                }
-            }
+            KeyCode::Char('o') => self.toggle_turn_tools(),
             KeyCode::Char('r') => {
                 if let Some(prompt) = self.last_prompt.clone() {
                     self.input.set(prompt);
@@ -1656,13 +1754,124 @@ impl App {
                 }
             }
             KeyCode::Char('y') => {
-                if let Some(text) = self.chat.last_error().map(str::to_string) {
+                if let Some(text) = self.focused_turn_text() {
+                    self.copy_text(&text);
+                } else if let Some(text) = self.chat.last_error().map(str::to_string) {
                     self.copy_text(&text);
                 } else {
                     self.notify("Nothing to copy", self.theme.palette.warning);
                 }
             }
+            KeyCode::Char('Y') => {
+                let code = self
+                    .chat
+                    .focus
+                    .and_then(|index| self.chat.turn_code_block(index));
+                match code {
+                    Some(code) => self.copy_text(&code),
+                    None => self.notify(
+                        "No code block in the focused turn",
+                        self.theme.palette.warning,
+                    ),
+                }
+            }
+            KeyCode::Char('Q') => self.quote_focused_turn(),
             _ => {}
+        }
+    }
+
+    fn focused_turn_text(&self) -> Option<String> {
+        self.chat
+            .focus
+            .and_then(|index| self.chat.turn_text(index, &self.tools))
+    }
+
+    fn toggle_turn_tools(&mut self) {
+        let Some((start, end)) = self.chat.focused_turn_range() else {
+            if let Some(tool) = self.tools.last_mut() {
+                tool.expanded = !tool.expanded;
+                self.chat.invalidate_transcript();
+            }
+            return;
+        };
+        let indices: Vec<usize> = self.chat.items[start..end]
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::Tool(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        if indices.is_empty() {
+            self.notify("No tool cards in this turn", self.theme.palette.dim);
+            return;
+        }
+        let expand = indices
+            .iter()
+            .any(|index| self.tools.get(*index).is_some_and(|tool| !tool.expanded));
+        for index in indices {
+            if let Some(tool) = self.tools.get_mut(index) {
+                tool.expanded = expand;
+            }
+        }
+        self.chat.invalidate_transcript();
+        self.notify(
+            if expand {
+                "Turn tools expanded"
+            } else {
+                "Turn tools collapsed"
+            },
+            self.theme.palette.dim,
+        );
+    }
+
+    fn quote_focused_turn(&mut self) {
+        let Some(text) = self.focused_turn_text() else {
+            self.notify("Focus a turn with [ or ] first", self.theme.palette.warning);
+            return;
+        };
+        let quoted: Vec<String> = text
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {line}")
+                }
+            })
+            .collect();
+        let block = format!("{}\n\n", quoted.join("\n"));
+        let existing = self.input.value();
+        self.input.set(if existing.is_empty() {
+            block
+        } else {
+            format!("{existing}\n{block}")
+        });
+        self.main_view = MainView::Chat;
+        self.chat_insert = true;
+        self.dirty = true;
+    }
+
+    fn jump_search_match(&mut self, forward: bool) {
+        let Some(query) = self.last_search.clone() else {
+            self.notify("No search query", self.theme.palette.warning);
+            return;
+        };
+        let active_line = self.chat.search_active_line();
+        let matches = self.chat.run_search(&query);
+        if matches.is_empty() {
+            self.notify("No transcript matches", self.theme.palette.warning);
+            return;
+        }
+        if let Some(line) = active_line
+            && let Some(position) = matches
+                .iter()
+                .position(|(match_line, _)| *match_line == line)
+        {
+            self.chat.set_search_active(position);
+        }
+        if let Some(line) = self.chat.search_step(forward) {
+            self.chat.scroll_to_line(line);
+            self.dirty = true;
         }
     }
 
@@ -1891,7 +2100,11 @@ impl App {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
-            self.close_overlay();
+            if matches!(self.overlay, Some(Overlay::Search(_))) {
+                self.close_search(false);
+            } else {
+                self.close_overlay();
+            }
             return;
         }
         // Settings toggles close their own overlay when it is already open
@@ -2019,6 +2232,56 @@ impl App {
                     state.query.push(ch);
                     state.entries = self.filtered_commands(&state.query);
                     state.selected = 0;
+                }
+                _ => {}
+            },
+            Overlay::Search(state) => match key.code {
+                KeyCode::Enter => {
+                    if let Some(entry) = state.matches.get(state.selected) {
+                        self.chat.set_search_active(state.selected);
+                        self.chat.scroll_to_line(entry.line);
+                    }
+                    self.last_search = Some(state.input.value());
+                    close = true;
+                }
+                KeyCode::Up => {
+                    state.selected = state.selected.saturating_sub(1);
+                    self.commit_search_selection(state);
+                }
+                KeyCode::Down => {
+                    if !state.matches.is_empty() {
+                        state.selected = (state.selected + 1).min(state.matches.len() - 1);
+                    }
+                    self.commit_search_selection(state);
+                }
+                KeyCode::Char('k') if self.vim_nav_motion(key) => {
+                    state.selected = state.selected.saturating_sub(1);
+                    self.commit_search_selection(state);
+                }
+                KeyCode::Char('j') if self.vim_nav_motion(key) => {
+                    if !state.matches.is_empty() {
+                        state.selected = (state.selected + 1).min(state.matches.len() - 1);
+                    }
+                    self.commit_search_selection(state);
+                }
+                KeyCode::Backspace => {
+                    state.input.backspace();
+                    self.refresh_search_overlay(state);
+                }
+                KeyCode::Delete => {
+                    state.input.delete();
+                    self.refresh_search_overlay(state);
+                }
+                KeyCode::Left => state.input.left(),
+                KeyCode::Right => state.input.right(),
+                KeyCode::Home => state.input.home(),
+                KeyCode::End => state.input.end(),
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    state.input.insert(ch);
+                    self.refresh_search_overlay(state);
                 }
                 _ => {}
             },
@@ -3113,20 +3376,7 @@ impl App {
         }
         if value == "/search" || value.starts_with("/search ") {
             let query = value.strip_prefix("/search").map(str::trim).unwrap_or("");
-            if query.is_empty() {
-                self.notify("Usage: /search <text>", self.theme.palette.warning);
-                return;
-            }
-            let matches = self.chat.search(query);
-            if matches.is_empty() {
-                self.notify("No transcript matches", self.theme.palette.warning);
-            } else {
-                self.chat.push_info(format!(
-                    "{} match(es) for '{query}':\n{}",
-                    matches.len(),
-                    matches.join("\n")
-                ));
-            }
+            self.open_search(query);
             return;
         }
         if value == "/hooks" {
@@ -3598,6 +3848,63 @@ impl App {
         self.overlay = None;
     }
 
+    fn open_search(&mut self, initial: &str) {
+        let restore_scroll = self.chat.scroll;
+        let restore_auto_scroll = self.chat.auto_scroll;
+        let input = TextInput::with_value(initial);
+        let mut state = SearchState {
+            input,
+            matches: Vec::new(),
+            selected: 0,
+            restore_scroll,
+            restore_auto_scroll,
+        };
+        if initial.trim().is_empty() {
+            self.chat.run_search("");
+        } else {
+            self.last_search = Some(initial.to_string());
+            self.refresh_search_overlay(&mut state);
+        }
+        self.overlay = Some(Overlay::Search(state));
+        self.dirty = true;
+    }
+
+    fn close_search(&mut self, keep_highlight: bool) {
+        if let Some(Overlay::Search(state)) = self.overlay.take() {
+            self.chat
+                .restore_scroll(state.restore_scroll, state.restore_auto_scroll);
+            if !keep_highlight {
+                self.chat.clear_search_highlight();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn refresh_search_overlay(&mut self, state: &mut SearchState) {
+        let query = state.input.value();
+        let matches = self.chat.run_search(&query);
+        state.matches = matches
+            .into_iter()
+            .map(|(line, preview)| SearchMatch { line, preview })
+            .collect();
+        state.selected = 0;
+        self.last_search = Some(query);
+        if let Some(first) = state.matches.first() {
+            self.chat.set_search_active(0);
+            self.chat.scroll_to_line(first.line);
+        } else {
+            self.chat.clear_search_highlight();
+        }
+    }
+
+    fn commit_search_selection(&mut self, state: &SearchState) {
+        if let Some(entry) = state.matches.get(state.selected) {
+            self.chat.set_search_active(state.selected);
+            self.chat.scroll_to_line(entry.line);
+            self.last_search = Some(state.input.value());
+        }
+    }
+
     fn clear_chat(&mut self) {
         if self.busy {
             self.notify(
@@ -3608,6 +3915,7 @@ impl App {
         }
         self.chat.clear();
         self.tools.clear();
+        self.last_search = None;
         self.chat.invalidate_transcript();
         self.diff = DiffPane::new();
         self.agents = AgentPane::new();
@@ -4812,6 +5120,7 @@ impl App {
                     scroll,
                 } => self.render_info(frame, title, report, *scroll),
                 Overlay::Tasks { selected, scroll } => self.render_tasks(frame, *selected, *scroll),
+                Overlay::Search(state) => self.render_search(frame, state),
             }
         }
         self.overlay = overlay;
@@ -5046,12 +5355,12 @@ impl App {
                 if self.busy {
                     "Esc stop · Enter queue · Ctrl+K commands"
                 } else if self.keyboard_enhanced {
-                    "Enter send · Shift+Enter newline · Shift+Tab plan/build · Ctrl+K · ? help"
+                    "Enter send · Shift+Enter newline · Shift+Tab plan/build · Ctrl+F search · Ctrl+K · ? help"
                 } else {
-                    "Enter send · Ctrl+J newline · Shift+Tab plan/build · Ctrl+K · ? help"
+                    "Enter send · Ctrl+J newline · Shift+Tab plan/build · Ctrl+F search · Ctrl+K · ? help"
                 }
             } else {
-                "i insert · Tab plan/build · d diff · s sessions · ? help"
+                "i insert · [ ] turns · y/Y copy · Q quote · o tools · n/N search · ? help"
             };
             (editor.to_string(), self.ui_mode.color(&self.theme), hints)
         };
@@ -5215,7 +5524,9 @@ impl App {
             &self.syntax,
             &self.math,
         );
-        let mut visible = self.chat.visible_lines(&lines, transcript.height, 2);
+        let mut visible = self
+            .chat
+            .visible_lines(&lines, transcript.height, 2, &self.theme);
         if self.config.tui.motion_enabled() {
             let elapsed = self
                 .turn_started
@@ -5716,7 +6027,9 @@ impl App {
             &self.syntax,
             &self.math,
         );
-        let mut visible = self.chat.visible_lines(&lines, inner.height, 2);
+        let mut visible = self
+            .chat
+            .visible_lines(&lines, inner.height, 2, &self.theme);
         if self.config.tui.motion_enabled() {
             let elapsed = self
                 .turn_started
@@ -6295,7 +6608,12 @@ impl App {
             ),
             help_line(
                 "Chat",
-                "Esc normal · i/Enter insert · Enter send · Shift+Enter (or Ctrl+J) newline · Up/Down scroll · Ctrl+A/Home/End line · Ctrl+W/U delete · Alt+Left/Right word · g/G top/bottom · z thinking",
+                "Esc normal · i/Enter insert · Enter send · Shift+Enter (or Ctrl+J) newline · Up/Down scroll · Ctrl+A/Home/End line · Ctrl+W/U delete · Alt+Left/Right word · g/G top/bottom · z thinking · [ ] turn focus · y/Y copy turn/code · Q quote · o turn tools",
+                &self.theme,
+            ),
+            help_line(
+                "Search",
+                "Ctrl+F search transcript · /search <text> · Up/Down or j/k select · Enter jump · Esc restore · n/N next/previous match",
                 &self.theme,
             ),
             help_line(
@@ -6315,7 +6633,7 @@ impl App {
             ),
             help_line(
                 "Chat commands",
-                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
+                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /export · /search <text> · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
                 &self.theme,
             ),
             help_line(
@@ -6326,7 +6644,7 @@ impl App {
             help_line("Config", &config_hint, &self.theme),
             Line::from(""),
             Line::from(Span::styled(
-                "Mouse: click a tool card to expand/collapse · click to focus panes · drag transcript/diff/agents to select and copy · wheel scrolls chat / diff / agents / pickers · Shift+drag for native selection.",
+                "Mouse: click a turn to focus it · click a tool card to expand/collapse · click to focus panes · drag transcript/diff/agents to select and copy · wheel scrolls chat / diff / agents / pickers · Shift+drag for native selection.",
                 self.theme.dim(),
             )),
             Line::from(Span::styled("Esc or ? closes this help.", self.theme.dim())),
@@ -6431,6 +6749,107 @@ impl App {
             })
             .collect();
         frame.render_widget(Paragraph::new(Text::from(lines)), sections[1]);
+    }
+
+    fn render_search(&self, frame: &mut Frame, state: &SearchState) {
+        let popup = popup_rect(frame.area(), 64, 70);
+        let inner = popup_block(frame, popup, "Search transcript", &self.theme);
+        let sections = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+        let (visible, cursor_col) = state
+            .input
+            .window(sections[0].width.saturating_sub(3) as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("> ", Style::default().fg(self.theme.palette.accent)),
+                Span::styled(
+                    if visible.is_empty() {
+                        "search the transcript…".to_string()
+                    } else {
+                        visible
+                    },
+                    if state.input.is_empty() {
+                        self.theme.dim()
+                    } else {
+                        self.theme.text()
+                    },
+                ),
+            ])),
+            sections[0],
+        );
+        frame.set_cursor_position(Position::new(
+            (sections[0].x + 2 + cursor_col as u16).min(sections[0].right().saturating_sub(1)),
+            sections[0].y,
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(sections[1].width as usize),
+                self.theme.dim(),
+            ))),
+            sections[1],
+        );
+
+        let height = sections[2].height as usize;
+        let offset = state.selected.saturating_sub(height.saturating_sub(1));
+        let lines: Vec<Line> = state
+            .matches
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(index, entry)| {
+                let style = if index == state.selected {
+                    Style::default()
+                        .bg(self.theme.palette.selection_bg)
+                        .fg(self.theme.palette.fg)
+                } else {
+                    self.theme.text()
+                };
+                Line::from(vec![
+                    Span::styled(format!(" line {:<6}", entry.line + 1), style),
+                    Span::styled(
+                        truncate_chars(
+                            &entry.preview,
+                            sections[2].width.saturating_sub(13) as usize,
+                        ),
+                        if index == state.selected {
+                            style
+                        } else {
+                            self.theme.dim()
+                        },
+                    ),
+                ])
+            })
+            .collect();
+        let lines = if lines.is_empty() {
+            vec![Line::from(Span::styled(
+                if state.input.is_empty() {
+                    "  type to start searching"
+                } else {
+                    "  no matches"
+                },
+                self.theme.dim(),
+            ))]
+        } else {
+            lines
+        };
+        frame.render_widget(Paragraph::new(Text::from(lines)), sections[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    " {} match(es) · Up/Down or j/k select · Enter jump · Esc restore",
+                    state.matches.len()
+                ),
+                self.theme.faint(),
+            ))),
+            sections[3],
+        );
     }
 
     fn render_palette(&self, frame: &mut Frame, state: &PaletteState) {
@@ -7193,7 +7612,7 @@ fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
 ///
 /// A click is a press and release less than three cells apart with no drag; a
 /// drag is left to selection/copy and never toggles a card.
-fn resolve_tool_click(
+fn resolve_click(
     pending: Option<(u16, u16, usize)>,
     up_x: u16,
     up_y: u16,
@@ -7202,8 +7621,26 @@ fn resolve_tool_click(
     if dragged {
         return None;
     }
-    let (down_x, down_y, tool_index) = pending?;
-    (up_x.abs_diff(down_x) < 3 && up_y.abs_diff(down_y) < 3).then_some(tool_index)
+    let (down_x, down_y, index) = pending?;
+    (up_x.abs_diff(down_x) < 3 && up_y.abs_diff(down_y) < 3).then_some(index)
+}
+
+fn resolve_tool_click(
+    pending: Option<(u16, u16, usize)>,
+    up_x: u16,
+    up_y: u16,
+    dragged: bool,
+) -> Option<usize> {
+    resolve_click(pending, up_x, up_y, dragged)
+}
+
+fn resolve_turn_click(
+    pending: Option<(u16, u16, usize)>,
+    up_x: u16,
+    up_y: u16,
+    dragged: bool,
+) -> Option<usize> {
+    resolve_click(pending, up_x, up_y, dragged)
 }
 
 fn wrap_input_line(line: &str, width: usize) -> Vec<String> {
@@ -8691,6 +9128,359 @@ mod tests {
         let snapshot = app.selection_snapshot.as_ref().expect("snapshot");
         let text = selection.text(snapshot);
         assert!(text.contains("select this transcript line"), "{text}");
+    }
+
+    fn seed_two_turns(app: &mut App) {
+        app.chat.push_user("first question");
+        app.chat.append_delta("first answer");
+        app.chat.end_streaming();
+        app.chat.push_user("second question");
+        app.chat.append_delta("second answer");
+        app.chat.end_streaming();
+    }
+
+    #[test]
+    fn bracket_keys_focus_turns_and_clamp() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        seed_two_turns(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let first = app
+            .chat
+            .items
+            .iter()
+            .position(|item| matches!(item, ChatItem::User(_)))
+            .unwrap();
+        let last = app
+            .chat
+            .items
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::User(_)))
+            .unwrap();
+        app.chat_insert = false;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_eq!(app.chat.focus, Some(first));
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_eq!(app.chat.focus, Some(last));
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_eq!(app.chat.focus, Some(last), "next clamps at the last turn");
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert_eq!(app.chat.focus, Some(first));
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert_eq!(
+            app.chat.focus,
+            Some(first),
+            "previous clamps at the first turn"
+        );
+
+        // Esc clears focus first; a second Esc returns to insert.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.chat.focus, None);
+        assert!(!app.chat_insert);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.chat_insert);
+    }
+
+    #[test]
+    fn clicking_a_turn_focuses_it_but_dragging_does_not() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        seed_two_turns(&mut app);
+        let second = app
+            .chat
+            .items
+            .iter()
+            .rposition(|item| matches!(item, ChatItem::User(_)))
+            .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let (start, _) = app.chat.turn_line_range(second).unwrap();
+        let area = app.transcript_area;
+        let row = area.y + (start - app.chat.scroll as usize) as u16;
+        let column = area.x + 2;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(app.chat.focus, Some(second));
+
+        app.chat.focus = None;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: column + 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: column + 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.chat.focus, None, "a drag selects text instead");
+    }
+
+    #[test]
+    fn y_and_shift_y_copy_the_focused_turn_and_fall_back() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat_insert = false;
+        app.chat.push_user("first question");
+        app.chat
+            .append_delta("answer\n\n```rust\nfn main() {}\n```\n");
+        app.chat.end_streaming();
+        let mut tool = crate::ui::chat::ToolLogEntry::new("t1", "run_shell", r#"{"command":"ls"}"#);
+        tool.finish("ok".to_string(), false, Some(1), Some(0));
+        app.tools.push(tool);
+        app.chat.push_tool(0);
+        let first = app
+            .chat
+            .items
+            .iter()
+            .position(|item| matches!(item, ChatItem::User(_)))
+            .unwrap();
+        app.chat.focus = Some(first);
+
+        let expected = app
+            .chat
+            .turn_text(first, &app.tools)
+            .unwrap()
+            .chars()
+            .count();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains(&format!("{expected} chars"))),
+            "expected the focused turn text: {:?}",
+            app.toast.as_ref().map(|toast| &toast.text)
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::NONE));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("Copied")),
+            "expected the code block copy"
+        );
+
+        // A second turn without a code block notifies instead of copying.
+        app.chat.push_user("second question");
+        app.chat.append_delta("no fences here");
+        app.chat.end_streaming();
+        let second = app.chat.items.len() - 2;
+        app.chat.focus = Some(second);
+        app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::NONE));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("No code block")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.text)
+        );
+
+        // With no focus, `y` keeps the last-error fallback.
+        app.chat.focus = None;
+        app.chat.push_error("boom");
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("Copied")),
+            "expected the error copy fallback"
+        );
+    }
+
+    #[test]
+    fn q_quotes_the_focused_turn_into_the_composer() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat_insert = false;
+        app.chat.push_user("quote me");
+        app.chat.append_delta("the answer");
+        app.chat.end_streaming();
+        let first = app
+            .chat
+            .items
+            .iter()
+            .position(|item| matches!(item, ChatItem::User(_)))
+            .unwrap();
+        app.chat.focus = Some(first);
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE));
+        let value = app.input.value();
+        assert!(value.starts_with("> quote me"), "{value}");
+        assert!(value.contains("> the answer"), "{value}");
+        assert!(value.ends_with("\n\n"), "{value}");
+        assert!(app.chat_insert);
+
+        app.chat_insert = false;
+        app.chat.focus = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("Focus a turn")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.text)
+        );
+    }
+
+    #[test]
+    fn o_toggles_only_the_focused_turns_tool_cards() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat_insert = false;
+        app.chat.push_user("first question");
+        app.chat.append_delta("first answer");
+        app.chat.end_streaming();
+        let mut first =
+            crate::ui::chat::ToolLogEntry::new("t1", "run_shell", r#"{"command":"ls"}"#);
+        first.finish("ok".to_string(), false, Some(1), Some(0));
+        app.tools.push(first);
+        app.chat.push_tool(0);
+        app.chat.push_user("second question");
+        app.chat.append_delta("second answer");
+        app.chat.end_streaming();
+        let mut second =
+            crate::ui::chat::ToolLogEntry::new("t2", "run_shell", r#"{"command":"pwd"}"#);
+        second.finish("ok".to_string(), false, Some(1), Some(0));
+        app.tools.push(second);
+        app.chat.push_tool(1);
+
+        let first = app
+            .chat
+            .items
+            .iter()
+            .position(|item| matches!(item, ChatItem::User(_)))
+            .unwrap();
+        app.chat.focus = Some(first);
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.tools[0].expanded);
+        assert!(!app.tools[1].expanded);
+
+        app.chat.focus = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(
+            app.tools[1].expanded,
+            "unfocused `o` toggles the latest tool"
+        );
+    }
+
+    #[test]
+    fn search_overlay_updates_incrementally_and_enter_jumps() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        for index in 0..30 {
+            app.chat.push_info(format!("filler line {index}"));
+        }
+        app.chat.push_user("alpha needle one");
+        app.chat.append_delta("reply needle two");
+        app.chat.end_streaming();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Search(_))));
+        for ch in "needle".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let Some(Overlay::Search(state)) = &app.overlay else {
+            panic!("expected search overlay");
+        };
+        assert!(state.matches.len() >= 2, "{:?}", state.matches.len());
+        assert_eq!(state.selected, 0);
+        let first = state.matches[0].line;
+        assert_eq!(app.chat.search_active_line(), Some(first));
+        assert_eq!(app.last_search.as_deref(), Some("needle"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let Some(Overlay::Search(state)) = &app.overlay else {
+            panic!("expected search overlay");
+        };
+        let second = state.matches[1].line;
+        assert_eq!(state.selected, 1);
+        assert_eq!(app.chat.search_active_line(), Some(second));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.chat.search_active_line(), Some(second));
+        assert!(!app.chat.search_highlight().is_empty());
+    }
+
+    #[test]
+    fn search_escape_restores_scroll_and_clears_the_highlight() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        for index in 0..40 {
+            app.chat.push_info(format!("needle filler {index}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.chat.scroll = 3;
+        app.chat.auto_scroll = false;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        for ch in "needle".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.chat.scroll, 3);
+        assert!(app.chat.search_highlight().is_empty());
+    }
+
+    #[test]
+    fn slash_search_prefills_the_overlay_and_n_navigates_matches() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("needle one");
+        app.chat.append_delta("needle two");
+        app.chat.end_streaming();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+
+        app.input.set("/search needle");
+        app.submit_input();
+        let Some(Overlay::Search(state)) = &app.overlay else {
+            panic!("expected prefilled search overlay");
+        };
+        assert_eq!(state.input.value(), "needle");
+        assert!(state.matches.len() >= 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.chat_insert = false;
+        let first = app.chat.search_active_line();
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        let next = app.chat.search_active_line();
+        assert_ne!(next, first, "n moves to the next match");
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE));
+        assert_eq!(
+            app.chat.search_active_line(),
+            first,
+            "N returns to the previous match"
+        );
     }
 
     #[test]
