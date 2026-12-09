@@ -351,6 +351,9 @@ math = "unicode"        # unicode | raw
 spinner = "dots"        # verbs | dots | none
 timestamps = true
 tool_tail_lines = 3
+# Collapsed tool-card output: compact (1 line) | normal (2) | verbose (8).
+# Cycle at runtime with /density or click a card to expand it.
+tool_density = "normal"
 code_wrap = true
 queue = true
 color = "auto"          # auto | always | never

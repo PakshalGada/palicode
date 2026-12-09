@@ -1219,6 +1219,49 @@ pub enum ColorMode {
     Never,
 }
 
+/// How much collapsed tool output is shown by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolDensity {
+    /// Header plus one output line.
+    Compact,
+    /// Header plus two output lines (the historical default).
+    #[default]
+    Normal,
+    /// Header plus eight output lines.
+    Verbose,
+}
+
+impl ToolDensity {
+    /// The next density in the compact → normal → verbose ring.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Normal,
+            Self::Normal => Self::Verbose,
+            Self::Verbose => Self::Compact,
+        }
+    }
+
+    /// Number of collapsed output lines to render.
+    pub fn collapsed_lines(self) -> usize {
+        match self {
+            Self::Compact => 1,
+            Self::Normal => 2,
+            Self::Verbose => 8,
+        }
+    }
+}
+
+impl fmt::Display for ToolDensity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Compact => "compact",
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TuiConfig {
@@ -1232,6 +1275,8 @@ pub struct TuiConfig {
     pub icons: IconSet,
     pub timestamps: bool,
     pub tool_tail_lines: u8,
+    /// Collapsed tool-card output density.
+    pub tool_density: ToolDensity,
     pub code_wrap: bool,
     pub queue: bool,
     pub color: ColorMode,
@@ -1423,6 +1468,7 @@ impl Default for TuiConfig {
             icons: IconSet::Unicode,
             timestamps: true,
             tool_tail_lines: 3,
+            tool_density: ToolDensity::Normal,
             code_wrap: true,
             queue: true,
             color: ColorMode::Auto,
@@ -2232,7 +2278,7 @@ action = "ask"
     #[test]
     fn parses_tui_layout_and_motion_knobs() {
         let config: Config = toml::from_str(
-            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\nicons = \"ascii\"\ntool_tail_lines = 5\nqueue = false\n",
+            "[tui]\nlayout = \"panes\"\nmotion = \"off\"\nmath = \"raw\"\nspinner = \"none\"\nicons = \"ascii\"\ntool_tail_lines = 5\ntool_density = \"verbose\"\nqueue = false\n",
         )
         .unwrap();
         assert_eq!(config.tui.layout, LayoutMode::Panes);
@@ -2241,12 +2287,14 @@ action = "ask"
         assert_eq!(config.tui.spinner, SpinnerMode::None);
         assert_eq!(config.tui.icons, IconSet::Ascii);
         assert_eq!(config.tui.tool_tail_lines, 5);
+        assert_eq!(config.tui.tool_density, ToolDensity::Verbose);
         assert!(!config.tui.queue);
         let default = Config::default();
         assert_eq!(default.tui.layout, LayoutMode::Focus);
         assert_eq!(default.tui.math, MathMode::Unicode);
         assert_eq!(default.tui.icons, IconSet::Unicode);
         assert_eq!(default.tui.motion, MotionMode::Reduced);
+        assert_eq!(default.tui.tool_density, ToolDensity::Normal);
         assert!(default.tui.queue);
     }
 

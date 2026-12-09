@@ -488,6 +488,10 @@ pub struct App {
     /// Mouse text selection and the buffer snapshot used to extract it.
     selection: Option<TextSelection>,
     selection_snapshot: Option<SelectionSnapshot>,
+    /// Pending click on a tool card: press cell + tool index; resolved on mouse-up.
+    pending_tool_click: Option<(u16, u16, usize)>,
+    /// Inner transcript rectangle rendered this frame (for tool hit-testing).
+    transcript_area: Rect,
     /// Inner text rectangles of the panes rendered this frame.
     text_areas: Vec<Rect>,
 }
@@ -645,6 +649,8 @@ impl App {
             hud: false,
             selection: None,
             selection_snapshot: None,
+            pending_tool_click: None,
+            transcript_area: Rect::default(),
             text_areas: Vec::new(),
         };
         let stored_todos = app
@@ -675,6 +681,7 @@ impl App {
             app.status_text = "plan mode".to_string();
         }
         app.chat.tail_lines = tool_tail_lines;
+        app.chat.tool_density = app.config.tui.tool_density;
         app.chat.code_wrap = app.config.tui.code_wrap;
         app
     }
@@ -832,14 +839,45 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.pending_tool_click = self.tool_click_at(mouse.column, mouse.row);
                 self.handle_mouse_click(mouse.column, mouse.row);
                 self.begin_selection(mouse.column, mouse.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 self.extend_selection(mouse.column, mouse.row)
             }
-            MouseEventKind::Up(MouseButton::Left) => self.finish_selection(),
+            MouseEventKind::Up(MouseButton::Left) => {
+                let pending = self.pending_tool_click.take();
+                let dragged = self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragged);
+                self.finish_selection();
+                if let Some(tool_index) =
+                    resolve_tool_click(pending, mouse.column, mouse.row, dragged)
+                {
+                    self.toggle_tool_card(tool_index);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Tool card under a screen cell, if the cell is inside the transcript.
+    fn tool_click_at(&self, x: u16, y: u16) -> Option<(u16, u16, usize)> {
+        let area = self.transcript_area;
+        if !rect_contains(area, x, y) {
+            return None;
+        }
+        let line = self.chat.scroll as usize + (y - area.y) as usize;
+        self.chat.tool_at_line(line).map(|index| (x, y, index))
+    }
+
+    fn toggle_tool_card(&mut self, index: usize) {
+        if let Some(tool) = self.tools.get_mut(index) {
+            tool.expanded = !tool.expanded;
+            self.chat.invalidate_transcript();
+            self.dirty = true;
         }
     }
 
@@ -3033,6 +3071,14 @@ impl App {
             }
             return;
         }
+        if value == "/density" || value.starts_with("/density ") {
+            let next = self.config.tui.tool_density.next();
+            self.config.tui.tool_density = next;
+            self.chat.set_tool_density(next);
+            self.chat.invalidate_transcript();
+            self.notify(format!("Tool density: {next}"), self.theme.palette.accent);
+            return;
+        }
         if value == "/permissions" || value == "/perms" {
             self.open_permissions();
             return;
@@ -3757,6 +3803,7 @@ impl App {
         self.input.set(state.draft);
         self.queue = state.queue.into_iter().collect();
         self.chat.tail_lines = self.config.tui.tool_tail_lines as usize;
+        self.chat.tool_density = self.config.tui.tool_density;
         self.chat.code_wrap = self.config.tui.code_wrap;
     }
 
@@ -4632,6 +4679,7 @@ impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         self.text_areas.clear();
+        self.transcript_area = Rect::default();
         frame.render_widget(
             Block::default().style(Style::default().bg(self.theme.palette.bg)),
             area,
@@ -5018,10 +5066,16 @@ impl App {
                 Style::default().fg(toast.color),
             )
         } else if self.busy && !self.status_text.is_empty() && self.status_text != "ready" {
+            // Providers report completion tokens only when a stream finishes, so
+            // live throughput would be invented here; show honest elapsed time.
+            let elapsed = self
+                .turn_started
+                .map(|started| format!(" · {}s", started.elapsed().as_secs()))
+                .unwrap_or_default();
             (
                 truncate_chars(
                     &format!(
-                        "Esc stop · Enter queue · {}",
+                        "Esc stop · Enter queue · {}{elapsed}",
                         truncate_chars(&self.status_text, 32)
                     ),
                     area.width.saturating_sub(14) as usize,
@@ -5151,6 +5205,7 @@ impl App {
         self.layout.input = sections[2];
         let transcript = sections[1];
         self.text_areas.push(transcript);
+        self.transcript_area = transcript;
         self.chat.viewport_height = transcript.height;
         let focused = self.focus == Focus::Chat;
         let lines = self.chat.build_lines(
@@ -5652,6 +5707,7 @@ impl App {
         };
         let inner = pane(frame, sections[1], &title, focused, &self.theme);
         self.text_areas.push(inner);
+        self.transcript_area = inner;
         self.chat.viewport_height = inner.height;
         let lines = self.chat.build_lines(
             inner.width.max(1),
@@ -6259,7 +6315,7 @@ impl App {
             ),
             help_line(
                 "Chat commands",
-                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · # note · /help",
+                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
                 &self.theme,
             ),
             help_line(
@@ -6270,7 +6326,7 @@ impl App {
             help_line("Config", &config_hint, &self.theme),
             Line::from(""),
             Line::from(Span::styled(
-                "Mouse: click to focus panes · drag transcript/diff/agents to select and copy · wheel scrolls chat / diff / agents / pickers · Shift+drag for native selection.",
+                "Mouse: click a tool card to expand/collapse · click to focus panes · drag transcript/diff/agents to select and copy · wheel scrolls chat / diff / agents / pickers · Shift+drag for native selection.",
                 self.theme.dim(),
             )),
             Line::from(Span::styled("Esc or ? closes this help.", self.theme.dim())),
@@ -7133,6 +7189,23 @@ fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
 }
 
+/// Resolve a press/release pair on a tool card into a toggle target.
+///
+/// A click is a press and release less than three cells apart with no drag; a
+/// drag is left to selection/copy and never toggles a card.
+fn resolve_tool_click(
+    pending: Option<(u16, u16, usize)>,
+    up_x: u16,
+    up_y: u16,
+    dragged: bool,
+) -> Option<usize> {
+    if dragged {
+        return None;
+    }
+    let (down_x, down_y, tool_index) = pending?;
+    (up_x.abs_diff(down_x) < 3 && up_y.abs_diff(down_y) < 3).then_some(tool_index)
+}
+
 fn wrap_input_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if line.is_empty() {
@@ -7192,6 +7265,7 @@ fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
             false,
         ),
         ("theme", "List or set a theme", true),
+        ("density", "Cycle collapsed tool output density", false),
         ("clear", "Clear conversation history", false),
         ("copy", "Copy the transcript to the clipboard", false),
         ("export", "Write the transcript to a file", true),
@@ -7770,6 +7844,104 @@ mod tests {
         });
         assert_eq!(app.focus, Focus::Chat);
         assert!(app.chat_insert);
+    }
+
+    #[test]
+    fn clicking_a_tool_card_toggles_it() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("question");
+        let mut tool = crate::ui::chat::ToolLogEntry::new("t1", "run_shell", r#"{"command":"ls"}"#);
+        tool.finish("alpha\nbeta\ngamma".to_string(), false, Some(1), Some(0));
+        app.tools.push(tool);
+        app.chat.push_tool(0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+
+        let hit = app.chat.tool_hitboxes()[0];
+        let row = app.transcript_area.y + (hit.start - app.chat.scroll as usize) as u16;
+        let column = app.transcript_area.x + 1;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert!(app.tools[0].expanded);
+
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let hit = app.chat.tool_hitboxes()[0];
+        let row = app.transcript_area.y + (hit.start - app.chat.scroll as usize) as u16;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert!(!app.tools[0].expanded);
+    }
+
+    #[test]
+    fn tool_click_is_not_a_drag() {
+        assert_eq!(resolve_tool_click(Some((10, 5, 2)), 10, 5, false), Some(2));
+        assert_eq!(resolve_tool_click(Some((10, 5, 2)), 12, 5, false), Some(2));
+        assert_eq!(resolve_tool_click(Some((10, 5, 2)), 13, 5, false), None);
+        assert_eq!(resolve_tool_click(Some((10, 5, 2)), 10, 5, true), None);
+        assert_eq!(resolve_tool_click(None, 10, 5, false), None);
+    }
+
+    #[test]
+    fn density_command_cycles_tool_density() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.tool_density = crate::config::ToolDensity::Normal;
+        app.chat.tool_density = crate::config::ToolDensity::Normal;
+        app.input.set("/density");
+        app.submit_input();
+        assert_eq!(
+            app.config.tui.tool_density,
+            crate::config::ToolDensity::Verbose
+        );
+        assert_eq!(app.chat.tool_density, crate::config::ToolDensity::Verbose);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("verbose")),
+            "expected a density notification"
+        );
+    }
+
+    #[test]
+    fn busy_footer_shows_elapsed_and_idle_ticks_stay_clean() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.config.tui.layout = crate::config::LayoutMode::Focus;
+        app.chat.push_user("question");
+        app.busy = true;
+        app.status_text = "streaming".to_string();
+        app.turn_started = Some(Instant::now());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("streaming · 0s"), "{text}");
+
+        // Idle ticks must not schedule redraws.
+        app.dirty = false;
+        app.busy = false;
+        app.toast = None;
+        app.on_tick();
+        assert!(!app.dirty, "idle tick should not repaint");
     }
 
     #[test]
@@ -8481,6 +8653,7 @@ mod tests {
             "provider",
             "processes",
             "reload",
+            "density",
         ] {
             assert!(names.contains(&name), "missing /{name}");
         }
