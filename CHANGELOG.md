@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **TUI 3.0:** the transcript now supports turn focus (`[`/`]`), copy/quote
+  actions (`y`/`Y`/`Q`), per-turn tool toggles (`o`), click-to-expand tool
+  cards, compact/normal/verbose density (`/density`), syntax-highlighted
+  expanded output, thinking-card durations, and an incremental transcript
+  search overlay (`Ctrl+F`, `n`/`N`). The composer gains a five-slot stash
+  (`Ctrl+S`), incremental history search (`Ctrl+R`), an external-editor
+  hand-off (`Alt+G`), steer (`Ctrl+Enter` while busy), `@file#line-range`
+  expansion, and persisted drafts/queues/stashes. Panes gets responsive
+  breakpoints, four rail tabs (`Alt+1..4`), drag-to-resize separators, and
+  configurable widths. Themes gain a live picker (`/theme`), `palicode theme
+  list|set`, and colorblind-safe diff colors (`[tui] colorblind_diff`).
 - **OpenCode Go routing:** the Console→Go retry now recognises the newer
   “not your Go subscription / balance is empty” 402 body, and a successful
   retry makes later requests use the Go gateway directly. Built-in presets with
