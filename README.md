@@ -502,7 +502,15 @@ opens the command palette from anywhere, `m` switches model, `t` shows the tool
 log, `Ctrl+O` expands or collapses tool cards, `d` shows the diff of model
 changes (`c` returns to chat), `Ctrl+B` opens the session switcher, `Ctrl+E`
 opens the agents/todos rail, and `?` or `F1` opens help. `r` retries the last
-prompt after an error and `y` copies the last error. Drag across the transcript,
+prompt after an error and `y` copies the last error. `Ctrl+F` searches the
+transcript (`n`/`N` jump between matches), `[`/`]` focus the previous/next turn,
+`y`/`Y` copy the focused turn or its last code block, `Q` quotes it into the
+composer, and `o` toggles the focused turn's tool cards. Click a tool card to
+expand it; `/density` cycles compact/normal/verbose tool output.
+In insert mode, `Ctrl+S` stashes or cycles drafts, `Ctrl+R` opens incremental
+history search, `Alt+G` edits the draft in `$VISUAL`/`$EDITOR`, and `Ctrl+Enter`
+with an empty composer while a turn is running steers the queued prompt.
+Drag across the transcript,
 diff, or agents pane with the left mouse button to select text; releasing the
 button copies the selection to the system clipboard automatically. `q` quits from normal mode; while a turn is running it asks for a
 second press. `Ctrl+C` interrupts first and quits on a second press. Mouse wheel
