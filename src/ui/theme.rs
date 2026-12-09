@@ -966,4 +966,17 @@ mod tests {
         assert_eq!(theme.mode, ThemeMode::Light);
         assert_eq!(theme.glyphs.running, "*");
     }
+
+    #[test]
+    fn colorblind_diff_changes_tokens_but_leaves_plain_alone() {
+        let theme = Theme::dark().with_colorblind_diff();
+        assert_eq!(theme.palette.diff_added, Color::Rgb(86, 182, 242));
+        assert_eq!(theme.palette.diff_removed, Color::Rgb(242, 166, 59));
+        assert_ne!(theme.palette.diff_added, theme.palette.success);
+        assert_ne!(theme.palette.diff_removed, theme.palette.error);
+
+        let plain = Theme::plain().with_colorblind_diff();
+        assert_eq!(plain.palette.diff_added, Color::Reset);
+        assert_eq!(plain.palette.diff_removed, Color::Reset);
+    }
 }

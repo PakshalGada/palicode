@@ -2387,63 +2387,7 @@ fn handle_theme(config: &Config, path: &Path, action: ThemeAction) -> Result<()>
 
 /// Update `[general] theme` without rewriting comments or unrelated keys.
 fn set_theme_in_text(text: &str, name: &str) -> String {
-    let crlf = text.contains("\r\n");
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut section = String::new();
-    let mut general_header: Option<usize> = None;
-    let mut replaced = false;
-    for (index, line) in lines.iter_mut().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            if section == "general" {
-                general_header = Some(index);
-            }
-            continue;
-        }
-        if section == "general"
-            && !replaced
-            && let Some(updated) = replace_theme_assignment(line, name)
-        {
-            *line = updated;
-            replaced = true;
-        }
-    }
-    if !replaced {
-        let assignment = format!("theme = \"{name}\"");
-        match general_header {
-            Some(index) => lines.insert(index + 1, assignment),
-            None => {
-                if !lines.is_empty() {
-                    lines.push(String::new());
-                }
-                lines.push("[general]".to_string());
-                lines.push(assignment);
-            }
-        }
-    }
-    let separator = if crlf { "\r\n" } else { "\n" };
-    let mut out = lines.join(separator);
-    out.push_str(separator);
-    out
-}
-
-/// Replace the quoted value of an active `theme = "..."` line, keeping any
-/// trailing comment and the original spacing around `=`.
-fn replace_theme_assignment(line: &str, name: &str) -> Option<String> {
-    let (head, rest) = line.split_once('=')?;
-    if head.trim() != "theme" {
-        return None;
-    }
-    let open = rest.find('"')?;
-    let close = rest[open + 1..].find('"')? + open + 1;
-    let mut out = String::new();
-    out.push_str(head);
-    out.push('=');
-    out.push_str(&rest[..=open]);
-    out.push_str(name);
-    out.push_str(&rest[close..]);
-    Some(out)
+    crate::config::set_toml_value(text, "general", "theme", &format!("\"{name}\""))
 }
 
 fn handle_config(config: &Config, path: &Path, init: bool, force: bool, show: bool) -> Result<()> {
@@ -2467,7 +2411,8 @@ fn handle_config(config: &Config, path: &Path, init: bool, force: bool, show: bo
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_key, set_theme_in_text};
+    use super::{ThemeAction, handle_theme, mask_key, set_theme_in_text};
+    use crate::config::Config;
 
     #[test]
     fn masks_secrets_without_revealing_the_middle() {
@@ -2499,5 +2444,28 @@ mod tests {
         let updated = set_theme_in_text("[tui]\nmouse = true\n", "tokyo-night");
         assert!(updated.contains("[tui]\nmouse = true"));
         assert!(updated.contains("[general]\ntheme = \"tokyo-night\""));
+    }
+
+    #[test]
+    fn theme_set_command_updates_the_file_through_the_shared_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[general]\n# keep this\ntheme = \"mono-dark\"  # inline\n[tui]\nmouse = true\n",
+        )
+        .unwrap();
+        handle_theme(
+            &Config::default(),
+            &path,
+            ThemeAction::Set {
+                name: "dracula".to_string(),
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep this"));
+        assert!(text.contains("theme = \"dracula\"  # inline"));
+        assert!(text.contains("[tui]\nmouse = true"));
     }
 }

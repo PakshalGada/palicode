@@ -14,6 +14,82 @@ pub const APP_NAME: &str = "palicode";
 pub const CONFIG_FILE: &str = "config.toml";
 pub const EXAMPLE_CONFIG: &str = include_str!("../../assets/config.example.toml");
 
+/// Update `<section>.<key> = <value>` in TOML text without rewriting the file.
+///
+/// Comments (including commented-out keys), unrelated keys, inline trailing
+/// comments, spacing around `=`, and CRLF line endings are preserved. `value`
+/// must already be rendered as TOML (for example `"dracula"` or `true`).
+///
+/// When the key is missing it is inserted as the first entry of the section;
+/// when the section is missing an empty section is appended.
+pub fn set_toml_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let section = section.trim().to_ascii_lowercase();
+    let crlf = text.contains("\r\n");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut current = String::new();
+    let mut header: Option<usize> = None;
+    let mut replaced = false;
+    for (index, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if current == section {
+                header = Some(index);
+            }
+            continue;
+        }
+        if current == section
+            && !replaced
+            && let Some(updated) = replace_assignment(line, key, value)
+        {
+            *line = updated;
+            replaced = true;
+        }
+    }
+    if !replaced {
+        let assignment = format!("{key} = {value}");
+        match header {
+            Some(index) => lines.insert(index + 1, assignment),
+            None => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.push(assignment);
+            }
+        }
+    }
+    let separator = if crlf { "\r\n" } else { "\n" };
+    let mut out = lines.join(separator);
+    out.push_str(separator);
+    out
+}
+
+/// Set a boolean under `[tui]`.
+pub fn set_tui_bool(text: &str, key: &str, value: bool) -> String {
+    set_toml_value(text, "tui", key, if value { "true" } else { "false" })
+}
+
+/// Replace the value of an active `key = ...` line, keeping leading spacing
+/// and any trailing comment. Returns `None` when the line is not that key.
+fn replace_assignment(line: &str, key: &str, value: &str) -> Option<String> {
+    let (head, rest) = line.split_once('=')?;
+    if head.trim() != key {
+        return None;
+    }
+    let leading_len = rest.len() - rest.trim_start().len();
+    let leading = &rest[..leading_len];
+    let body = rest.trim_start();
+    let value_end = if let Some(stripped) = body.strip_prefix('"') {
+        stripped.find('"')? + 2
+    } else {
+        body.find(|ch: char| ch.is_whitespace() || ch == '#')
+            .unwrap_or(body.len())
+    };
+    let trailing = &body[value_end..];
+    Some(format!("{head}={leading}{value}{trailing}"))
+}
+
 /// Top-level configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1280,6 +1356,9 @@ pub struct TuiConfig {
     pub code_wrap: bool,
     pub queue: bool,
     pub color: ColorMode,
+    /// Use a blue/orange pair for diff `+`/`-` so meaning never depends on
+    /// red/green hue alone. Plain mode is unaffected.
+    pub colorblind_diff: bool,
     /// Panes layout: sidebar width in columns (0 = auto, clamped 22..40).
     pub sidebar_width: u16,
     /// Panes layout: rail width in columns (0 = auto, clamped 28..48).
@@ -1478,6 +1557,7 @@ impl Default for TuiConfig {
             code_wrap: true,
             queue: true,
             color: ColorMode::Auto,
+            colorblind_diff: false,
             sidebar_width: 0,
             rail_width: 0,
             rail_tab: "agents".to_string(),
@@ -2308,9 +2388,60 @@ action = "ask"
         assert_eq!(default.tui.motion, MotionMode::Reduced);
         assert_eq!(default.tui.tool_density, ToolDensity::Normal);
         assert!(default.tui.queue);
+        assert!(!default.tui.colorblind_diff);
         assert_eq!(default.tui.sidebar_width, 0);
         assert_eq!(default.tui.rail_width, 0);
         assert_eq!(default.tui.rail_tab, "agents");
+    }
+
+    #[test]
+    fn set_toml_value_replaces_only_the_active_key() {
+        let text =
+            "[general]\n# theme = \"old\"\ntheme = \"mono-dark\"  # keep me\nmodel = \"x\"\n";
+        let updated = set_toml_value(text, "general", "theme", "\"dracula\"");
+        assert!(updated.contains("# theme = \"old\""));
+        assert!(updated.contains("theme = \"dracula\"  # keep me"));
+        assert!(updated.contains("model = \"x\""));
+    }
+
+    #[test]
+    fn set_toml_value_inserts_into_an_existing_section() {
+        let text = "[general]\nmodel = \"x\"\n\n[tui]\nmouse = true\n";
+        let updated = set_toml_value(text, "general", "theme", "\"gruvbox\"");
+        assert!(updated.contains("[general]\ntheme = \"gruvbox\"\nmodel = \"x\""));
+        assert!(updated.contains("[tui]\nmouse = true"));
+    }
+
+    #[test]
+    fn set_toml_value_appends_a_missing_section() {
+        let updated = set_toml_value(
+            "[tui]\nmouse = true\n",
+            "general",
+            "theme",
+            "\"tokyo-night\"",
+        );
+        assert!(updated.contains("[tui]\nmouse = true"));
+        assert!(updated.contains("[general]\ntheme = \"tokyo-night\""));
+    }
+
+    #[test]
+    fn set_toml_value_preserves_crlf_and_unquoted_values() {
+        let text = "[tui]\r\nmouse = true  # keep\r\ncolor = \"auto\"\r\n";
+        let updated = set_tui_bool(text, "mouse", false);
+        assert!(updated.contains("mouse = false  # keep"));
+        assert!(updated.contains("color = \"auto\""));
+        assert_eq!(
+            updated.matches("\r\n").count(),
+            updated.matches('\n').count()
+        );
+    }
+
+    #[test]
+    fn set_tui_bool_inserts_colorblind_diff() {
+        let updated = set_tui_bool("[tui]\nmouse = true\n", "colorblind_diff", true);
+        assert!(updated.contains("[tui]\ncolorblind_diff = true\nmouse = true"));
+        let parsed: Config = toml::from_str(&updated).unwrap();
+        assert!(parsed.tui.colorblind_diff);
     }
 
     #[test]

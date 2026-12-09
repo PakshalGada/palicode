@@ -363,6 +363,9 @@ tool_density = "normal"
 code_wrap = true
 queue = true
 color = "auto"          # auto | always | never
+# Use a blue/orange diff instead of red/green so + / - stay distinct for
+# colorblind users. Plain mode is unaffected; diff lines always keep markers.
+colorblind_diff = false
 
 [semantic]
 # Opt-in local embeddings for retrieval. Uses Ollama by default.

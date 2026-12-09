@@ -17,7 +17,7 @@ use crate::ui::chat::{ChatItem, ChatState, ReplyStats, ToolLogEntry};
 use crate::ui::diff::DiffPane;
 use crate::ui::math::MathEngine;
 use crate::ui::selection::{SelectionSnapshot, TextSelection};
-use crate::ui::theme::{SyntaxEngine, Theme};
+use crate::ui::theme::{Glyphs, SyntaxEngine, Theme};
 use crate::ui::util::{TextInput, display_width, popup_rect, slice_chars, truncate_chars};
 use crate::ui::worker::{AgentCommand, ModelGroup, UiMessage};
 use crate::util::text::one_line;
@@ -141,6 +141,7 @@ enum Action {
     ToolLog,
     ToggleDiffMode,
     ToggleTheme,
+    PickTheme,
     Mode(UiMode),
     Agent(String),
     Provider(String),
@@ -172,6 +173,7 @@ impl Action {
             Action::ToolLog => "Open tool log".to_string(),
             Action::ToggleDiffMode => "Diff: toggle unified/split".to_string(),
             Action::ToggleTheme => "Theme: toggle dark/light".to_string(),
+            Action::PickTheme => "Theme: choose…".to_string(),
             Action::Mode(mode) => format!("Mode: {}", mode.label()),
             Action::Agent(name) => format!("Agent: {name}"),
             Action::Provider(name) => format!("Switch provider: {name}"),
@@ -197,6 +199,7 @@ impl Action {
             Action::ToolLog => "inspect tool calls",
             Action::ToggleDiffMode => "unified/split",
             Action::ToggleTheme => "dark/light",
+            Action::PickTheme => "live theme preview",
             Action::Mode(mode) => mode.describe(),
             Action::Agent(_) => "switch primary agent",
             Action::Provider(_) => "switch provider",
@@ -383,6 +386,19 @@ struct HistoryState {
     selected: usize,
 }
 
+struct ThemePickerState {
+    /// `auto` plus every built-in theme name.
+    names: Vec<&'static str>,
+    selected: usize,
+    /// Theme persisted in the config when the picker opened (for the marker).
+    current_name: String,
+    /// Snapshot restored by Esc.
+    original_theme: Box<Theme>,
+    original_colorblind: bool,
+    /// Previewed colorblind flag; persisted only on Enter.
+    colorblind: bool,
+}
+
 struct SessionUiState {
     chat: ChatState,
     tools: Vec<ToolLogEntry>,
@@ -468,6 +484,7 @@ enum Overlay {
     },
     Palette(PaletteState),
     Models(ModelPicker),
+    Theme(ThemePickerState),
     Tools(ToolsOverlay),
     Settings(SettingsState),
     Permissions {
@@ -660,6 +677,9 @@ impl App {
             crate::config::IconSet::Unicode => crate::ui::theme::Glyphs::unicode(),
             crate::config::IconSet::Ascii => crate::ui::theme::Glyphs::ascii(),
         });
+        if config.tui.colorblind_diff {
+            theme = theme.with_colorblind_diff();
+        }
         let tool_tail_lines = config.tui.tool_tail_lines as usize;
         let mode = config.general.approval_mode;
         let effort = config.general.reasoning_effort.clone();
@@ -1248,6 +1268,8 @@ impl App {
             Some(Overlay::History(state)) => state.matches.len(),
             _ => 0,
         };
+        let glyphs = self.theme.glyphs;
+        let plain = self.plain_active();
         let Some(overlay) = &mut self.overlay else {
             return;
         };
@@ -1264,6 +1286,12 @@ impl App {
             Overlay::Tasks { selected, .. } => step(selected, tasks_len, delta),
             Overlay::WorkflowRuns { selected, .. } => step(selected, workflow_len, delta),
             Overlay::Tools(state) => step(&mut state.selected, tools_len, delta),
+            Overlay::Theme(state) => {
+                step(&mut state.selected, state.names.len(), delta);
+                if let Some(name) = state.names.get(state.selected) {
+                    self.theme = resolve_theme(name, glyphs, plain, state.colorblind);
+                }
+            }
             Overlay::Models(picker) => step(&mut picker.selected, models_len, delta),
             Overlay::Sessions(state) => step(&mut state.selected, sessions_len, delta),
             Overlay::Palette(state) => step(&mut state.selected, palette_len, delta),
@@ -1402,6 +1430,7 @@ impl App {
                 state.selected = 0;
             }
             Some(Overlay::Help { .. })
+            | Some(Overlay::Theme(_))
             | Some(Overlay::Tools(_))
             | Some(Overlay::Permissions { .. })
             | Some(Overlay::Mentions(_))
@@ -2411,6 +2440,7 @@ impl App {
         let mut workflow_report: Option<(String, String)> = None;
         let mut task_pause: Option<TaskAction> = None;
         let mut task_stop: Option<TaskAction> = None;
+        let mut theme_apply: Option<(String, bool)> = None;
         let task_len = self.task_items().len();
 
         match &mut overlay {
@@ -2865,6 +2895,42 @@ impl App {
                 KeyCode::PageDown => *scroll = scroll.saturating_add(10),
                 _ => {}
             },
+            Overlay::Theme(state) => match key.code {
+                KeyCode::Enter => {
+                    if let Some(name) = state.names.get(state.selected) {
+                        theme_apply = Some(((*name).to_string(), state.colorblind));
+                    }
+                    close = true;
+                }
+                KeyCode::Up => {
+                    state.selected = state.selected.saturating_sub(1);
+                    self.preview_selected_theme(state);
+                }
+                KeyCode::Down => {
+                    if !state.names.is_empty() {
+                        state.selected = (state.selected + 1).min(state.names.len() - 1);
+                    }
+                    self.preview_selected_theme(state);
+                }
+                KeyCode::Char('k') if self.vim_nav_motion(key) => {
+                    state.selected = state.selected.saturating_sub(1);
+                    self.preview_selected_theme(state);
+                }
+                KeyCode::Char('j') if self.vim_nav_motion(key) => {
+                    if !state.names.is_empty() {
+                        state.selected = (state.selected + 1).min(state.names.len() - 1);
+                    }
+                    self.preview_selected_theme(state);
+                }
+                KeyCode::Char('c')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    state.colorblind = !state.colorblind;
+                    self.preview_selected_theme(state);
+                }
+                _ => {}
+            },
             Overlay::Models(picker) => {
                 let models = filtered_models(picker);
                 match key.code {
@@ -3080,6 +3146,21 @@ impl App {
         }
         if let Some(action) = action {
             self.perform_action(action);
+        }
+        if let Some((name, colorblind)) = theme_apply {
+            self.theme = self.theme_for(&name, colorblind);
+            self.config.general.theme = name.clone();
+            self.config.tui.colorblind_diff = colorblind;
+            match self.persist_theme(&name, colorblind) {
+                Ok(()) => self.notify(
+                    format!("Theme: {}", self.theme.name),
+                    self.theme.palette.accent,
+                ),
+                Err(err) => self.notify(
+                    format!("Theme: {} (could not save: {err})", self.theme.name),
+                    self.theme.palette.warning,
+                ),
+            }
         }
         if let Some(choice) = model_selection {
             if choice.provider == self.provider {
@@ -3808,13 +3889,26 @@ impl App {
         if value == "/theme" || value.starts_with("/theme ") {
             let name = value.strip_prefix("/theme").map(str::trim).unwrap_or("");
             if name.is_empty() {
-                self.chat.push_info(format!(
-                    "Themes: {}\nUsage: /theme <name>",
-                    Theme::available().join(", ")
-                ));
+                self.open_theme_picker();
             } else {
-                self.theme = Theme::from_name(name);
-                self.chat.push_info(format!("Theme: {}", self.theme.name));
+                let key = name.trim().to_ascii_lowercase();
+                if key != "auto" && !Theme::available().contains(&key.as_str()) {
+                    self.notify(
+                        format!("Unknown theme '{name}' (try /theme)"),
+                        self.theme.palette.warning,
+                    );
+                    return;
+                }
+                let colorblind = self.config.tui.colorblind_diff;
+                self.theme = self.theme_for(&key, colorblind);
+                self.config.general.theme = key.clone();
+                match self.persist_theme(&key, colorblind) {
+                    Ok(()) => self.chat.push_info(format!("Theme: {}", self.theme.name)),
+                    Err(err) => self.notify(
+                        format!("Theme: {} (could not save: {err})", self.theme.name),
+                        self.theme.palette.warning,
+                    ),
+                }
             }
             return;
         }
@@ -4321,6 +4415,60 @@ impl App {
         }));
     }
 
+    /// True when color is suppressed by environment or config.
+    fn plain_active(&self) -> bool {
+        std::env::var_os("PALICODE_PLAIN").is_some()
+            || self.config.tui.color == crate::config::ColorMode::Never
+            || std::env::var_os("NO_COLOR").is_some()
+    }
+
+    /// Resolve a previewed theme while keeping the active glyph set and the
+    /// current colorblind choice. Plain mode always wins.
+    fn theme_for(&self, name: &str, colorblind: bool) -> Theme {
+        resolve_theme(name, self.theme.glyphs, self.plain_active(), colorblind)
+    }
+
+    fn open_theme_picker(&mut self) {
+        let names: Vec<&'static str> = std::iter::once("auto")
+            .chain(Theme::available().iter().copied())
+            .collect();
+        let current_name = self.config.general.theme.trim().to_ascii_lowercase();
+        let selected = names
+            .iter()
+            .position(|name| *name == current_name.as_str())
+            .or_else(|| names.iter().position(|name| *name == self.theme.name))
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Theme(ThemePickerState {
+            names,
+            selected,
+            current_name,
+            original_theme: Box::new(self.theme),
+            original_colorblind: self.config.tui.colorblind_diff,
+            colorblind: self.config.tui.colorblind_diff,
+        }));
+        self.dirty = true;
+    }
+
+    fn preview_selected_theme(&mut self, state: &ThemePickerState) {
+        if let Some(name) = state.names.get(state.selected) {
+            self.theme = self.theme_for(name, state.colorblind);
+            self.dirty = true;
+        }
+    }
+
+    /// Write `[general] theme` and `[tui] colorblind_diff` through the
+    /// comment-preserving config updater. Runtime state is applied separately.
+    fn persist_theme(&self, name: &str, colorblind: bool) -> Result<(), String> {
+        let previous = std::fs::read_to_string(&self.config_path).unwrap_or_default();
+        let mut updated =
+            crate::config::set_toml_value(&previous, "general", "theme", &format!("\"{name}\""));
+        updated = crate::config::set_tui_bool(&updated, "colorblind_diff", colorblind);
+        if let Some(parent) = self.config_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        std::fs::write(&self.config_path, updated).map_err(|err| err.to_string())
+    }
+
     fn open_session_list(&mut self) {
         let selected = self
             .session_meta
@@ -4373,6 +4521,15 @@ impl App {
     fn close_overlay(&mut self) {
         if let Some(Overlay::Settings(state)) = &mut self.overlay {
             state.input.wipe();
+        }
+        // Closing a theme picker without Enter is a cancel: restore the theme
+        // and colorblind flag that were active when it opened.
+        if let Some(Overlay::Theme(state)) = &self.overlay {
+            let theme = *state.original_theme;
+            let colorblind = state.original_colorblind;
+            self.theme = theme;
+            self.config.tui.colorblind_diff = colorblind;
+            self.dirty = true;
         }
         self.overlay = None;
     }
@@ -4945,8 +5102,12 @@ impl App {
                 self.diff.toggle_mode();
                 self.notify("Diff mode toggled", self.theme.palette.dim);
             }
+            Action::PickTheme => self.open_theme_picker(),
             Action::ToggleTheme => {
                 self.theme.toggle();
+                if self.config.tui.colorblind_diff {
+                    self.theme = self.theme.with_colorblind_diff();
+                }
                 self.notify(
                     format!(
                         "Theme: {}",
@@ -5032,6 +5193,7 @@ impl App {
             Action::ToolLog,
             Action::ToggleDiffMode,
             Action::ToggleTheme,
+            Action::PickTheme,
             Action::Mode(UiMode::Plan),
             Action::Mode(UiMode::Build),
             Action::ClearChat,
@@ -5699,6 +5861,7 @@ impl App {
                 Overlay::Help { scroll } => self.render_help(frame, *scroll),
                 Overlay::Palette(state) => self.render_palette(frame, state),
                 Overlay::Models(picker) => self.render_models(frame, picker),
+                Overlay::Theme(state) => self.render_theme_picker(frame, state),
                 Overlay::Tools(state) => self.render_tools(frame, state),
                 Overlay::Settings(state) => self.render_settings(frame, state),
                 Overlay::Permissions { text, scroll } => {
@@ -7349,8 +7512,13 @@ impl App {
                 &self.theme,
             ),
             help_line(
+                "Themes",
+                "/theme opens the picker · Up/Down or j/k live preview · c colorblind diff · Enter apply & save · Esc cancel · /theme <name> sets directly",
+                &self.theme,
+            ),
+            help_line(
                 "Chat commands",
-                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /export · /search <text> · /stash [n] · /editor · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /density · # note · /help",
+                "/agent [name|next|prev] · /rename <title> · /mode · /effort · /model · /provider [name] · /cost · /todos · /fork · /share · /copy · /export · /search <text> · /stash [n] · /editor · /undo · /redo · /rewind · /init · /compact [focus] · /continue · /memory merge|dismiss · /context · /permissions · /hooks · /commands · /skills · /agents · /processes · /reload · /theme [name] · /density · # note · /help",
                 &self.theme,
             ),
             help_line(
@@ -7736,6 +7904,62 @@ impl App {
             lines
         };
         frame.render_widget(Paragraph::new(Text::from(lines)), sections[2]);
+    }
+
+    fn render_theme_picker(&self, frame: &mut Frame, state: &ThemePickerState) {
+        let popup = popup_rect(frame.area(), 64, 60);
+        let inner = popup_block(frame, popup, "Themes", &self.theme);
+        let sections = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+        let height = sections[0].height as usize;
+        let offset = state.selected.saturating_sub(height.saturating_sub(1));
+        let mut lines: Vec<Line> = Vec::new();
+        for (index, name) in state.names.iter().enumerate().skip(offset).take(height) {
+            let selected = index == state.selected;
+            let style = if selected {
+                Style::default()
+                    .bg(self.theme.palette.selection_bg)
+                    .fg(self.theme.palette.fg)
+            } else {
+                self.theme.text()
+            };
+            let marker = if *name == state.current_name.as_str() {
+                " * "
+            } else {
+                "   "
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, style.fg(self.theme.palette.success)),
+                Span::styled((*name).to_string(), style),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(Text::from(lines)), sections[0]);
+
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    "colorblind diff: {}",
+                    if state.colorblind { "on" } else { "off" }
+                ),
+                self.theme.dim(),
+            ))),
+            sections[1],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(
+                    "Enter save · Esc cancel · Up/Down or j/k preview · c colorblind diff",
+                    sections[2].width as usize,
+                ),
+                self.theme.dim(),
+            ))),
+            sections[2],
+        );
     }
 
     fn render_models(&self, frame: &mut Frame, picker: &ModelPicker) {
@@ -8286,6 +8510,20 @@ fn step(selected: &mut usize, len: usize, delta: isize) {
     *selected = (*selected as isize + delta).clamp(0, len as isize - 1) as usize;
 }
 
+/// Resolve a theme by name with the active glyph set, plain fallback, and
+/// optional colorblind-safe diff tokens.
+fn resolve_theme(name: &str, glyphs: Glyphs, plain: bool, colorblind: bool) -> Theme {
+    let mut theme = Theme::from_name(name);
+    if plain {
+        theme = Theme::plain();
+    }
+    theme = theme.with_glyphs(glyphs);
+    if colorblind {
+        theme = theme.with_colorblind_diff();
+    }
+    theme
+}
+
 fn filtered_models(picker: &ModelPicker) -> Vec<ModelChoice> {
     let query = picker.input.value().to_ascii_lowercase();
     picker
@@ -8777,7 +9015,7 @@ fn builtin_slash_commands() -> Vec<(&'static str, &'static str, bool)> {
             "Trust this project so its config and rules load",
             false,
         ),
-        ("theme", "List or set a theme", true),
+        ("theme", "Pick, preview, or set a theme", true),
         ("density", "Cycle collapsed tool output density", false),
         ("clear", "Clear conversation history", false),
         ("copy", "Copy the transcript to the clipboard", false),
@@ -11305,5 +11543,152 @@ mod tests {
         let text = app.chat.transcript_text(&app.tools);
         assert!(!text.contains("Ctrl+K: palette"), "{text}");
         assert!(!text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    }
+
+    #[test]
+    fn theme_picker_previews_and_esc_reverts() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.input.set("/theme");
+        app.submit_input();
+        let Some(Overlay::Theme(state)) = &app.overlay else {
+            panic!("expected theme picker");
+        };
+        assert_eq!(state.names[state.selected], "mono-dark");
+        assert_eq!(state.selected, 1, "auto then the current theme");
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        if !app.plain_active() {
+            assert_eq!(app.theme.name, "mono-light");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        if !app.plain_active() {
+            assert_eq!(app.theme.name, "mono-dark");
+        }
+        assert!(
+            !app.config_path.exists(),
+            "preview must not write the config"
+        );
+    }
+
+    #[test]
+    fn theme_picker_enter_persists_through_config_updater() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let config_path = app.config_path.clone();
+        std::fs::write(
+            &config_path,
+            "[general]\n# keep\ntheme = \"mono-dark\"  # old\nmodel = \"x\"\n\n[tui]\nmouse = true\n",
+        )
+        .unwrap();
+        app.open_theme_picker();
+        for _ in 0..3 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        if !app.plain_active() {
+            assert_eq!(app.theme.name, "tokyo-night");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.config.general.theme, "tokyo-night");
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("# keep"));
+        assert!(text.contains("theme = \"tokyo-night\"  # old"));
+        assert!(text.contains("model = \"x\""));
+        assert!(text.contains("colorblind_diff = false"));
+        assert!(text.contains("[tui]\ncolorblind_diff = false\nmouse = true"));
+    }
+
+    #[test]
+    fn theme_picker_colorblind_toggle_previews_and_persists() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let config_path = app.config_path.clone();
+        std::fs::write(&config_path, "[general]\ntheme = \"mono-dark\"\n").unwrap();
+
+        app.open_theme_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        if let Some(Overlay::Theme(state)) = &app.overlay {
+            assert!(state.colorblind);
+        } else {
+            panic!("theme picker closed");
+        }
+        if !app.plain_active() {
+            assert_eq!(app.theme.palette.diff_added, Color::Rgb(86, 182, 242));
+        }
+
+        // Esc restores the original colorblind choice.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.config.tui.colorblind_diff);
+        if !app.plain_active() {
+            assert_ne!(app.theme.palette.diff_added, Color::Rgb(86, 182, 242));
+        }
+
+        app.open_theme_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.config.tui.colorblind_diff);
+        if !app.plain_active() {
+            assert_eq!(app.theme.palette.diff_added, Color::Rgb(86, 182, 242));
+        }
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("colorblind_diff = true"));
+        assert!(text.contains("[tui]\ncolorblind_diff = true"));
+    }
+
+    #[test]
+    fn slash_theme_name_persists_and_validates() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        let config_path = app.config_path.clone();
+        std::fs::write(&config_path, "[general]\ntheme = \"mono-dark\"\n").unwrap();
+
+        app.input.set("/theme dracula");
+        app.submit_input();
+        assert_eq!(app.config.general.theme, "dracula");
+        if !app.plain_active() {
+            assert_eq!(app.theme.name, "dracula");
+        }
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("theme = \"dracula\""));
+
+        app.input.set("/theme not-a-theme");
+        app.submit_input();
+        assert_eq!(app.config.general.theme, "dracula");
+    }
+
+    #[test]
+    fn palette_theme_action_opens_the_picker() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        assert!(
+            app.actions()
+                .iter()
+                .any(|action| matches!(action, Action::PickTheme))
+        );
+        app.perform_action(Action::PickTheme);
+        assert!(matches!(app.overlay, Some(Overlay::Theme(_))));
+    }
+
+    #[test]
+    fn theme_picker_renders_title_list_note_and_help() {
+        let dir = tempdir().unwrap();
+        let (mut app, _rx) = test_app(dir.path());
+        app.open_theme_picker();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Themes"), "{text}");
+        assert!(text.contains("mono-dark"), "{text}");
+        assert!(text.contains("colorblind diff: off"), "{text}");
+        assert!(text.contains("Enter save"), "{text}");
+        assert!(text.contains("Esc cancel"), "{text}");
     }
 }
